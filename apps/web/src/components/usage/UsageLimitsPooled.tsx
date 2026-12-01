@@ -1,5 +1,6 @@
 import {
   CHATGPT_USAGE_URL,
+  collectAllLimitProviders,
   collectHttpQuotaSources,
   collectLimitAccounts,
   collectLimitPools,
@@ -8,6 +9,7 @@ import {
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
+  type LimitProviderEntry,
   paceRemainingPercent,
   remainingPercent,
   type ResetCreditChoice,
@@ -645,22 +647,39 @@ function PoolWindowCard({
 }
 
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
-  const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const firstAccount = pool.accounts[0];
+  const color =
+    normalizeProviderAccentColor(firstAccount?.accentColor) ?? barColor(pool.driver);
+  const driverLabel = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const label =
+    pool.accounts.length === 1 && firstAccount?.displayName
+      ? firstAccount.displayName
+      : driverLabel;
+  const subLabel =
+    pool.accounts.length === 1
+      ? [firstAccount?.plan, firstAccount?.email].filter(Boolean).join(" · ")
+      : `${pool.accounts.length} accounts`;
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (
     <section className="flex flex-col gap-3">
-      <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
-        <ProviderInstanceIcon
-          driverKind={pool.driver}
-          displayName={label}
-          indicatorBackground="var(--background)"
-          className="size-5"
-          iconClassName="size-4 text-foreground/80"
-        />
-        {label}
-      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
+          <ProviderInstanceIcon
+            driverKind={pool.driver}
+            displayName={label}
+            accentColor={firstAccount?.accentColor}
+            acpRegistryIconUrl={firstAccount?.iconUrl}
+            indicatorBackground="var(--background)"
+            className="size-5"
+            iconClassName="size-4 text-foreground/80"
+          />
+          <span>{label}</span>
+          {subLabel ? (
+            <span className="text-xs font-normal text-muted-foreground">· {subLabel}</span>
+          ) : null}
+        </h2>
+      </div>
       {windows.map((window) => {
         const details =
           pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
@@ -679,6 +698,110 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
   );
 }
 
+function ProviderStatusLimitCard({
+  entry,
+  showEnvironment,
+}: {
+  readonly entry: LimitProviderEntry;
+  readonly showEnvironment: boolean;
+}) {
+  const gt = useGT();
+  const { provider } = entry;
+  const driverLabel = providerClients.get(provider.driver)?.label ?? String(provider.driver);
+  const label = provider.displayName?.trim() || driverLabel;
+  const color = normalizeProviderAccentColor(provider.accentColor) ?? barColor(provider.driver);
+  const externalUsage = provider.usageLimits?.externalUsage;
+  const metaParts = [
+    provider.auth.label,
+    provider.auth.email,
+    showEnvironment ? entry.environmentLabel : null,
+  ].filter((part): part is string => Boolean(part && part.trim().length > 0));
+
+  const statusText =
+    provider.status === "ready"
+      ? provider.auth.status === "authenticated"
+        ? gt("Connected")
+        : gt("Ready")
+      : provider.status === "warning"
+        ? gt("Check status")
+        : provider.status === "error"
+          ? gt("Error")
+          : gt("Disabled");
+
+  const statusDotClass =
+    provider.status === "ready"
+      ? "bg-emerald-500"
+      : provider.status === "warning"
+        ? "bg-amber-500"
+        : "bg-destructive";
+
+  const detailMessage =
+    provider.usageLimits?.unavailable?.message ??
+    (provider.auth.status === "unauthenticated"
+      ? gt("Sign in to this provider to check subscription limits.")
+      : provider.status !== "ready" && provider.message
+        ? provider.message
+        : gt("Connected — this provider does not report live percentage quota windows."));
+
+  return (
+    <section className="flex flex-col gap-2.5">
+      <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
+        <ProviderInstanceIcon
+          driverKind={provider.driver}
+          displayName={label}
+          accentColor={provider.accentColor}
+          acpRegistryIconUrl={provider.iconUrl}
+          indicatorBackground="var(--background)"
+          className="size-5"
+          iconClassName="size-4 text-foreground/80"
+        />
+        <span>{label}</span>
+        {metaParts.length > 0 ? (
+          <span className="text-xs font-normal text-muted-foreground">
+            · {metaParts.join(" · ")}
+          </span>
+        ) : null}
+      </h2>
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border/60 p-4">
+        <div className="flex min-w-0 flex-1 items-start gap-3">
+          <span
+            aria-hidden
+            className="mt-1.5 size-2.5 shrink-0 rounded-full"
+            style={{ backgroundColor: color }}
+          />
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2 py-0.5 font-medium text-foreground">
+                <span className={cn("size-1.5 rounded-full", statusDotClass)} aria-hidden />
+                {statusText}
+              </span>
+              {provider.version ? (
+                <span className="text-muted-foreground tabular-nums">v{provider.version}</span>
+              ) : null}
+              {provider.models.length > 0 ? (
+                <span className="text-muted-foreground tabular-nums">
+                  {provider.models.length} {provider.models.length === 1 ? "model" : "models"}
+                </span>
+              ) : null}
+            </div>
+            <p className="text-xs text-muted-foreground">{detailMessage}</p>
+          </div>
+        </div>
+        {externalUsage ? (
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => void ensureLocalApi().shell.openExternal(externalUsage.url)}
+          >
+            {externalUsage.label || gt("Manage usage")}
+            <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
+          </Button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -690,13 +813,28 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+  const limitAccounts = collectLimitAccounts(presentations);
+  // Build one individual section per configured account so multiple accounts of the same provider are each clearly shown.
+  const perAccountPools = limitAccounts.flatMap((account) => collectLimitPools([account], now));
+  const allLimitProviders = collectAllLimitProviders(presentations);
+  const liveAccountKeys = new Set(limitAccounts.map((account) => account.key));
+  const otherEnabledProviders = allLimitProviders.filter(
+    (entry) => !entry.hasLiveWindows && !liveAccountKeys.has(entry.key),
+  );
+  const externalUsageUrlsShown = new Set(
+    otherEnabledProviders
+      .map((entry) => entry.provider.usageLimits?.externalUsage?.url)
+      .filter((url): url is string => Boolean(url)),
+  );
   const quotaSources = collectHttpQuotaSources(presentations);
   const notices = collectLimitNotices(presentations, m);
-  const externalLinks = collectExternalUsageLinks(presentations, m);
+  const externalLinks = collectExternalUsageLinks(presentations, m).filter(
+    (link) => !externalUsageUrlsShown.has(link.url),
+  );
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 &&
+      {perAccountPools.length === 0 &&
+      otherEnabledProviders.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
       quotaSources.length === 0 ? (
@@ -705,8 +843,8 @@ export function UsageLimitsPooled({
         </p>
       ) : null}
       <SegmentPopoverContext value={segmentPopover}>
-        {pools.map((pool) => (
-          <Fragment key={pool.driver}>
+        {perAccountPools.map((pool) => (
+          <Fragment key={pool.accounts[0]?.key ?? pool.driver}>
             <PoolSection pool={pool} now={now} />
           </Fragment>
         ))}
@@ -718,12 +856,19 @@ export function UsageLimitsPooled({
               handle={segmentPopover}
               actions={segmentPopoverActions}
               payload={payload}
-              pools={pools}
+              pools={perAccountPools}
               now={now}
             />
           ) : null
         }
       </Popover>
+      {otherEnabledProviders.map((entry) => (
+        <ProviderStatusLimitCard
+          key={entry.key}
+          entry={entry}
+          showEnvironment={presentations.size > 1}
+        />
+      ))}
       {quotaSources.map((source) => (
         <section key={source.key} className="space-y-3 rounded-xl border p-4">
           <h2 className="text-sm font-medium">{source.label}</h2>

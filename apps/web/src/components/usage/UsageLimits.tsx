@@ -55,11 +55,19 @@ const PACE: Record<LimitPace, { readonly label: string; readonly icon: typeof Ga
   },
 };
 
+const EXTRA_DRIVER_COLORS: Record<string, string> = {
+  opencode2: "#38bdf8",
+  zcode: "#3b82f6",
+  acpRegistry: "#10b981",
+  kiro: "#9046ff",
+  fx: "#f59e0b",
+};
+
 export function barColor(driver: ServerProvider["driver"]): string {
   const presentation = Object.values(PROVIDER_PRESENTATION).find(
     (entry) => entry.driverKind === driver,
   );
-  return presentation?.color ?? "var(--foreground)";
+  return presentation?.color ?? EXTRA_DRIVER_COLORS[String(driver)] ?? "var(--foreground)";
 }
 
 export function PaceIcon({ pace }: { readonly pace: LimitPace }) {

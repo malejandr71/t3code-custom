@@ -29,8 +29,74 @@ import {
 } from "@t3tools/provider-core/server/driver";
 import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
-import { HttpClient } from "effect/http";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { codexRateLimitsToLimits } from "../codexUsageLimits.ts";
 const DRIVER = ProviderDriverKind.make("codex");
+
+const fetchManagedChatGptUsageLimits = (accessToken: string, checkedAt: string) =>
+  Effect.gen(function* () {
+    const http = yield* HttpClient.HttpClient;
+    const req = HttpClientRequest.get("https://chatgpt.com/backend-api/wham/usage").pipe(
+      HttpClientRequest.setHeaders({
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+        "OpenAI-Beta": "codex-1",
+        Originator: "Codex Desktop",
+      }),
+    );
+    const body = yield* http.execute(req).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap((res) => res.json),
+      Effect.timeout("8 seconds"),
+      Effect.option,
+    );
+    if (Option.isNone(body) || !body.value || typeof body.value !== "object") {
+      return undefined;
+    }
+    const raw = body.value as {
+      readonly plan_type?: string | null;
+      readonly rate_limit?: {
+        readonly primary_window?: {
+          readonly used_percent?: number;
+          readonly reset_at?: number | null;
+          readonly limit_window_seconds?: number;
+        } | null;
+        readonly secondary_window?: {
+          readonly used_percent?: number;
+          readonly reset_at?: number | null;
+          readonly limit_window_seconds?: number;
+        } | null;
+      } | null;
+    };
+    const toWin = (
+      win:
+        | {
+            readonly used_percent?: number;
+            readonly reset_at?: number | null;
+            readonly limit_window_seconds?: number;
+          }
+        | null
+        | undefined,
+    ) =>
+      win && typeof win.used_percent === "number"
+        ? {
+            usedPercent: win.used_percent,
+            resetsAt: win.reset_at ?? null,
+            ...(typeof win.limit_window_seconds === "number"
+              ? { windowDurationMins: win.limit_window_seconds / 60 }
+              : {}),
+          }
+        : null;
+    const limits = codexRateLimitsToLimits({
+      checkedAt,
+      snapshot: {
+        planType: raw.plan_type ?? null,
+        primary: toWin(raw.rate_limit?.primary_window),
+        secondary: toWin(raw.rate_limit?.secondary_window),
+      },
+    });
+    return limits.windows.length > 0 ? limits : undefined;
+  }).pipe(Effect.orElseSucceed(() => undefined));
 
 export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(function* (
   input: ProviderDriverCreateInput<CodexSettings>,
@@ -145,10 +211,24 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
               operation: "models",
               detail: "The ChatGPT connection changed while checking Codex. Retry.",
             });
-          const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
-            Effect.provideService(HttpClient.HttpClient, http),
+          const [models, whamLimits] = yield* Effect.all(
+            [
+              chatGptModels(credentials.accessToken, draft.models).pipe(
+                Effect.provideService(HttpClient.HttpClient, http),
+              ),
+              draft.usageLimits && draft.usageLimits.windows.length > 0
+                ? Effect.succeed(draft.usageLimits)
+                : fetchManagedChatGptUsageLimits(credentials.accessToken, base.checkedAt).pipe(
+                    Effect.provideService(HttpClient.HttpClient, http),
+                  ),
+            ],
+            { concurrency: "unbounded" },
           );
-          return { ...draft, models };
+          return {
+            ...draft,
+            models,
+            ...(whamLimits ? { usageLimits: whamLimits } : {}),
+          };
         }),
       ),
       Effect.map((draft) =>
@@ -156,7 +236,13 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           ...draft,
           auth: managedAuth,
           version: draft.version ?? executable.value.version,
-          usageLimits,
+          usageLimits:
+            draft.usageLimits && draft.usageLimits.windows.length > 0
+              ? {
+                  ...draft.usageLimits,
+                  externalUsage: usageLimits.externalUsage,
+                }
+              : usageLimits,
           models: draft.models.map((model) => ({
             ...model,
             ...(model.capabilities

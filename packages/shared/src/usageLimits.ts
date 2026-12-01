@@ -56,6 +56,7 @@ export function exhaustedUsageWindow(
       return exhausted.find((window) => window.id !== "individual" || !hasPlanWindows);
     }
     case "opencode":
+    case "opencode2":
       return exhausted.find(
         (window) => !window.id.startsWith("go_") || model.startsWith("opencode-go/"),
       );
@@ -296,6 +297,7 @@ export interface LimitAccount {
   readonly email: string | undefined;
   readonly plan: string | undefined;
   readonly accentColor: string | undefined;
+  readonly iconUrl?: string | undefined;
   readonly environments: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly label: string;
@@ -405,13 +407,15 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
-      merge(nativeRowKey(resolveKey, environmentId, provider), {
+      // Keep every configured provider instance distinct so multiple accounts of the same provider are never collapsed.
+      merge(`instance:${environmentId}:${provider.instanceId}`, {
         key: `${environmentId}:${provider.instanceId}`,
         driver: provider.driver,
         displayName: provider.displayName?.trim() || null,
         email: provider.auth.email,
         plan: provider.auth.label,
         accentColor: provider.accentColor,
+        ...(provider.iconUrl ? { iconUrl: provider.iconUrl } : {}),
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
@@ -456,6 +460,37 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     }
   }
   return [...accounts.values()];
+}
+
+export interface LimitProviderEntry {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly provider: ServerProvider;
+  readonly hasLiveWindows: boolean;
+}
+
+/** Collect every enabled provider instance (including multiple accounts per driver) for the Limits view. */
+export function collectAllLimitProviders(
+  presentations: LimitPresentations,
+): readonly LimitProviderEntry[] {
+  const entries: LimitProviderEntry[] = [];
+  for (const [environmentId, presentation] of presentations) {
+    const environmentLabel = presentation.entry.target.label;
+    for (const provider of presentation.serverConfig?.providers ?? []) {
+      if (!provider.enabled) continue;
+      const hasLiveWindows =
+        provider.usageLimits !== undefined && limitsNotice(provider.usageLimits) === null;
+      entries.push({
+        key: `${environmentId}:${provider.instanceId}`,
+        environmentId,
+        environmentLabel,
+        provider,
+        hasLiveWindows,
+      });
+    }
+  }
+  return entries;
 }
 
 /** Hub accounts whose read failed and that no other report shows as a row, with their names. */

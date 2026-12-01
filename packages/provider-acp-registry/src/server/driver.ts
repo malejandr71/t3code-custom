@@ -71,6 +71,7 @@ import {
   makeAcpRegistryLearnedModelOptionsStore,
   withAcpRegistryLearnedModelOptions,
 } from "./learnedModelOptions.ts";
+import { fetchKimiCodeUsageLimits } from "./kimiQuota.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const decodeSettings = Schema.decodeSync(AcpRegistrySettings);
@@ -1226,6 +1227,33 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       ),
     };
 
+    const isKimiCodeAgent =
+      effectiveConfig.enabled &&
+      effectiveConfig.source !== "local" &&
+      effectiveConfig.agentId.trim().toLowerCase() === "kimi-code";
+
+    const refreshKimiUsage = isKimiCodeAgent
+      ? Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const checkedAt = DateTime.formatIso(now);
+          const nowMs = DateTime.toEpochMillis(now);
+          const limits = yield* Effect.tryPromise({
+            try: () => fetchKimiCodeUsageLimits(processEnvironment, checkedAt, nowMs),
+            catch: () => null,
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (!limits) return;
+          yield* snapshot.applyUsageLimits({
+            checkedAt: limits.checkedAt,
+            windows: limits.windows,
+            complete: true,
+          });
+        }).pipe(Effect.ignore)
+      : undefined;
+
+    if (refreshKimiUsage) {
+      yield* Effect.forkScoped(refreshKimiUsage);
+    }
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -1236,7 +1264,11 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       auth,
       snapshot: {
         ...snapshot,
-        refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
+        refresh: snapshot.refresh.pipe(
+          Effect.tap(() => controller.refreshMethods ?? Effect.void),
+          Effect.tap(() => refreshKimiUsage ?? Effect.void),
+        ),
+        ...(refreshKimiUsage ? { refreshUsage: refreshKimiUsage } : {}),
       },
       invalidateCaches: liveSnapshotSemaphore
         .withPermit(
