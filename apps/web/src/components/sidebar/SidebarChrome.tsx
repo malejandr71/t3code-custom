@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BlocksIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -255,6 +261,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigate({ to: "/settings" });
   };
 
+  const handlePluginsClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/settings/plugins" });
+  };
+
   const handleUsageClick = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -284,6 +295,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             icon={<SettingsIcon />}
             label={gt("Settings")}
             onClick={handleSettingsClick}
+          />
+          <SidebarUtilityItem
+            icon={<BlocksIcon />}
+            label="Plugins"
+            onClick={handlePluginsClick}
           />
           {pullRequestsSupported ? (
             <SidebarUtilityItem

@@ -6,6 +6,7 @@ import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
+import { ComposerPluginsButton } from "./ComposerPluginsButton";
 import {
   ComposerFooterModeControls,
   ComposerModelPicker,
@@ -266,6 +267,18 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      <ComposerPluginsButton
+        environmentId={environmentId}
+        size={controlSize}
+        disabled={isSendBusy}
+        onInsertPluginMention={(mention) => {
+          onPromptEdit((current) =>
+            current.length === 0 || /\s$/.test(current)
+              ? `${current}${mention}`
+              : `${current} ${mention}`,
+          );
+        }}
+      />
 
       <>
         {restingBlockDefs.map((def, index) => {
