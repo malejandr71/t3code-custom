@@ -1,0 +1,11 @@
+[Unit]
+Description=Check daily for new T3 Code releases and reapply custom fork patches
+
+[Timer]
+OnCalendar=daily
+OnBootSec=5min
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

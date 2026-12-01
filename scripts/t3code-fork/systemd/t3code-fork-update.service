@@ -1,0 +1,13 @@
+[Unit]
+Description=Update custom T3 Code fork on new upstream releases
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/home/okaab
+Environment=PATH=/home/okaab/.local/opt/node/bin:/home/okaab/.local/opt/gh/bin:/home/okaab/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/okaab/.local/bin/t3code-update --if-needed
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

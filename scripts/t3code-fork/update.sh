@@ -13,6 +13,7 @@ MODE="release"
 TARGET_TAG=""
 DO_PUSH=1
 FORCE_INSTALL_DEPS=0
+IF_NEEDED=0
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,7 @@ Keeps your custom T3 Code fork applied on top of upstream updates.
 
 Options:
   --check          Check for newer upstream releases without modifying anything
+  --if-needed      Only rebase, rebuild, and repack if a newer official release exists
   --tag <tag>      Rebase custom patches onto a specific upstream git tag (e.g. v0.1.14)
   --main           Rebase custom patches onto latest upstream/main
   --rebuild        Skip git fetch/rebase; just rebuild web+server and repack AppImage
@@ -35,6 +37,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) MODE="check"; shift ;;
+    --if-needed) IF_NEEDED=1; shift ;;
     --tag) MODE="tag"; TARGET_TAG="${2:-}"; shift 2 ;;
     --main) MODE="main"; shift ;;
     --rebuild) MODE="rebuild"; shift ;;
@@ -129,16 +132,20 @@ elif [[ "$MODE" != "rebuild" ]]; then
       echo "ERROR: Could not fetch latest release tag from GitHub." >&2
       exit 1
     fi
-    echo "==> Fetching tag $TARGET_TAG from upstream..."
-    "$GIT" fetch upstream "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+    if ! "$GIT" rev-parse --verify --quiet "refs/tags/${TARGET_TAG}^{commit}" >/dev/null; then
+      echo "==> Fetching tag $TARGET_TAG from upstream..."
+      "$GIT" fetch upstream --no-tags --shallow-since="2026-11-20" "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+    fi
     TARGET_REF="refs/tags/${TARGET_TAG}"
   elif [[ "$MODE" == "tag" ]]; then
     if [[ -z "$TARGET_TAG" ]]; then
       echo "ERROR: --tag requires a tag name (e.g. v0.1.14)." >&2
       exit 1
     fi
-    echo "==> Fetching tag $TARGET_TAG from upstream..."
-    "$GIT" fetch upstream "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+    if ! "$GIT" rev-parse --verify --quiet "refs/tags/${TARGET_TAG}^{commit}" >/dev/null; then
+      echo "==> Fetching tag $TARGET_TAG from upstream..."
+      "$GIT" fetch upstream --no-tags --shallow-since="2026-11-20" "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+    fi
     TARGET_REF="refs/tags/${TARGET_TAG}"
     INFO="$(release_info_for_tag "$TARGET_TAG")"
     TARGET_VERSION="$(echo "$INFO" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).version || "")')"
@@ -167,6 +174,10 @@ elif [[ "$MODE" != "rebuild" ]]; then
   MERGE_BASE="$("$GIT" merge-base "$FORK_BRANCH" "$TARGET_SHA" 2>/dev/null || true)"
   if [[ "$MERGE_BASE" == "$TARGET_SHA" ]]; then
     echo "==> Branch '$FORK_BRANCH' is already rebased on top of $TARGET_REF ($TARGET_SHA)."
+    if [[ "$IF_NEEDED" == "1" ]]; then
+      echo "==> Already up to date; nothing to rebuild."
+      exit 0
+    fi
   else
     echo "==> Rebasing '$FORK_BRANCH' onto $TARGET_REF ($TARGET_SHA)..."
     if ! "$GIT" rebase --autostash "$TARGET_SHA"; then
