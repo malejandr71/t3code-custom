@@ -2317,6 +2317,28 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                       ),
                     ),
                   ),
+                  Effect.catchTag("AcpRequestError", (error) => {
+                    if (!isAlreadyInRequestedModeError(error, configId, existing, value)) {
+                      return Effect.fail(error);
+                    }
+                    const reconciled = applyLocalConfigOptionValue(configOptions, configId, value);
+                    return Effect.logWarning(
+                      "ACP agent reported session is already in requested mode; reconciling local state",
+                      {
+                        configId,
+                        value,
+                        detail: extractAcpErrorDetail(error),
+                      },
+                    ).pipe(
+                      Effect.andThen(updateConfigOptions({ configOptions: reconciled })),
+                      Effect.andThen(
+                        typeof value === "string" ? updateCurrentModeId(value) : Effect.void,
+                      ),
+                      Effect.as({
+                        configOptions: reconciled,
+                      } satisfies EffectAcpSchema.SetSessionConfigOptionResponse),
+                    );
+                  }),
                 ),
               ),
             );
@@ -2981,6 +3003,19 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           "session/set_mode",
           payload,
           acp.agent.setSessionMode(payload),
+        ).pipe(
+          Effect.catchTag("AcpRequestError", (error) =>
+            isAlreadyInRequestedModeError(error, "mode", undefined, modeId)
+              ? Effect.logWarning(
+                  "ACP agent reported session is already in requested mode; reconciling local state",
+                  {
+                    configId: "mode",
+                    value: modeId,
+                    detail: extractAcpErrorDetail(error),
+                  },
+                )
+              : Effect.fail(error),
+          ),
         );
         yield* updateCurrentModeId(modeId);
         return {} satisfies EffectAcpSchema.SetSessionModeResponse;
@@ -3055,6 +3090,62 @@ function configOptionCurrentValueMatches(
     return false;
   }
   return currentValue.trim() === String(value).trim();
+}
+
+function extractAcpErrorDetail(error: EffectAcpErrors.AcpRequestError): string {
+  const parts: Array<string> = [error.errorMessage];
+  if (error.data !== null && typeof error.data === "object" && !Array.isArray(error.data)) {
+    const data = error.data as { readonly details?: unknown; readonly message?: unknown };
+    if (typeof data.details === "string") parts.push(data.details);
+    if (typeof data.message === "string") parts.push(data.message);
+  } else if (typeof error.data === "string") {
+    parts.push(error.data);
+  }
+  return parts.join(" ");
+}
+
+function isAlreadyInRequestedModeError(
+  error: EffectAcpErrors.AcpRequestError,
+  configId: string,
+  existing: EffectAcpSchema.SessionConfigOption | undefined,
+  value: string | boolean,
+): boolean {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const isModeOption =
+    existing?.category === "mode" ||
+    existing?.category === "collaboration_mode" ||
+    configId === "mode";
+  if (!isModeOption) {
+    return false;
+  }
+  const detail = extractAcpErrorDetail(error).toLowerCase();
+  const normalizedValue = value.trim().toLowerCase();
+  if (normalizedValue.length === 0) {
+    return false;
+  }
+  return (
+    (normalizedValue === "plan" && detail.includes("already in plan mode")) ||
+    detail.includes(`already in ${normalizedValue} mode`)
+  );
+}
+
+function applyLocalConfigOptionValue(
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+  configId: string,
+  value: string | boolean,
+): ReadonlyArray<EffectAcpSchema.SessionConfigOption> {
+  return configOptions.map((option) => {
+    if (option.id !== configId) return option;
+    if (option.type === "select" && typeof value === "string") {
+      return { ...option, currentValue: value };
+    }
+    if (option.type === "boolean" && typeof value === "boolean") {
+      return { ...option, currentValue: value };
+    }
+    return option;
+  });
 }
 
 function isStartupMetadataUpdate(notification: EffectAcpSchema.SessionNotification): boolean {
