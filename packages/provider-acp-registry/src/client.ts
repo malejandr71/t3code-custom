@@ -3,6 +3,8 @@ import { defineProviderClient } from "@t3tools/provider-core/client";
 
 import { AcpRegistrySettings } from "./settings.ts";
 
+export { zcodeClient } from "./zcodeClient.ts";
+
 export const acpRegistryClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("acpRegistry"),
   label: "ACP Registry",

@@ -221,7 +221,10 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     );
   }
 
-  if (provider.driver === ProviderDriverKind.make("acpRegistry")) {
+  if (
+    provider.driver === ProviderDriverKind.make("acpRegistry") ||
+    provider.driver === ProviderDriverKind.make("zcode")
+  ) {
     // Only completed ACP discovery provides nativeSessions and inventory; placeholder probes cannot establish auth for agents without sign-in.
     return !(
       provider.installed &&
@@ -245,7 +248,9 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
 
   const isAntigravity = provider.driver === ProviderDriverKind.make("antigravity");
   const isCodex = provider.driver === ProviderDriverKind.make("codex");
-  const isOpenCode = provider.driver === ProviderDriverKind.make("opencode");
+  const isOpenCode =
+    provider.driver === ProviderDriverKind.make("opencode") ||
+    provider.driver === ProviderDriverKind.make("opencode2");
   if (!isAntigravity && !isCodex && !isOpenCode) {
     // Any other driver must report ready only after a completed model listing, or opt out above:
     // a ready list is authoritative, and warning/error probes keep the old models.
@@ -272,7 +277,8 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
 };
 
 const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean =>
-  provider.driver === ProviderDriverKind.make("opencode") &&
+  (provider.driver === ProviderDriverKind.make("opencode") ||
+    provider.driver === ProviderDriverKind.make("opencode2")) &&
   shouldRetainMissingProviderModels(provider);
 
 const mergeProviderModels = (
@@ -898,6 +904,7 @@ export const layer = Layer.effect(
           if (
             !instance.enabled ||
             instance.driverKind === "acpRegistry" ||
+            instance.driverKind === "zcode" ||
             !(yield* isCurrentInstance(instance))
           )
             return false;

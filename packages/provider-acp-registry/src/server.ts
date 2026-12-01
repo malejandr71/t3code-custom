@@ -1,4 +1,5 @@
 export { AcpRegistryDriver, type AcpRegistryDriverEnv } from "./server/driver.ts";
+export { ZCodeDriver, type ZCodeDriverEnv } from "./server/zcodeDriver.ts";
 export {
   AcpRegistryAdapterV2Driver,
   type AcpRegistryAdapterV2DriverEnv,

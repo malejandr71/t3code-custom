@@ -133,6 +133,23 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       ],
     },
   ],
+  [ProviderDriverKind.make("opencode2")]: [
+    {
+      id: "variant",
+      label: msg("Reasoning", { $context: "model option name" }),
+      type: "select",
+      choices: EFFORT_CHOICES,
+    },
+    {
+      id: "agent",
+      label: msg("Agent", { $context: "model option name" }),
+      type: "select",
+      choices: [
+        { id: "build", label: msg("Build", { $context: "OpenCode agent name" }), isDefault: true },
+        { id: "plan", label: msg("Plan", { $context: "OpenCode agent name" }) },
+      ],
+    },
+  ],
 };
 
 let nextKey = 0;

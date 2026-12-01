@@ -94,7 +94,8 @@ const OPENCODE_SERVER_RESTART_MESSAGE =
 const needsOpenCodeServerRestart = (providers: ReadonlyArray<ServerProvider>) =>
   providers.some(
     (provider) =>
-      provider.driver === ProviderDriverKind.make("opencode") &&
+      (provider.driver === ProviderDriverKind.make("opencode") ||
+        provider.driver === ProviderDriverKind.make("opencode2")) &&
       provider.installedVersion != null &&
       provider.version != null &&
       provider.installedVersion !== provider.version,

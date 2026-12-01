@@ -67,8 +67,9 @@ export function ProviderAuthenticationSection({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+  const isAcpLike = provider.driver === "acpRegistry" || provider.driver === "zcode";
   const isDiscovering =
-    provider.driver === "acpRegistry" &&
+    isAcpLike &&
     !active &&
     !signedIn &&
     !query.error &&
@@ -77,7 +78,7 @@ export function ProviderAuthenticationSection({
     !active &&
     !signedIn &&
     (provider.setup?.canAuthenticate === false ||
-      (provider.driver === "acpRegistry" && auth?.methods?.length === 0));
+      (isAcpLike && auth?.methods?.length === 0));
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");

@@ -4,7 +4,7 @@ import {
   settingsSecretLiteral,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { OpenCodeSettings } from "../settings.ts";
+import { OpenCode2Settings, OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -91,8 +91,10 @@ import {
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
 const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
+const decodeOpenCode2Settings = Schema.decodeSync(OpenCode2Settings);
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
+const DRIVER_2_KIND = ProviderDriverKind.make("opencode2");
 
 // A loopback server runs on this environment, but can outlive its CLI installation.
 // Its reported version may therefore differ from the installed executable after an update.
@@ -172,6 +174,7 @@ function workspaceModelsFor(
 
 // Hot reads use the last successful probe; session opens await it to select the correct protocol.
 function selectOpenCodeRuntimeAdapter(input: {
+  readonly driverKind: ProviderDriverKind;
   readonly probe: OpenCodeRuntimeProbe;
   readonly resolve: Effect.Effect<ProbedOpenCode, OpenCodeRuntime.OpenCodeRuntimeError>;
   readonly v1: ProviderAdapter.ProviderAdapterV2["Service"];
@@ -182,7 +185,7 @@ function selectOpenCodeRuntimeAdapter(input: {
   const hot = pick(Effect.map(input.probe.lastSuccess, Option.getOrUndefined));
   return {
     instanceId: input.v1.instanceId,
-    driver: DRIVER_KIND,
+    driver: input.driverKind,
     getCapabilities: Effect.fn("OpenCodeDriver.getCapabilities")(function* () {
       const probed = Option.getOrUndefined(yield* input.probe.lastSuccess);
       const adapter = yield* pick(Effect.succeed(probed));
@@ -255,27 +258,30 @@ export type OpenCodeDriverEnv =
   | OpenCodeRuntime.OpenCodeRuntime
   | Path.Path;
 
-export const OpenCodeDriver: ProviderDriver<
-  OpenCodeSettings,
-  OpenCodeDriverEnv,
-  OpenCodeUsageReaderEnv
-> = {
-  driverKind: DRIVER_KIND,
-  metadata: {
-    displayName: "OpenCode",
-    supportsMultipleInstances: true,
-  },
-  configSchema: OpenCodeSettings,
-  defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
-  usage: openCodeUsageReader,
-  create: Effect.fn("OpencodeDriver.create")(function* ({
-    instanceId,
-    displayName,
-    accentColor,
-    environment,
-    enabled,
-    config,
-  }) {
+function makeOpenCodeDriver(options: {
+  readonly driverKind: ProviderDriverKind;
+  readonly displayName: string;
+  readonly configSchema: typeof OpenCodeSettings;
+  readonly defaultConfig: () => OpenCodeSettings;
+}): ProviderDriver<OpenCodeSettings, OpenCodeDriverEnv, OpenCodeUsageReaderEnv> {
+  const driverKind = options.driverKind;
+  return {
+    driverKind,
+    metadata: {
+      displayName: options.displayName,
+      supportsMultipleInstances: true,
+    },
+    configSchema: options.configSchema,
+    defaultConfig: options.defaultConfig,
+    usage: openCodeUsageReader,
+    create: Effect.fn("OpencodeDriver.create")(function* ({
+      instanceId,
+      displayName,
+      accentColor,
+      environment,
+      enabled,
+      config,
+    }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const fileSystem = yield* FileSystem.FileSystem;
     const pathService = yield* Path.Path;
@@ -287,12 +293,12 @@ export const OpenCodeDriver: ProviderDriver<
     const host = yield* ProviderHost.ProviderHost;
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
     const continuationIdentity = defaultProviderContinuationIdentity({
-      driverKind: DRIVER_KIND,
+      driverKind,
       instanceId,
     });
     const stampIdentity = withInstanceIdentity({
       instanceId,
-      driverKind: DRIVER_KIND,
+      driverKind,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
@@ -326,7 +332,7 @@ export const OpenCodeDriver: ProviderDriver<
             ),
           );
     const noUpdate = makeManualOnlyProviderMaintenanceCapabilities({
-      provider: DRIVER_KIND,
+      provider: driverKind,
       packageName: null,
     });
     const maintenanceFor = (probed: typeof runtimeProbe.get) =>
@@ -379,7 +385,7 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
-            driver: DRIVER_KIND,
+            driver: driverKind,
             instanceId,
             detail: "Failed to build OpenCode orchestration adapter.",
             cause,
@@ -400,10 +406,11 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
     const orchestrationAdapter = selectOpenCodeRuntimeAdapter({
+      driverKind,
       probe: runtimeProbe,
       resolve: resolveRuntime,
       v1: openCodeV1Adapter,
-      v2: yield* OpenCode2AdapterV2.make(instanceId).pipe(
+      v2: yield* OpenCode2AdapterV2.make(instanceId, driverKind).pipe(
         Effect.provideService(OpenCode2Server.OpenCode2Server, openCode2Server),
       ),
     });
@@ -797,7 +804,7 @@ export const OpenCodeDriver: ProviderDriver<
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
-            driver: DRIVER_KIND,
+            driver: driverKind,
             instanceId,
             detail: `Failed to build OpenCode snapshot: ${cause.message ?? String(cause)}`,
             cause,
@@ -807,7 +814,7 @@ export const OpenCodeDriver: ProviderDriver<
 
     return {
       instanceId,
-      driverKind: DRIVER_KIND,
+      driverKind,
       continuationIdentity,
       displayName,
       accentColor,
@@ -822,7 +829,7 @@ export const OpenCodeDriver: ProviderDriver<
               Effect.mapError(
                 (cause) =>
                   new ProviderDriverError({
-                    driver: DRIVER_KIND,
+                    driver: driverKind,
                     instanceId,
                     detail: `Failed to probe OpenCode for '${cwd}'`,
                     cause,
@@ -865,7 +872,7 @@ export const OpenCodeDriver: ProviderDriver<
                         Effect.mapError(
                           (cause) =>
                             new ProviderDriverError({
-                              driver: DRIVER_KIND,
+                              driver: driverKind,
                               instanceId,
                               detail: `Failed to list OpenCode commands and skills for '${cwd}'`,
                               cause,
@@ -906,7 +913,7 @@ export const OpenCodeDriver: ProviderDriver<
                     Effect.mapError(
                       (cause) =>
                         new ProviderDriverError({
-                          driver: DRIVER_KIND,
+                          driver: driverKind,
                           instanceId,
                           detail: `Failed to probe OpenCode commands and skills for '${cwd}'`,
                           cause,
@@ -922,5 +929,28 @@ export const OpenCodeDriver: ProviderDriver<
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;
-  }),
-};
+    }),
+  };
+}
+
+export const OpenCodeDriver: ProviderDriver<
+  OpenCodeSettings,
+  OpenCodeDriverEnv,
+  OpenCodeUsageReaderEnv
+> = makeOpenCodeDriver({
+  driverKind: DRIVER_KIND,
+  displayName: "OpenCode",
+  configSchema: OpenCodeSettings,
+  defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
+});
+
+export const OpenCode2Driver: ProviderDriver<
+  OpenCodeSettings,
+  OpenCodeDriverEnv,
+  OpenCodeUsageReaderEnv
+> = makeOpenCodeDriver({
+  driverKind: DRIVER_2_KIND,
+  displayName: "OpenCode 2",
+  configSchema: OpenCode2Settings,
+  defaultConfig: (): OpenCodeSettings => decodeOpenCode2Settings({}),
+});

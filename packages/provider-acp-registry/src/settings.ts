@@ -68,3 +68,8 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
   },
 );
 export type AcpRegistrySettings = typeof AcpRegistrySettings.Type;
+export {
+  DEFAULT_ZCODE_ACP_BIN,
+  DEFAULT_ZCODE_CLI_BIN,
+  ZCodeSettings,
+} from "./zcodeSettings.ts";
