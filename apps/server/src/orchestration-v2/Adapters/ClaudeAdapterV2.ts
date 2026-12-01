@@ -15621,13 +15621,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }) {
               const liveQuery = yield* liveQueryForThread(providerThread);
               const authorizationUrl = yield* liveQuery.query.mcpAuthenticate(server).pipe(
-                Effect.mapError(
-                  () =>
-                    new ProviderMcpSignInError({
-                      server,
-                      detail: `Claude couldn't start the sign-in to ${server}.`,
-                    }),
-                ),
+                Effect.mapError((cause) => {
+                  const raw = cause instanceof Error ? cause.message : String(cause);
+                  const detail = /dynamic client registration|mcp_client_registration_unavailable/i.test(
+                    raw,
+                  )
+                    ? server.toLowerCase().includes("github")
+                      ? `GitHub MCP doesn't support browser OAuth registration directly. Run "gh auth login" in your terminal and then restart the Claude session.`
+                      : `${server} does not support browser OAuth registration directly; configure its auth token in ~/.claude.json.`
+                    : `Claude couldn't start the sign-in to ${server}.`;
+                  return new ProviderMcpSignInError({ server, detail });
+                }),
               );
               return { authorizationUrl };
             }),
@@ -15643,6 +15647,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
               // A browser on this machine may already have finished it on Claude's own page.
               if (statuses.find((status) => status.name === server)?.status === "connected") return;
+              if (callbackUrl.trim().length === 0) {
+                yield* liveQuery.query
+                  .reconnectMcpServer(server)
+                  .pipe(Effect.ignore);
+                const refreshed = yield* liveQuery.query.mcpServerStatus.pipe(
+                  Effect.orElseSucceed(() => statuses),
+                );
+                if (refreshed.find((status) => status.name === server)?.status === "connected") {
+                  return;
+                }
+                return yield* fail(
+                  "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                );
+              }
               const pasted = yield* Effect.try({
                 try: () => pastedUrl(callbackUrl).toString(),
                 catch: () =>

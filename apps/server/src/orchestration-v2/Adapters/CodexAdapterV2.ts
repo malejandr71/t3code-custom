@@ -9454,6 +9454,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // A browser on this machine may already have opened Codex's callback page.
               let delivered = true;
               if (!(yield* Deferred.isDone(signIn.succeeded))) {
+                if (callbackUrl.trim().length === 0) {
+                  return yield* fail(
+                    "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                  );
+                }
                 const callback = yield* Effect.try({
                   try: () => oauthCallbackUrl(callbackUrl, signIn.redirectUri, signIn.state),
                   catch: () =>

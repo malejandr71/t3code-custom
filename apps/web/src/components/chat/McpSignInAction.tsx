@@ -2,7 +2,7 @@ import type { EnvironmentId, ProviderThreadId, ThreadId } from "@t3tools/contrac
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT } from "gt-react";
 import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
-import { useId, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { ensureLocalApi } from "../../localApi";
@@ -61,7 +61,6 @@ export function McpSignInAction({
   const [callbackUrl, setCallbackUrl] = useState("");
   // Counts attempts, so a result that lands after a close or a restart changes nothing.
   const attempt = useRef(0);
-  if (!allowed) return null;
 
   const input = { threadId, providerThreadId, server };
   const close = () => {
@@ -84,10 +83,10 @@ export function McpSignInAction({
       done();
     } else {
       setSignIn({ phase: "ready", url: result.value.authorizationUrl });
+      void ensureLocalApi().shell.openExternal(result.value.authorizationUrl);
     }
   };
   const finish = async (url: string) => {
-    if (callbackUrl.trim().length === 0) return;
     const current = attempt.current;
     setSignIn({ phase: "finishing", url });
     const result = await complete({
@@ -101,6 +100,34 @@ export function McpSignInAction({
       done();
     }
   };
+  useEffect(() => {
+    if (!allowed || signIn?.phase !== "ready" || callbackUrl.trim().length > 0) return;
+    const current = attempt.current;
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight || current !== attempt.current) return;
+      inFlight = true;
+      void complete({
+        environmentId,
+        input: { threadId, providerThreadId, server, callbackUrl: "" },
+      })
+        .then((result) => {
+          if (cancelled || current !== attempt.current) return;
+          if (result._tag === "Success") {
+            done();
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [allowed, signIn?.phase, callbackUrl, environmentId, threadId, providerThreadId, server]);
+  if (!allowed) return null;
   const url = signIn !== null && signIn.phase !== "starting" ? signIn.url : null;
 
   return (
@@ -132,8 +159,8 @@ export function McpSignInAction({
             <DialogTitle>{gt("Sign in to {server}", { server })}</DialogTitle>
             <DialogDescription>
               <T>
-                Approve access in your browser. It then opens a page that may not load: copy that
-                page's address and paste it here.
+                Approve access in your browser. On this machine it finishes automatically once
+                approved; if the final page didn't load, paste its address below.
               </T>
             </DialogDescription>
           </DialogHeader>
@@ -167,7 +194,7 @@ export function McpSignInAction({
                   </Button>
                 </div>
                 <label className="grid gap-1.5 text-sm">
-                  <T>Address of the page your browser opened</T>
+                  <T>Callback address (optional if your browser already finished)</T>
                   <Input
                     // Browsers can hide `http://`, which the environment adds back.
                     inputMode="url"
@@ -199,9 +226,7 @@ export function McpSignInAction({
               <Button
                 type="submit"
                 form={formId}
-                disabled={
-                  url === null || signIn?.phase === "finishing" || callbackUrl.trim().length === 0
-                }
+                disabled={url === null || signIn?.phase === "finishing"}
               >
                 <T>Finish sign-in</T>
               </Button>
