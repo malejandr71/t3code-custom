@@ -820,7 +820,9 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         "Token sharing is disabled. Sign in with ChatGPT and enable token sharing.",
       );
     const now = yield* Clock.currentTimeMillis;
-    if (record.expiresAt - now > 60_000) return record;
+    // Renew 10 minutes ahead of expiry so long reasoning turns and 5-minute maintenance ticks
+    // never cross token expiration and hit OpenAI's hourly 400 Bad Request boundary.
+    if (record.expiresAt - now > 10 * 60_000) return record;
     if (record.earliestRefreshAt !== null && record.earliestRefreshAt > now) {
       if (record.expiresAt > now) return record;
       return yield* failure(
@@ -832,6 +834,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       yield* remove;
       return yield* failure("refresh", "Your ChatGPT connection expired. Sign in again.");
     }
+    const exchangeStartedAt = now;
     const tokens = yield* exchange(
       new URLSearchParams({
         grant_type: "refresh_token",
@@ -855,7 +858,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       ...record,
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
-      expiresAt: (yield* Clock.currentTimeMillis) + tokens.expires_in * 1000,
+      expiresAt: exchangeStartedAt + tokens.expires_in * 1000,
       earliestRefreshAt: earliest(tokens.earliest_refresh_at),
       scopes: tokens.scope.split(/\s+/).filter(Boolean),
     };
