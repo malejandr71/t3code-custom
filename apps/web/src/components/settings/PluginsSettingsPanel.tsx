@@ -48,6 +48,8 @@ type MainTab = "installed" | "store" | "skills" | "mcps";
 
 function sourceLabel(source: T3PluginSource): string {
   switch (source) {
+    case "t3-app":
+      return "T3 App";
     case "codex-bundled":
       return "Codex";
     case "codex-runtime":
@@ -134,7 +136,7 @@ export function PluginsSettingsPanel() {
   } = usePluginsCatalog(envId);
 
   const { data: skillsData } = useGlobalSkills(envId, true);
-  const { data: mcpsData } = useGlobalMcpServers(envId, true);
+  const { data: mcpsData, refresh: refreshMcps } = useGlobalMcpServers(envId, true);
 
   const [activeTab, setActiveTab] = useState<MainTab>(() =>
     hash === "store"
@@ -220,17 +222,15 @@ export function PluginsSettingsPanel() {
     setIsSyncing(true);
     try {
       const result = await syncFromCodex();
+      void refreshMcps();
       toastManager.add({
-        title: "Synced Codex & Claude plugins",
-        description:
-          result.syncedCount > 0
-            ? `Imported ${result.syncedCount} new plugin(s) into T3 Code (${result.catalog.totalCount} total).`
-            : `All ${result.catalog.totalCount} plugins are up to date.`,
+        title: "Migrated Plugins & MCPs to T3 App",
+        description: `${result.totalAppPluginsCount} plugin(s) & ${result.totalAppMcpsCount} MCP server(s) are now at T3 Code App level across all providers (+${result.migratedPluginsCount} new plugin(s), +${result.migratedMcpsCount} new MCP(s)).`,
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Sync failed",
+        title: "Migration failed",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
@@ -323,7 +323,7 @@ export function PluginsSettingsPanel() {
               onClick={() => void handleSyncFromCodex()}
             >
               <RefreshCwIcon className={cn("size-3.5", isSyncing && "animate-spin")} />
-              <span>{isSyncing ? "Syncing..." : "Sync All"}</span>
+              <span>{isSyncing ? "Migrating..." : "Migrate All → T3 App"}</span>
             </Button>
           </div>
         </div>
@@ -491,9 +491,17 @@ export function PluginsSettingsPanel() {
                             <span className="truncate text-sm font-semibold text-foreground">
                               {plugin.displayName}
                             </span>
-                            <Badge variant="outline" size="sm">
+                            <Badge
+                              variant={plugin.source === "t3-app" ? "default" : "outline"}
+                              size="sm"
+                            >
                               {sourceLabel(plugin.source)}
                             </Badge>
+                            {plugin.originProvider ? (
+                              <span className="text-[10px] text-muted-foreground">
+                                from {plugin.originProvider}
+                              </span>
+                            ) : null}
                           </div>
                           <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
                             {plugin.shortDescription}

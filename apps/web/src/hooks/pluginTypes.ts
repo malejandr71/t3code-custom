@@ -1,4 +1,5 @@
 export type T3PluginSource =
+  | "t3-app"
   | "t3-local"
   | "t3-store"
   | "codex-bundled"
@@ -36,6 +37,7 @@ export interface T3PluginRecord {
   readonly developerName: string;
   readonly version: string;
   readonly source: T3PluginSource;
+  readonly originProvider?: string | undefined;
   readonly brandColor?: string | undefined;
   readonly websiteUrl?: string | undefined;
   readonly hasIcon: boolean;
@@ -131,26 +133,107 @@ export interface T3GlobalSkillsResponse {
 }
 
 export type T3GlobalMcpSource =
+  | "t3-app"
   | "t3-custom"
   | "t3-plugin"
   | "codex"
   | "claude"
   | "claude-app"
   | "gemini"
-  | "opencode";
+  | "opencode"
+  | "kimi";
+
+export type T3AppMcpTransport = "http" | "sse" | "stdio";
+
+export type T3AppMcpAuthType =
+  | "none"
+  | "bearer"
+  | "api-key"
+  | "env-bearer"
+  | "headers"
+  | "oauth";
+
+export type T3AppMcpOrigin =
+  | "t3-custom"
+  | "migrated-codex"
+  | "migrated-claude"
+  | "migrated-claude-app"
+  | "migrated-plugin"
+  | "migrated-gemini"
+  | "migrated-opencode"
+  | "migrated-kimi";
 
 export interface T3GlobalMcpRecord {
   readonly id: string;
   readonly name: string;
-  readonly type: "http" | "streamable-http" | "stdio" | "unknown";
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+  readonly type: "http" | "streamable-http" | "sse" | "stdio" | "unknown";
   readonly url?: string | undefined;
+  readonly authType?: T3AppMcpAuthType | undefined;
+  readonly bearerTokenEnvVar?: string | undefined;
+  readonly apiKeyHeader?: string | undefined;
+  readonly headerKeys?: ReadonlyArray<string> | undefined;
+  readonly headersHelper?: string | undefined;
+  readonly hasSecret?: boolean | undefined;
+  readonly oauthClientId?: string | undefined;
+  readonly oauthScopes?: ReadonlyArray<string> | undefined;
   readonly command?: string | undefined;
   readonly args?: ReadonlyArray<string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly envKeys?: ReadonlyArray<string> | undefined;
+  readonly timeoutMs?: number | undefined;
   readonly source: T3GlobalMcpSource;
+  readonly origin?: T3AppMcpOrigin | undefined;
   readonly ownerName: string;
   readonly configPath: string;
+  readonly appLevel: boolean;
   readonly enabled: boolean;
   readonly removable: boolean;
+}
+
+export interface UpsertAppMcpInput {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+  readonly transport?: T3AppMcpTransport | undefined;
+  readonly type?: "http" | "streamable-http" | "sse" | "stdio" | undefined;
+  readonly url?: string | undefined;
+  readonly authType?: T3AppMcpAuthType | undefined;
+  readonly bearerToken?: string | undefined;
+  readonly bearerTokenEnvVar?: string | undefined;
+  readonly apiKeyHeader?: string | undefined;
+  readonly apiKeyValue?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly headersHelper?: string | undefined;
+  readonly oauthClientId?: string | undefined;
+  readonly oauthScopes?: ReadonlyArray<string> | undefined;
+  readonly command?: string | undefined;
+  readonly args?: ReadonlyArray<string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Record<string, string> | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+export interface TestMcpResult {
+  readonly ok: boolean;
+  readonly needsAuth?: boolean | undefined;
+  readonly status?: number | undefined;
+  readonly latencyMs: number;
+  readonly message: string;
+  readonly serverInfo?: string | undefined;
+}
+
+export interface T3MigrationResult {
+  readonly migratedPluginsCount: number;
+  readonly totalAppPluginsCount: number;
+  readonly migratedMcpsCount: number;
+  readonly totalAppMcpsCount: number;
+  readonly syncedCount: number;
+  readonly catalog: T3PluginsCatalogResponse;
+  readonly mcps: T3GlobalMcpsResponse;
 }
 
 export interface T3GlobalMcpsResponse {

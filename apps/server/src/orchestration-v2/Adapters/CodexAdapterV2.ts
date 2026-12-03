@@ -1,4 +1,5 @@
 import { pipe } from "effect/Function";
+import { buildCodexAppMcpConfigEntries } from "@t3tools/shared/appMcpServers";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
@@ -1744,6 +1745,7 @@ function codexThreadRuntimeParams(input: {
               ]),
             ),
           }),
+      ...buildCodexAppMcpConfigEntries(),
       ...(t3Server === undefined
         ? {}
         : {

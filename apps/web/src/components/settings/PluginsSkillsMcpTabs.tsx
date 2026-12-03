@@ -1,18 +1,26 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import {
+  ArrowUpRightIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  KeyRoundIcon,
+  LayersIcon,
+  Loader2Icon,
+  PencilIcon,
   PlusIcon,
+  RefreshCwIcon,
   SearchIcon,
   ServerIcon,
   SparklesIcon,
   Trash2Icon,
+  ZapIcon,
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import {
   useGlobalMcpServers,
   useGlobalSkills,
+  type T3GlobalMcpRecord,
   type T3GlobalMcpSource,
   type T3GlobalSkillSource,
 } from "../../hooks/usePlugins";
@@ -32,6 +40,7 @@ import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
+import { CreateMcpDialog } from "./CreateMcpDialog";
 
 function skillSourceLabel(source: T3GlobalSkillSource): string {
   switch (source) {
@@ -56,6 +65,8 @@ function skillSourceLabel(source: T3GlobalSkillSource): string {
 
 function mcpSourceLabel(source: T3GlobalMcpSource): string {
   switch (source) {
+    case "t3-app":
+      return "T3 App";
     case "t3-custom":
       return "T3 Custom";
     case "t3-plugin":
@@ -70,6 +81,26 @@ function mcpSourceLabel(source: T3GlobalMcpSource): string {
       return "Gemini / AGY";
     case "opencode":
       return "OpenCode";
+    case "kimi":
+      return "Kimi Code";
+  }
+}
+
+function mcpAuthBadgeLabel(mcp: T3GlobalMcpRecord): string | null {
+  if (mcp.headersHelper) return "Headers Helper";
+  switch (mcp.authType) {
+    case "bearer":
+      return "Bearer Token";
+    case "env-bearer":
+      return mcp.bearerTokenEnvVar ? `$${mcp.bearerTokenEnvVar}` : "Env Bearer";
+    case "api-key":
+      return mcp.apiKeyHeader ? `API Key (${mcp.apiKeyHeader})` : "API Key";
+    case "headers":
+      return `Headers (${mcp.headerKeys?.length ?? 1})`;
+    case "oauth":
+      return "OAuth";
+    default:
+      return null;
   }
 }
 
@@ -380,23 +411,35 @@ export function GlobalMcpsTab({
 }: {
   readonly environmentId: EnvironmentId | null;
 }) {
-  const { data, mcps, isLoading, error, refresh, toggleMcp, addMcp, removeMcp } =
-    useGlobalMcpServers(environmentId, true);
+  const {
+    data,
+    mcps,
+    isLoading,
+    error,
+    refresh,
+    toggleMcp,
+    upsertMcp,
+    testMcp,
+    migrateMcps,
+    removeMcp,
+  } = useGlobalMcpServers(environmentId, true);
 
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [addOpen, setAddOpen] = useState(false);
-  const [mcpName, setMcpName] = useState("");
-  const [mcpType, setMcpType] = useState<"http" | "streamable-http" | "stdio">("http");
-  const [mcpUrl, setMcpUrl] = useState("");
-  const [mcpCommand, setMcpCommand] = useState("");
-  const [mcpArgsText, setMcpArgsText] = useState("");
-  const [isSaving, setIsSaving] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [isMigrating, setIsMigrating] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingMcp, setEditingMcp] = useState<T3GlobalMcpRecord | null>(null);
 
   const sources = useMemo(
     () => Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]),
     [data?.sourceCounts],
+  );
+
+  const appLevelEnabledCount = useMemo(
+    () => mcps.filter((m) => m.appLevel && m.enabled).length,
+    [mcps],
   );
 
   const filtered = useMemo(() => {
@@ -406,6 +449,7 @@ export function GlobalMcpsTab({
       if (!q) return true;
       return (
         m.name.toLowerCase().includes(q) ||
+        (m.description ?? "").toLowerCase().includes(q) ||
         m.ownerName.toLowerCase().includes(q) ||
         (m.url ?? "").toLowerCase().includes(q) ||
         (m.command ?? "").toLowerCase().includes(q)
@@ -413,59 +457,100 @@ export function GlobalMcpsTab({
     });
   }, [mcps, query, sourceFilter]);
 
-  const handleAddMcp = async () => {
-    if (!mcpName.trim()) return;
-    setIsSaving(true);
+  const handleMigrateAll = async () => {
+    setIsMigrating(true);
     try {
-      await addMcp({
-        name: mcpName.trim(),
-        type: mcpType,
-        ...(mcpType !== "stdio" ? { url: mcpUrl.trim() } : {}),
-        ...(mcpType === "stdio"
-          ? {
-              command: mcpCommand.trim(),
-              args: mcpArgsText
-                .split(/\s+/)
-                .map((a) => a.trim())
-                .filter(Boolean),
-            }
-          : {}),
-      });
+      const result = await migrateMcps();
       toastManager.add({
-        title: `Added MCP server "${mcpName.trim()}"`,
+        title: "Migrated to T3 Code App level",
+        description: `${result.totalAppMcpsCount} MCP server(s) & ${result.totalAppPluginsCount} plugin(s) are now managed at T3 App level across all providers.`,
         type: "success",
       });
-      setMcpName("");
-      setMcpUrl("");
-      setMcpCommand("");
-      setMcpArgsText("");
-      setAddOpen(false);
     } catch (err) {
       toastManager.add({
-        title: "Could not add MCP server",
+        title: "Migration failed",
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
     } finally {
-      setIsSaving(false);
+      setIsMigrating(false);
+    }
+  };
+
+  const handleQuickTest = async (mcp: T3GlobalMcpRecord) => {
+    setTestingId(mcp.id);
+    try {
+      const res = await testMcp({
+        id: mcp.id,
+        name: mcp.name,
+        transport: mcp.type === "sse" ? "sse" : mcp.type === "stdio" ? "stdio" : "http",
+        ...(mcp.url ? { url: mcp.url } : {}),
+        ...(mcp.command ? { command: mcp.command } : {}),
+        ...(mcp.args ? { args: mcp.args } : {}),
+        ...(mcp.cwd ? { cwd: mcp.cwd } : {}),
+      });
+      toastManager.add({
+        title: res.ok
+          ? `${mcp.name} connected (${res.latencyMs}ms)`
+          : res.needsAuth
+            ? `${mcp.name} reachable · Needs Auth`
+            : `${mcp.name} check failed`,
+        description: res.message,
+        type: res.ok ? "success" : res.needsAuth ? "info" : "error",
+      });
+    } catch (err) {
+      toastManager.add({
+        title: `Could not test ${mcp.name}`,
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    } finally {
+      setTestingId(null);
     }
   };
 
   return (
     <div className="flex flex-col gap-4">
+      {/* App-Level Info Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/20 bg-primary/5 px-3.5 py-2.5 text-xs">
+        <div className="flex items-center gap-2 text-foreground/90">
+          <LayersIcon className="size-4 shrink-0 text-primary" />
+          <span>
+            <strong>{appLevelEnabledCount} active T3 App MCP server(s)</strong> automatically
+            injected into <strong>all providers</strong> (Claude, Codex, Kimi, ZCode, OpenCode,
+            Antigravity).
+          </span>
+        </div>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={isMigrating}
+          onClick={() => void handleMigrateAll()}
+        >
+          <RefreshCwIcon className={cn("size-3", isMigrating && "animate-spin")} />
+          <span>{isMigrating ? "Migrating..." : "Migrate from Providers"}</span>
+        </Button>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative min-w-56 flex-1">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={`Search all ${data?.totalCount ?? 0} MCP servers (name, URL, command)...`}
+            placeholder={`Search all ${data?.totalCount ?? 0} MCP servers (name, endpoint URL, command)...`}
             className="pl-8"
           />
         </div>
-        <Button size="sm" onClick={() => setAddOpen(true)}>
+        <Button
+          size="sm"
+          onClick={() => {
+            setEditingMcp(null);
+            setDialogOpen(true);
+          }}
+        >
           <PlusIcon className="size-3.5" />
-          <span>Add MCP Server</span>
+          <span>Add Custom MCP</span>
         </Button>
       </div>
 
@@ -520,6 +605,7 @@ export function GlobalMcpsTab({
           {filtered.map((mcp) => {
             const target =
               mcp.url ?? `${mcp.command ?? ""} ${(mcp.args ?? []).join(" ")}`.trim();
+            const authLabel = mcpAuthBadgeLabel(mcp);
             return (
               <div
                 key={mcp.id}
@@ -537,20 +623,61 @@ export function GlobalMcpsTab({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-sm font-semibold text-foreground">{mcp.name}</span>
                         <Badge variant="outline" size="sm">
-                          {mcp.type}
+                          {mcp.type.toUpperCase()}
                         </Badge>
+                        {authLabel ? (
+                          <Badge variant="secondary" size="sm" className="gap-1">
+                            <KeyRoundIcon className="size-2.5" />
+                            <span>{authLabel}</span>
+                          </Badge>
+                        ) : null}
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                      <p
+                        className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground"
+                        title={target}
+                      >
                         {target}
                       </p>
+                      {mcp.description ? (
+                        <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground/85">
+                          {mcp.description}
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      title="Test connection"
+                      disabled={testingId === mcp.id}
+                      onClick={() => void handleQuickTest(mcp)}
+                    >
+                      {testingId === mcp.id ? (
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                      ) : (
+                        <ZapIcon className="size-3.5 text-muted-foreground" />
+                      )}
+                    </Button>
+                    {mcp.appLevel ? (
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        title="Edit MCP server"
+                        onClick={() => {
+                          setEditingMcp(mcp);
+                          setDialogOpen(true);
+                        }}
+                      >
+                        <PencilIcon className="size-3.5 text-muted-foreground" />
+                      </Button>
+                    ) : null}
                     {mcp.removable ? (
                       <Button
                         size="icon-xs"
                         variant="ghost"
+                        title="Remove MCP server"
                         onClick={async () => {
                           await removeMcp(mcp.id);
                           toastManager.add({ title: `Removed ${mcp.name}`, type: "success" });
@@ -576,10 +703,17 @@ export function GlobalMcpsTab({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
-                  <div className="flex items-center gap-1.5">
-                    <Badge variant="secondary" size="sm">
-                      {mcpSourceLabel(mcp.source)}
-                    </Badge>
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {mcp.appLevel ? (
+                      <Badge variant="default" size="sm" className="gap-1">
+                        <ArrowUpRightIcon className="size-2.5" />
+                        <span>All Providers</span>
+                      </Badge>
+                    ) : (
+                      <Badge variant="secondary" size="sm">
+                        {mcpSourceLabel(mcp.source)}
+                      </Badge>
+                    )}
                     <span className="truncate">{mcp.ownerName}</span>
                   </div>
                   <button
@@ -588,7 +722,7 @@ export function GlobalMcpsTab({
                       void navigator.clipboard.writeText(`@mcp:${mcp.name}`);
                       toastManager.add({ title: `Copied @mcp:${mcp.name}`, type: "success" });
                     }}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
                   >
                     <CopyIcon className="size-2.5" />
                     <span>@mcp:{mcp.name}</span>
@@ -600,75 +734,17 @@ export function GlobalMcpsTab({
         </div>
       )}
 
-      {/* Add Custom MCP Server Dialog */}
-      <Dialog open={addOpen} onOpenChange={setAddOpen}>
-        <DialogPopup className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Add MCP Server</DialogTitle>
-            <DialogDescription>
-              Connect an HTTP, Streamable-HTTP, or Stdio MCP server directly to T3 Code.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogPanel>
-            <div className="flex flex-col gap-3">
-              <Input
-                value={mcpName}
-                onChange={(e) => setMcpName(e.target.value)}
-                placeholder="Server name (e.g. linear, stripe, local-db)"
-              />
-              <div className="flex items-center gap-1 rounded-lg bg-muted/60 p-1">
-                {(["http", "streamable-http", "stdio"] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setMcpType(t)}
-                    className={cn(
-                      "flex-1 cursor-pointer rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors",
-                      mcpType === t
-                        ? "bg-background text-foreground shadow-xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {t}
-                  </button>
-                ))}
-              </div>
-              {mcpType === "stdio" ? (
-                <>
-                  <Input
-                    value={mcpCommand}
-                    onChange={(e) => setMcpCommand(e.target.value)}
-                    placeholder="Command (e.g. npx)"
-                  />
-                  <Input
-                    value={mcpArgsText}
-                    onChange={(e) => setMcpArgsText(e.target.value)}
-                    placeholder="Arguments separated by space (e.g. -y @modelcontextprotocol/server-filesystem .)"
-                  />
-                </>
-              ) : (
-                <Input
-                  value={mcpUrl}
-                  onChange={(e) => setMcpUrl(e.target.value)}
-                  placeholder="https://mcp.example.com/mcp"
-                />
-              )}
-            </div>
-          </DialogPanel>
-          <DialogFooter>
-            <Button size="sm" variant="outline" onClick={() => setAddOpen(false)}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              disabled={!mcpName.trim() || isSaving}
-              onClick={() => void handleAddMcp()}
-            >
-              {isSaving ? "Adding..." : "Add MCP Server"}
-            </Button>
-          </DialogFooter>
-        </DialogPopup>
-      </Dialog>
+      {/* Codex-style Create / Edit Custom MCP Server Dialog */}
+      <CreateMcpDialog
+        open={dialogOpen}
+        onOpenChange={(nextOpen) => {
+          setDialogOpen(nextOpen);
+          if (!nextOpen) setEditingMcp(null);
+        }}
+        initialMcp={editingMcp}
+        onSave={upsertMcp}
+        onTest={testMcp}
+      />
     </div>
   );
 }

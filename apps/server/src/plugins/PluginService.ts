@@ -1,8 +1,20 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+  getAppMcpServersPath,
+  loadAppMcpStore,
+  resolveHeadersForAppMcpSync,
+  sanitizeMcpServerKey,
+  saveAppMcpStore,
+  type T3AppMcpAuthType,
+  type T3AppMcpOrigin,
+  type T3AppMcpServerRecord,
+  type T3AppMcpTransport,
+} from "@t3tools/shared/appMcpServers";
 
 export type T3PluginSource =
+  | "t3-app"
   | "t3-local"
   | "t3-store"
   | "codex-bundled"
@@ -40,6 +52,7 @@ export interface T3PluginRecord {
   readonly developerName: string;
   readonly version: string;
   readonly source: T3PluginSource;
+  readonly originProvider?: string | undefined;
   readonly brandColor?: string | undefined;
   readonly websiteUrl?: string | undefined;
   readonly hasIcon: boolean;
@@ -93,26 +106,77 @@ export interface T3GlobalSkillsResponse {
 }
 
 export type T3GlobalMcpSource =
+  | "t3-app"
   | "t3-custom"
   | "t3-plugin"
   | "codex"
   | "claude"
   | "claude-app"
   | "gemini"
-  | "opencode";
+  | "opencode"
+  | "kimi";
 
 export interface T3GlobalMcpRecord {
   readonly id: string;
   readonly name: string;
-  readonly type: "http" | "streamable-http" | "stdio" | "unknown";
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+  readonly type: "http" | "streamable-http" | "sse" | "stdio" | "unknown";
   readonly url?: string | undefined;
+  readonly authType?: T3AppMcpAuthType | undefined;
+  readonly bearerTokenEnvVar?: string | undefined;
+  readonly apiKeyHeader?: string | undefined;
+  readonly headerKeys?: ReadonlyArray<string> | undefined;
+  readonly headersHelper?: string | undefined;
+  readonly hasSecret?: boolean | undefined;
+  readonly oauthClientId?: string | undefined;
+  readonly oauthScopes?: ReadonlyArray<string> | undefined;
   readonly command?: string | undefined;
   readonly args?: ReadonlyArray<string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly envKeys?: ReadonlyArray<string> | undefined;
+  readonly timeoutMs?: number | undefined;
   readonly source: T3GlobalMcpSource;
+  readonly origin?: T3AppMcpOrigin | undefined;
   readonly ownerName: string;
   readonly configPath: string;
+  readonly appLevel: boolean;
   readonly enabled: boolean;
   readonly removable: boolean;
+}
+
+export interface UpsertAppMcpInput {
+  readonly id?: string | undefined;
+  readonly name: string;
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+  readonly transport?: T3AppMcpTransport | undefined;
+  readonly type?: "http" | "streamable-http" | "sse" | "stdio" | undefined;
+  readonly url?: string | undefined;
+  readonly authType?: T3AppMcpAuthType | undefined;
+  readonly bearerToken?: string | undefined;
+  readonly bearerTokenEnvVar?: string | undefined;
+  readonly apiKeyHeader?: string | undefined;
+  readonly apiKeyValue?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
+  readonly headersHelper?: string | undefined;
+  readonly oauthClientId?: string | undefined;
+  readonly oauthScopes?: ReadonlyArray<string> | undefined;
+  readonly command?: string | undefined;
+  readonly args?: ReadonlyArray<string> | undefined;
+  readonly cwd?: string | undefined;
+  readonly env?: Record<string, string> | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly enabled?: boolean | undefined;
+}
+
+export interface TestMcpResult {
+  readonly ok: boolean;
+  readonly needsAuth?: boolean | undefined;
+  readonly status?: number | undefined;
+  readonly latencyMs: number;
+  readonly message: string;
+  readonly serverInfo?: string | undefined;
 }
 
 export interface T3GlobalMcpsResponse {
@@ -748,6 +812,12 @@ async function loadPluginFromDirectory(input: {
       ? input.state.enabledById[id]!
       : defaultEnabled;
 
+  const originMeta = await readJsonSafe(path.join(rootPath, ".t3-app-origin.json"));
+  const originProvider =
+    typeof originMeta?.originProvider === "string" && originMeta.originProvider.trim()
+      ? originMeta.originProvider.trim()
+      : undefined;
+
   const hasIcon = iconPath !== undefined || remoteIconUrl !== undefined;
   const iconUrl = iconPath
     ? `/api/plugins/${encodeURIComponent(id)}/icon`
@@ -765,13 +835,15 @@ async function loadPluginFromDirectory(input: {
       developerName,
       version,
       source: input.source,
+      ...(originProvider ? { originProvider } : {}),
       ...(brandColor ? { brandColor } : {}),
       ...(websiteUrl ? { websiteUrl } : {}),
       hasIcon,
       ...(iconUrl ? { iconUrl } : {}),
       enabled,
       installedInT3: input.installedInT3,
-      removable: input.source === "t3-local" || input.source === "t3-store",
+      removable:
+        input.source === "t3-app" || input.source === "t3-local" || input.source === "t3-store",
       capabilities,
       defaultPrompts,
       skills,
@@ -977,11 +1049,13 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
       return;
     }
     const existingScore =
+      (existing.record.source === "t3-app" ? 12 : 0) +
       (existing.record.installedInT3 ? 4 : 0) +
       (existing.record.hasIcon ? 2 : 0) +
       existing.record.mcpServers.length * 2 +
       existing.record.skills.length;
     const nextScore =
+      (entry.record.source === "t3-app" ? 12 : 0) +
       (entry.record.installedInT3 ? 4 : 0) +
       (entry.record.hasIcon ? 2 : 0) +
       entry.record.mcpServers.length * 2 +
@@ -999,21 +1073,23 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
       if (!top.isDirectory() || top.name.startsWith(".")) continue;
       const topPath = path.join(t3PluginsDir, top.name);
       const sourceForGroup: T3PluginSource =
-        top.name === "codex-bundled"
-          ? "codex-bundled"
-          : top.name === "codex-runtime"
-            ? "codex-runtime"
-            : top.name === "codex-curated"
-              ? "codex-curated"
-              : top.name === "claude-official"
-                ? "claude-official"
-                : top.name === "claude-code"
-                  ? "claude-plugin"
-                  : top.name === "claude-app"
-                    ? "claude-app"
-                    : top.name === "store"
-                      ? "t3-store"
-                      : "t3-local";
+        top.name === "app"
+          ? "t3-app"
+          : top.name === "codex-bundled"
+            ? "codex-bundled"
+            : top.name === "codex-runtime"
+              ? "codex-runtime"
+              : top.name === "codex-curated"
+                ? "codex-curated"
+                : top.name === "claude-official"
+                  ? "claude-official"
+                  : top.name === "claude-code"
+                    ? "claude-plugin"
+                    : top.name === "claude-app"
+                      ? "claude-app"
+                      : top.name === "store"
+                        ? "t3-store"
+                        : "t3-local";
 
       const isDirectPlugin =
         (await pathExists(path.join(topPath, ".codex-plugin", "plugin.json"))) ||
@@ -1138,6 +1214,16 @@ export async function getInstalledPluginSlugs(baseDir: string): Promise<Set<stri
   return new Set(entries.map((e) => e.record.slug));
 }
 
+export interface T3MigrationResult {
+  readonly migratedPluginsCount: number;
+  readonly totalAppPluginsCount: number;
+  readonly migratedMcpsCount: number;
+  readonly totalAppMcpsCount: number;
+  readonly syncedCount: number;
+  readonly catalog: T3PluginsCatalogResponse;
+  readonly mcps: T3GlobalMcpsResponse;
+}
+
 export async function setPluginEnabled(
   baseDir: string,
   pluginId: string,
@@ -1149,13 +1235,40 @@ export async function setPluginEnabled(
   return listPluginsCatalog(baseDir);
 }
 
-export async function syncCodexPluginsToT3(
-  baseDir: string,
-): Promise<{ readonly syncedCount: number; readonly catalog: T3PluginsCatalogResponse }> {
+function originLabelForPluginSource(source: T3PluginSource): string {
+  switch (source) {
+    case "codex-bundled":
+      return "Codex";
+    case "codex-runtime":
+      return "Codex Runtime";
+    case "codex-curated":
+      return "Codex Curated";
+    case "claude-plugin":
+      return "Claude Code";
+    case "claude-official":
+      return "Claude Official";
+    case "claude-app":
+      return "Claude App";
+    case "gemini-plugin":
+      return "Gemini / AGY";
+    case "t3-store":
+      return "T3 Store";
+    case "t3-local":
+      return "T3 Local";
+    case "t3-app":
+      return "T3 App";
+  }
+}
+
+export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationResult> {
   const t3PluginsDir = getT3PluginsDir(baseDir);
-  await fs.mkdir(t3PluginsDir, { recursive: true });
+  const appPluginsDir = path.join(t3PluginsDir, "app");
+  await fs.mkdir(appPluginsDir, { recursive: true });
   const state = await loadState(baseDir);
-  let syncedCount = 0;
+  const home = getRealHomeDir();
+  const now = new Date().toISOString();
+
+  let migratedPluginsCount = 0;
 
   const copyFilter = (srcPath: string): boolean => {
     const base = path.basename(srcPath);
@@ -1169,53 +1282,26 @@ export async function syncCodexPluginsToT3(
     );
   };
 
-  // 1. Sync Codex & ChatGPT plugins
-  for (const src of codexPluginSourceDirs()) {
-    if (!(await pathExists(src.dir))) continue;
-    const targetGroupDir = path.join(t3PluginsDir, src.groupDirName);
-    await fs.mkdir(targetGroupDir, { recursive: true });
-    const entries = await fs.readdir(src.dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      const resolvedRoot = await resolvePluginRootDir(path.join(src.dir, entry.name));
-      if (!resolvedRoot) continue;
-      const parsed = await loadPluginFromDirectory({
-        dirPath: resolvedRoot,
-        fallbackSlug: entry.name,
-        source: src.source,
-        installedInT3: true,
-        state,
-      });
-      if (!parsed) continue;
-      const destDir = path.join(targetGroupDir, parsed.record.id);
-      if (!(await pathExists(destDir))) {
-        await fs.cp(resolvedRoot, destDir, {
-          recursive: true,
-          force: true,
-          dereference: false,
-          errorOnExist: false,
-          filter: copyFilter,
-        });
-        syncedCount += 1;
-      }
-    }
-  }
-
-  // 2. Sync ALL Claude Code (installed + official marketplace) & Claude Desktop App plugins
-  for (const candidate of await discoverClaudePluginCandidates()) {
-    const resolvedRoot = await resolvePluginRootDir(candidate.dirPath);
-    if (!resolvedRoot) continue;
+  const promotePluginDir = async (
+    dirPath: string,
+    fallbackSlug: string,
+    source: T3PluginSource,
+  ): Promise<void> => {
+    const resolvedRoot = await resolvePluginRootDir(dirPath);
+    if (!resolvedRoot) return;
     const parsed = await loadPluginFromDirectory({
       dirPath: resolvedRoot,
-      fallbackSlug: candidate.fallbackSlug,
-      source: candidate.source,
+      fallbackSlug,
+      source,
       installedInT3: true,
       state,
     });
-    if (!parsed) continue;
-    const targetGroupDir = path.join(t3PluginsDir, candidate.groupDirName);
-    await fs.mkdir(targetGroupDir, { recursive: true });
-    const destDir = path.join(targetGroupDir, parsed.record.id);
+    if (!parsed) return;
+    const destDir = path.join(appPluginsDir, parsed.record.id);
+    const originMetaPath = path.join(destDir, ".t3-app-origin.json");
+    if (await pathExists(originMetaPath)) {
+      return;
+    }
     if (!(await pathExists(destDir))) {
       await fs.cp(resolvedRoot, destDir, {
         recursive: true,
@@ -1224,16 +1310,383 @@ export async function syncCodexPluginsToT3(
         errorOnExist: false,
         filter: copyFilter,
       });
-      syncedCount += 1;
+    }
+    await fs
+      .writeFile(
+        originMetaPath,
+        `${JSON.stringify(
+          {
+            originProvider: originLabelForPluginSource(source),
+            originalSource: source,
+            originalPath: resolvedRoot,
+            migratedAt: now,
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      )
+      .catch(() => undefined);
+    migratedPluginsCount += 1;
+  };
+
+  // 1. Promote ALL Codex & ChatGPT plugins into ~/.t3/plugins/app/<id>
+  for (const src of codexPluginSourceDirs()) {
+    if (!(await pathExists(src.dir))) continue;
+    const entries = await fs.readdir(src.dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      await promotePluginDir(path.join(src.dir, entry.name), entry.name, src.source);
     }
   }
 
-  state.lastSyncedAt = new Date().toISOString();
-  await saveState(baseDir, state);
-  return {
-    syncedCount,
-    catalog: await listPluginsCatalog(baseDir),
+  // 2. Promote ALL Claude Code, Claude Official & Claude Desktop App plugins
+  for (const candidate of await discoverClaudePluginCandidates()) {
+    await promotePluginDir(candidate.dirPath, candidate.fallbackSlug, candidate.source);
+  }
+
+  // 3. Promote ALL Gemini / Antigravity plugins
+  const geminiPluginsDir = path.join(home, ".gemini", "config", "plugins");
+  if (await pathExists(geminiPluginsDir)) {
+    const entries = await fs.readdir(geminiPluginsDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      await promotePluginDir(path.join(geminiPluginsDir, entry.name), entry.name, "gemini-plugin");
+    }
+  }
+
+  // 4. Promote any previously synced provider-bucket folders inside ~/.t3/plugins/*
+  const legacyBuckets: ReadonlyArray<{ readonly dir: string; readonly source: T3PluginSource }> = [
+    { dir: "codex-bundled", source: "codex-bundled" },
+    { dir: "codex-runtime", source: "codex-runtime" },
+    { dir: "codex-curated", source: "codex-curated" },
+    { dir: "claude-code", source: "claude-plugin" },
+    { dir: "claude-official", source: "claude-official" },
+    { dir: "claude-app", source: "claude-app" },
+  ];
+  for (const bucket of legacyBuckets) {
+    const bucketDir = path.join(t3PluginsDir, bucket.dir);
+    if (!(await pathExists(bucketDir))) continue;
+    const entries = await fs.readdir(bucketDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      await promotePluginDir(path.join(bucketDir, entry.name), entry.name, bucket.source);
+    }
+  }
+
+  // 5. Promote ALL MCP Servers from every provider into ~/.t3/userdata/app-mcp-servers.json
+  const appStore = await loadAppMcpStore(baseDir);
+  const servers: T3AppMcpServerRecord[] = [...appStore.servers];
+  const seenKeys = new Set<string>(
+    servers.map((s) => sanitizeMcpServerKey(s.name).toLowerCase()).filter(Boolean),
+  );
+  const RESERVED_NAMES = new Set(["t3-code", "t3-code-direct", "t3_code", "t3_code_direct"]);
+  let migratedMcpsCount = 0;
+
+  const promoteMcpCandidate = (
+    rec: Omit<T3AppMcpServerRecord, "id" | "createdAt" | "updatedAt">,
+  ): void => {
+    const key = sanitizeMcpServerKey(rec.name).toLowerCase();
+    if (!key || RESERVED_NAMES.has(key) || seenKeys.has(key)) return;
+    if (rec.transport !== "stdio") {
+      if (!rec.url || !/^https?:\/\//i.test(rec.url) || rec.url.includes("${")) return;
+    }
+    if (rec.transport === "stdio" && !rec.command) return;
+    seenKeys.add(key);
+    servers.push({
+      ...rec,
+      id: `app:${key}`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    migratedMcpsCount += 1;
   };
+
+  // 5a. Existing T3 legacy custom MCPs
+  for (const custom of state.customMcpServers) {
+    const transport: T3AppMcpTransport = custom.type === "stdio" ? "stdio" : "http";
+    promoteMcpCandidate({
+      name: custom.name,
+      transport,
+      ...(custom.url ? { url: custom.url } : {}),
+      ...(custom.command ? { command: custom.command } : {}),
+      ...(custom.args ? { args: custom.args } : {}),
+      authType: "none",
+      origin: "t3-custom",
+      originDetail: "T3 Custom",
+      enabled:
+        typeof state.mcpEnabledById[custom.id] === "boolean"
+          ? state.mcpEnabledById[custom.id]!
+          : custom.enabled,
+    });
+  }
+
+  // Helper for JSON mcpServers objects (Claude, Claude Desktop, Gemini, Kimi, OpenCode)
+  const ingestJsonMcpMap = (
+    mcpMap: Record<string, unknown>,
+    origin: T3AppMcpOrigin,
+    originDetail: string,
+    defaultEnabled = true,
+  ) => {
+    for (const [name, rawDef] of Object.entries(mcpMap)) {
+      if (!rawDef || typeof rawDef !== "object" || Array.isArray(rawDef)) continue;
+      const def = rawDef as Record<string, unknown>;
+      if (def.disabled === true || def.enabled === false) {
+        // Still migrate, just keep disabled
+      }
+      const rawUrl = typeof def.url === "string" && def.url.trim() ? def.url.trim() : undefined;
+      const rawType = typeof def.type === "string" ? def.type.toLowerCase() : "";
+      let command: string | undefined;
+      let args: string[] | undefined;
+
+      // OpenCode format: command: ["npx", "-y", "..."]
+      if (Array.isArray(def.command)) {
+        const parts = def.command.filter((p): p is string => typeof p === "string" && p.length > 0);
+        if (parts.length > 0) {
+          command = parts[0];
+          args = parts.slice(1);
+        }
+      } else if (typeof def.command === "string" && def.command.trim()) {
+        command = def.command.trim();
+        args = Array.isArray(def.args)
+          ? def.args.filter((a): a is string => typeof a === "string")
+          : undefined;
+      }
+      if (!rawUrl && !command) continue;
+
+      const transport: T3AppMcpTransport =
+        rawType === "sse"
+          ? "sse"
+          : rawType === "stdio" || rawType === "local"
+            ? "stdio"
+            : rawUrl
+              ? "http"
+              : "stdio";
+
+      const headersRaw =
+        def.headers && typeof def.headers === "object" && !Array.isArray(def.headers)
+          ? Object.fromEntries(
+              Object.entries(def.headers as Record<string, unknown>).filter(
+                (entry): entry is [string, string] => typeof entry[1] === "string",
+              ),
+            )
+          : undefined;
+      const envRaw =
+        (def.env ?? def.environment) &&
+        typeof (def.env ?? def.environment) === "object" &&
+        !Array.isArray(def.env ?? def.environment)
+          ? Object.fromEntries(
+              Object.entries((def.env ?? def.environment) as Record<string, unknown>).filter(
+                (entry): entry is [string, string] => typeof entry[1] === "string",
+              ),
+            )
+          : undefined;
+
+      const headersHelper =
+        typeof def.headersHelper === "string" && def.headersHelper.trim()
+          ? def.headersHelper.trim()
+          : undefined;
+      const bearerTokenEnvVar =
+        typeof def.bearer_token_env_var === "string" && def.bearer_token_env_var.trim()
+          ? def.bearer_token_env_var.trim()
+          : undefined;
+      const cwd = typeof def.cwd === "string" && def.cwd.trim() ? def.cwd.trim() : undefined;
+
+      let authType: T3AppMcpAuthType = "none";
+      if (bearerTokenEnvVar) {
+        authType = "env-bearer";
+      } else if (headersRaw && Object.keys(headersRaw).length > 0) {
+        authType = "headers";
+      } else if (def.oauth && def.oauth !== false) {
+        authType = "oauth";
+      }
+
+      const isEnabled =
+        def.disabled === true || def.enabled === false ? false : defaultEnabled;
+
+      promoteMcpCandidate({
+        name,
+        transport,
+        ...(rawUrl ? { url: rawUrl } : {}),
+        authType,
+        ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
+        ...(headersRaw && Object.keys(headersRaw).length > 0 ? { headers: headersRaw } : {}),
+        ...(headersHelper ? { headersHelper } : {}),
+        ...(command ? { command } : {}),
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(envRaw && Object.keys(envRaw).length > 0 ? { env: envRaw } : {}),
+        origin,
+        originDetail,
+        enabled: isEnabled,
+      });
+    }
+  };
+
+  // 5b. Claude Code (~/.claude.json top-level + project-scoped)
+  const claudeJson = await readJsonSafe(path.join(home, ".claude.json"));
+  if (claudeJson) {
+    if (claudeJson.mcpServers && typeof claudeJson.mcpServers === "object") {
+      ingestJsonMcpMap(
+        claudeJson.mcpServers as Record<string, unknown>,
+        "migrated-claude",
+        "Claude Code",
+        true,
+      );
+    }
+    if (claudeJson.projects && typeof claudeJson.projects === "object") {
+      for (const [projPath, projRaw] of Object.entries(
+        claudeJson.projects as Record<string, unknown>,
+      )) {
+        if (!projRaw || typeof projRaw !== "object") continue;
+        const proj = projRaw as Record<string, unknown>;
+        if (proj.mcpServers && typeof proj.mcpServers === "object") {
+          ingestJsonMcpMap(
+            proj.mcpServers as Record<string, unknown>,
+            "migrated-claude",
+            `Claude (${path.basename(projPath) || "project"})`,
+            true,
+          );
+        }
+      }
+    }
+  }
+
+  // 5c. Codex (~/.codex/config.toml)
+  const codexTomlPath = path.join(home, ".codex", "config.toml");
+  if (await pathExists(codexTomlPath)) {
+    const raw = await fs.readFile(codexTomlPath, "utf8").catch(() => "");
+    for (const mcp of parseTomlMcpServers(raw)) {
+      const isCodexInternal = mcp.name === "node_repl";
+      const transport: T3AppMcpTransport = mcp.url ? "http" : "stdio";
+      const authType: T3AppMcpAuthType = mcp.bearerTokenEnvVar
+        ? "env-bearer"
+        : mcp.httpHeaders && Object.keys(mcp.httpHeaders).length > 0
+          ? "headers"
+          : "none";
+      promoteMcpCandidate({
+        name: mcp.name,
+        transport,
+        ...(mcp.url ? { url: mcp.url } : {}),
+        authType,
+        ...(mcp.bearerTokenEnvVar ? { bearerTokenEnvVar: mcp.bearerTokenEnvVar } : {}),
+        ...(mcp.httpHeaders && Object.keys(mcp.httpHeaders).length > 0
+          ? { headers: mcp.httpHeaders }
+          : {}),
+        ...(mcp.command ? { command: mcp.command } : {}),
+        ...(mcp.args && mcp.args.length > 0 ? { args: mcp.args } : {}),
+        ...(mcp.cwd ? { cwd: mcp.cwd } : {}),
+        ...(mcp.env && Object.keys(mcp.env).length > 0 ? { env: mcp.env } : {}),
+        ...(mcp.timeoutMs ? { timeoutMs: mcp.timeoutMs } : {}),
+        origin: "migrated-codex",
+        originDetail: isCodexInternal ? "Codex (internal)" : "Codex config.toml",
+        enabled: !isCodexInternal && mcp.enabled !== false,
+      });
+    }
+  }
+
+  // 5d. Claude Desktop, Gemini CLI, Kimi Code, OpenCode
+  const extraJsonFiles: ReadonlyArray<{
+    readonly file: string;
+    readonly origin: T3AppMcpOrigin;
+    readonly detail: string;
+  }> = [
+    {
+      file: path.join(home, ".config", "Claude", "claude_desktop_config.json"),
+      origin: "migrated-claude-app",
+      detail: "Claude Desktop",
+    },
+    {
+      file: path.join(home, ".gemini", "settings.json"),
+      origin: "migrated-gemini",
+      detail: "Gemini / AGY",
+    },
+    {
+      file: path.join(home, ".kimi", "mcp.json"),
+      origin: "migrated-kimi",
+      detail: "Kimi Code",
+    },
+    {
+      file: path.join(home, ".config", "opencode", "opencode.json"),
+      origin: "migrated-opencode",
+      detail: "OpenCode",
+    },
+    {
+      file: path.join(home, ".config", "opencode", "config.json"),
+      origin: "migrated-opencode",
+      detail: "OpenCode",
+    },
+  ];
+  for (const src of extraJsonFiles) {
+    const parsed = await readJsonSafe(src.file);
+    if (!parsed) continue;
+    if (parsed.mcpServers && typeof parsed.mcpServers === "object") {
+      ingestJsonMcpMap(parsed.mcpServers as Record<string, unknown>, src.origin, src.detail, true);
+    }
+    if (parsed.mcp && typeof parsed.mcp === "object") {
+      ingestJsonMcpMap(parsed.mcp as Record<string, unknown>, src.origin, src.detail, true);
+    }
+  }
+
+  // 5e. Plugin-bundled .mcp.json servers (disabled by default unless explicitly enabled so
+  // unauthenticated SaaS OAuth endpoints do not slow down session startup until toggled on)
+  const catalogEntries = await scanAllPluginEntries(baseDir);
+  for (const entry of catalogEntries) {
+    const p = entry.record;
+    for (const mcp of p.mcpServers) {
+      const legacyId = `plugin:${p.id}:${normalizeSlug(mcp.name)}`;
+      const isInternalPluginMcp = mcp.name === "codex_app" || mcp.name === "codex-security";
+      const explicitlyEnabled = !isInternalPluginMcp && state.mcpEnabledById[legacyId] === true;
+      const transport: T3AppMcpTransport = mcp.type === "stdio" ? "stdio" : "http";
+      const resolvedCommand =
+        mcp.command && mcp.command.startsWith("./")
+          ? path.resolve(p.rootPath, mcp.command)
+          : mcp.command;
+      promoteMcpCandidate({
+        name: mcp.name,
+        transport,
+        ...(mcp.url ? { url: mcp.url } : {}),
+        ...(resolvedCommand ? { command: resolvedCommand } : {}),
+        ...(mcp.args && mcp.args.length > 0 ? { args: mcp.args } : {}),
+        ...(resolvedCommand && mcp.command?.startsWith("./") ? { cwd: p.rootPath } : {}),
+        authType: mcp.url ? "oauth" : "none",
+        origin: "migrated-plugin",
+        originDetail: `Plugin: ${p.displayName}`,
+        enabled: explicitlyEnabled,
+      });
+    }
+  }
+
+  await saveAppMcpStore(baseDir, {
+    version: 1,
+    migratedAt: now,
+    servers,
+  });
+
+  state.lastSyncedAt = now;
+  await saveState(baseDir, state);
+
+  const catalog = await listPluginsCatalog(baseDir);
+  const mcps = await listAllGlobalMcps(baseDir);
+  const totalAppPluginsCount = catalog.plugins.filter(
+    (p) => p.source === "t3-app" || p.source === "t3-local" || p.source === "t3-store",
+  ).length;
+
+  return {
+    migratedPluginsCount,
+    totalAppPluginsCount,
+    migratedMcpsCount,
+    totalAppMcpsCount: servers.length,
+    syncedCount: migratedPluginsCount,
+    catalog,
+    mcps,
+  };
+}
+
+export async function syncCodexPluginsToT3(
+  baseDir: string,
+): Promise<T3MigrationResult> {
+  return migrateAllToT3App(baseDir);
 }
 
 export async function installLocalPlugin(
@@ -1389,7 +1842,7 @@ export async function removeLocalPlugin(
   baseDir: string,
   pluginId: string,
 ): Promise<T3PluginsCatalogResponse> {
-  for (const group of ["local", "store"]) {
+  for (const group of ["app", "local", "store"]) {
     const dir = path.join(getT3PluginsDir(baseDir), group, pluginId);
     if (await pathExists(dir)) {
       await fs.rm(dir, { recursive: true, force: true });
@@ -1652,18 +2105,33 @@ export async function removeStandaloneSkill(
 // GLOBAL MCP SERVERS REGISTRY (ALL MCPs across Codex, Claude, Gemini, Plugins)
 // ============================================================================
 
-function parseTomlMcpServers(tomlContent: string): Array<{
-  readonly name: string;
-  readonly url?: string | undefined;
-  readonly command?: string | undefined;
-  readonly args?: ReadonlyArray<string> | undefined;
-}> {
-  const servers = new Map<
-    string,
-    { name: string; url?: string; command?: string; args?: string[] }
-  >();
+interface ParsedTomlMcpServer {
+  name: string;
+  url?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  bearerTokenEnvVar?: string;
+  httpHeaders?: Record<string, string>;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+  enabled?: boolean;
+}
+
+function parseInlineTomlStringMap(inlineText: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const match of inlineText.matchAll(/(?:"([^"]+)"|([A-Za-z0-9_.-]+))\s*=\s*"([^"]*)"/g)) {
+    const key = match[1] ?? match[2];
+    const val = match[3];
+    if (key && val !== undefined) out[key] = val;
+  }
+  return out;
+}
+
+function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
+  const servers = new Map<string, ParsedTomlMcpServer>();
   let currentName: string | null = null;
-  let inSubTable = false;
+  let subTable: "env" | "http_headers" | "other" | null = null;
 
   for (const rawLine of tomlContent.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -1674,25 +2142,78 @@ function parseTomlMcpServers(tomlContent: string): Array<{
       const mcpMatch = /^mcp_servers\.([a-zA-Z0-9_"-]+)(?:\.(.+))?$/.exec(sec);
       if (mcpMatch?.[1]) {
         currentName = mcpMatch[1].replace(/^["']|["']$/g, "");
-        inSubTable = Boolean(mcpMatch[2]);
+        const sub = mcpMatch[2]?.trim();
+        subTable =
+          sub === "env"
+            ? "env"
+            : sub === "http_headers"
+              ? "http_headers"
+              : sub
+                ? "other"
+                : null;
         if (!servers.has(currentName)) {
           servers.set(currentName, { name: currentName });
         }
       } else {
         currentName = null;
-        inSubTable = false;
+        subTable = null;
       }
       continue;
     }
-    if (!currentName || inSubTable) continue;
+    if (!currentName) continue;
     const entry = servers.get(currentName)!;
+
+    if (subTable === "env" || subTable === "http_headers") {
+      const kvMatch = /^(?:"([^"]+)"|([A-Za-z0-9_.-]+))\s*=\s*"([^"]*)"/.exec(line);
+      if (kvMatch) {
+        const key = kvMatch[1] ?? kvMatch[2];
+        const val = kvMatch[3];
+        if (key && val !== undefined) {
+          if (subTable === "env") {
+            entry.env = { ...(entry.env ?? {}), [key]: val };
+          } else {
+            entry.httpHeaders = { ...(entry.httpHeaders ?? {}), [key]: val };
+          }
+        }
+      }
+      continue;
+    }
+    if (subTable !== null) continue;
+
     const urlMatch = /^url\s*=\s*"([^"]+)"/.exec(line);
     if (urlMatch?.[1]) entry.url = urlMatch[1];
     const cmdMatch = /^command\s*=\s*"([^"]+)"/.exec(line);
     if (cmdMatch?.[1]) entry.command = cmdMatch[1];
+    const cwdMatch = /^cwd\s*=\s*"([^"]+)"/.exec(line);
+    if (cwdMatch?.[1]) entry.cwd = cwdMatch[1];
+    const bearerEnvMatch = /^bearer_token_env_var\s*=\s*"([^"]+)"/.exec(line);
+    if (bearerEnvMatch?.[1]) entry.bearerTokenEnvVar = bearerEnvMatch[1];
+    const enabledMatch = /^enabled\s*=\s*(true|false)/.exec(line);
+    if (enabledMatch?.[1]) entry.enabled = enabledMatch[1] === "true";
+    const timeoutMatch = /^(?:tool_timeout_sec|startup_timeout_sec)\s*=\s*([0-9]+(?:\.[0-9]+)?)/.exec(
+      line,
+    );
+    if (timeoutMatch?.[1]) {
+      const secs = Number(timeoutMatch[1]);
+      if (Number.isFinite(secs) && secs > 0) entry.timeoutMs = Math.round(secs * 1000);
+    }
     const argsMatch = /^args\s*=\s*\[([^\]]*)\]/.exec(line);
     if (argsMatch?.[1] !== undefined) {
       entry.args = Array.from(argsMatch[1].matchAll(/"([^"]*)"/g)).map((m) => m[1]!);
+    }
+    const inlineHeadersMatch = /^http_headers\s*=\s*\{([^}]*)\}/.exec(line);
+    if (inlineHeadersMatch?.[1] !== undefined) {
+      const parsed = parseInlineTomlStringMap(inlineHeadersMatch[1]);
+      if (Object.keys(parsed).length > 0) {
+        entry.httpHeaders = { ...(entry.httpHeaders ?? {}), ...parsed };
+      }
+    }
+    const inlineEnvMatch = /^env\s*=\s*\{([^}]*)\}/.exec(line);
+    if (inlineEnvMatch?.[1] !== undefined) {
+      const parsed = parseInlineTomlStringMap(inlineEnvMatch[1]);
+      if (Object.keys(parsed).length > 0) {
+        entry.env = { ...(entry.env ?? {}), ...parsed };
+      }
     }
   }
   return Array.from(servers.values()).filter((s) => s.url || s.command);
@@ -1702,14 +2223,59 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
   const state = await loadState(baseDir);
   const home = getRealHomeDir();
   const byId = new Map<string, T3GlobalMcpRecord>();
+  const seenSafeNames = new Set<string>();
+  const appConfigPath = getAppMcpServersPath(baseDir);
 
   const registerMcp = (rec: T3GlobalMcpRecord) => {
+    const safeName = sanitizeMcpServerKey(rec.name).toLowerCase();
+    if (!rec.appLevel && safeName && seenSafeNames.has(safeName)) {
+      return;
+    }
     if (!byId.has(rec.id)) {
       byId.set(rec.id, rec);
+      if (safeName) seenSafeNames.add(safeName);
     }
   };
 
-  // 1. Custom user-added MCP servers
+  // 1. T3 Code App-Level MCP servers (active across ALL providers!)
+  const appStore = await loadAppMcpStore(baseDir);
+  for (const rec of appStore.servers) {
+    const headerKeys = rec.headers ? Object.keys(rec.headers) : undefined;
+    const envKeys = rec.env ? Object.keys(rec.env) : undefined;
+    const hasSecret = Boolean(
+      rec.bearerToken || rec.apiKeyValue || (headerKeys && headerKeys.length > 0),
+    );
+    registerMcp({
+      id: rec.id,
+      name: rec.name,
+      ...(rec.displayName ? { displayName: rec.displayName } : {}),
+      ...(rec.description ? { description: rec.description } : {}),
+      type: rec.transport,
+      ...(rec.url ? { url: rec.url } : {}),
+      ...(rec.authType ? { authType: rec.authType } : {}),
+      ...(rec.bearerTokenEnvVar ? { bearerTokenEnvVar: rec.bearerTokenEnvVar } : {}),
+      ...(rec.apiKeyHeader ? { apiKeyHeader: rec.apiKeyHeader } : {}),
+      ...(headerKeys && headerKeys.length > 0 ? { headerKeys } : {}),
+      ...(rec.headersHelper ? { headersHelper: rec.headersHelper } : {}),
+      hasSecret,
+      ...(rec.oauthClientId ? { oauthClientId: rec.oauthClientId } : {}),
+      ...(rec.oauthScopes && rec.oauthScopes.length > 0 ? { oauthScopes: rec.oauthScopes } : {}),
+      ...(rec.command ? { command: rec.command } : {}),
+      ...(rec.args && rec.args.length > 0 ? { args: rec.args } : {}),
+      ...(rec.cwd ? { cwd: rec.cwd } : {}),
+      ...(envKeys && envKeys.length > 0 ? { envKeys } : {}),
+      ...(rec.timeoutMs ? { timeoutMs: rec.timeoutMs } : {}),
+      source: rec.origin === "t3-custom" ? "t3-custom" : "t3-app",
+      origin: rec.origin,
+      ownerName: rec.originDetail || (rec.origin === "t3-custom" ? "T3 Custom" : "T3 App"),
+      configPath: appConfigPath,
+      appLevel: true,
+      enabled: rec.enabled,
+      removable: true,
+    });
+  }
+
+  // 2. Legacy custom user-added MCP servers (not yet migrated)
   for (const custom of state.customMcpServers) {
     registerMcp({
       id: custom.id,
@@ -1721,6 +2287,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
       source: "t3-custom",
       ownerName: "T3 Custom",
       configPath: getPluginsStatePath(baseDir),
+      appLevel: false,
       enabled:
         typeof state.mcpEnabledById[custom.id] === "boolean"
           ? state.mcpEnabledById[custom.id]!
@@ -1729,7 +2296,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
     });
   }
 
-  // 2. MCP servers from all discovered plugins (T3, Codex, Gemini, Claude Code, Claude App)
+  // 3. Un-migrated MCP servers from discovered plugins
   const plugins = await scanAllPluginEntries(baseDir);
   for (const entry of plugins) {
     const p = entry.record;
@@ -1740,7 +2307,9 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
           ? "claude-app"
           : p.source === "claude-plugin" || p.source === "claude-official"
             ? "claude"
-            : p.source === "codex-bundled" || p.source === "codex-runtime" || p.source === "codex-curated"
+            : p.source === "codex-bundled" ||
+                p.source === "codex-runtime" ||
+                p.source === "codex-curated"
               ? "codex"
               : "t3-plugin";
     for (const mcp of p.mcpServers) {
@@ -1755,6 +2324,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
         source: src,
         ownerName: p.displayName,
         configPath: p.rootPath,
+        appLevel: false,
         enabled:
           typeof state.mcpEnabledById[id] === "boolean"
             ? state.mcpEnabledById[id]!
@@ -1764,7 +2334,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
     }
   }
 
-  // 3. Codex config.toml (~/.codex/config.toml)
+  // 4. Un-migrated Codex config.toml (~/.codex/config.toml)
   const codexTomlPath = path.join(home, ".codex", "config.toml");
   if (await pathExists(codexTomlPath)) {
     const raw = await fs.readFile(codexTomlPath, "utf8").catch(() => "");
@@ -1780,13 +2350,14 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
         source: "codex",
         ownerName: "Codex config.toml",
         configPath: codexTomlPath,
+        appLevel: false,
         enabled: state.mcpEnabledById[id] !== false,
         removable: false,
       });
     }
   }
 
-  // 4. JSON MCP config files (Claude Code, Claude Desktop, Gemini)
+  // 5. Un-migrated JSON MCP config files (Claude Code, Claude Desktop, Gemini, Kimi, OpenCode)
   const jsonSources: ReadonlyArray<{
     readonly file: string;
     readonly source: T3GlobalMcpSource;
@@ -1799,6 +2370,12 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
       owner: "Claude Desktop",
     },
     { file: path.join(home, ".gemini", "settings.json"), source: "gemini", owner: "Gemini CLI" },
+    { file: path.join(home, ".kimi", "mcp.json"), source: "kimi", owner: "Kimi Code" },
+    {
+      file: path.join(home, ".config", "opencode", "opencode.json"),
+      source: "opencode",
+      owner: "OpenCode",
+    },
   ];
 
   const registerJsonMcpMap = (
@@ -1811,20 +2388,29 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
       if (!rawDef || typeof rawDef !== "object" || Array.isArray(rawDef)) continue;
       const def = rawDef as Record<string, unknown>;
       const url = typeof def.url === "string" && def.url.trim() ? def.url.trim() : undefined;
-      const command =
-        typeof def.command === "string" && def.command.trim() ? def.command.trim() : undefined;
-      const args = Array.isArray(def.args)
-        ? def.args.filter((a): a is string => typeof a === "string")
-        : undefined;
+      let command: string | undefined;
+      let args: string[] | undefined;
+      if (Array.isArray(def.command)) {
+        const parts = def.command.filter((p): p is string => typeof p === "string" && p.length > 0);
+        command = parts[0];
+        args = parts.slice(1);
+      } else if (typeof def.command === "string" && def.command.trim()) {
+        command = def.command.trim();
+        args = Array.isArray(def.args)
+          ? def.args.filter((a): a is string => typeof a === "string")
+          : undefined;
+      }
       if (!url && !command) continue;
       const id = `${source}:${normalizeSlug(owner)}:${normalizeSlug(name)}`;
       const rawType = typeof def.type === "string" ? def.type.toLowerCase() : "";
       const type: T3GlobalMcpRecord["type"] =
-        rawType === "streamable-http"
-          ? "streamable-http"
-          : rawType === "http" || url
-            ? "http"
-            : "stdio";
+        rawType === "sse"
+          ? "sse"
+          : rawType === "streamable-http"
+            ? "streamable-http"
+            : rawType === "http" || url
+              ? "http"
+              : "stdio";
       registerMcp({
         id,
         name,
@@ -1835,6 +2421,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
         source,
         ownerName: owner,
         configPath: file,
+        appLevel: false,
         enabled: state.mcpEnabledById[id] !== false,
         removable: false,
       });
@@ -1852,7 +2439,9 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
         js.file,
       );
     }
-    // Also inspect project-scoped mcpServers inside ~/.claude.json
+    if (parsed.mcp && typeof parsed.mcp === "object") {
+      registerJsonMcpMap(parsed.mcp as Record<string, unknown>, js.source, js.owner, js.file);
+    }
     if (js.source === "claude" && parsed.projects && typeof parsed.projects === "object") {
       for (const [projPath, projRaw] of Object.entries(
         parsed.projects as Record<string, unknown>,
@@ -1872,6 +2461,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
   }
 
   const mcps = Array.from(byId.values()).sort((a, b) => {
+    if (a.appLevel !== b.appLevel) return a.appLevel ? -1 : 1;
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
@@ -1894,60 +2484,415 @@ export async function setGlobalMcpEnabled(
   mcpId: string,
   enabled: boolean,
 ): Promise<T3GlobalMcpsResponse> {
+  const appStore = await loadAppMcpStore(baseDir);
+  let updatedAppStore = false;
+  const now = new Date().toISOString();
+  const nextServers = appStore.servers.map((s) => {
+    if (s.id === mcpId) {
+      updatedAppStore = true;
+      return { ...s, enabled, updatedAt: now };
+    }
+    return s;
+  });
+  if (updatedAppStore) {
+    await saveAppMcpStore(baseDir, {
+      ...appStore,
+      servers: nextServers,
+    });
+  }
   const state = await loadState(baseDir);
   state.mcpEnabledById[mcpId] = enabled;
   await saveState(baseDir, state);
   return listAllGlobalMcps(baseDir);
 }
 
-export async function addCustomMcpServer(
+function normalizeCleanStringMap(
+  input: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!input) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input)) {
+    const key = k.trim();
+    if (!key) continue;
+    out[key] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export async function upsertAppMcpServer(
   baseDir: string,
-  input: {
-    readonly name: string;
-    readonly type: "http" | "streamable-http" | "stdio";
-    readonly url?: string | undefined;
-    readonly command?: string | undefined;
-    readonly args?: ReadonlyArray<string> | undefined;
-  },
+  input: UpsertAppMcpInput,
 ): Promise<T3GlobalMcpsResponse> {
   const name = input.name.trim();
   if (!name) throw new Error("MCP server name is required.");
-  const slug = normalizeSlug(name);
-  if (!slug) throw new Error("MCP server name must contain letters or numbers.");
-  if (input.type !== "stdio" && !input.url?.trim()) {
-    throw new Error("MCP server URL is required for HTTP / Streamable-HTTP servers.");
+  const key = sanitizeMcpServerKey(name).toLowerCase();
+  if (!key) throw new Error("MCP server name must contain letters or numbers.");
+  if (key === "t3-code" || key === "t3-code-direct" || key === "t3_code") {
+    throw new Error(`'${name}' is a reserved built-in MCP server name.`);
   }
-  if (input.type === "stdio" && !input.command?.trim()) {
-    throw new Error("Command is required for Stdio MCP servers.");
+
+  const rawTransport = input.transport ?? input.type ?? (input.command ? "stdio" : "http");
+  const transport: T3AppMcpTransport =
+    rawTransport === "sse" ? "sse" : rawTransport === "stdio" ? "stdio" : "http";
+
+  const url = input.url?.trim() || undefined;
+  const command = input.command?.trim() || undefined;
+
+  if (transport !== "stdio" && !url) {
+    throw new Error("Endpoint URL is required for HTTP / SSE MCP servers.");
   }
-  const id = `custom:${slug}`;
+  if (transport !== "stdio" && url && !/^https?:\/\//i.test(url)) {
+    throw new Error("Endpoint URL must start with http:// or https://.");
+  }
+  if (transport === "stdio" && !command) {
+    throw new Error("Command is required for Local Stdio MCP servers.");
+  }
+
+  const appStore = await loadAppMcpStore(baseDir);
+  const existing =
+    (input.id ? appStore.servers.find((s) => s.id === input.id) : undefined) ??
+    appStore.servers.find((s) => sanitizeMcpServerKey(s.name).toLowerCase() === key);
+
+  const id = existing?.id ?? `app:${key}`;
+  const now = new Date().toISOString();
+  const authType: T3AppMcpAuthType = input.authType ?? existing?.authType ?? "none";
+
+  const bearerToken =
+    authType === "bearer"
+      ? input.bearerToken?.trim() || existing?.bearerToken
+      : undefined;
+  const bearerTokenEnvVar =
+    authType === "env-bearer"
+      ? input.bearerTokenEnvVar?.trim() || existing?.bearerTokenEnvVar
+      : undefined;
+  const apiKeyHeader =
+    authType === "api-key"
+      ? input.apiKeyHeader?.trim() || existing?.apiKeyHeader || "X-API-Key"
+      : undefined;
+  const apiKeyValue =
+    authType === "api-key"
+      ? input.apiKeyValue?.trim() || existing?.apiKeyValue
+      : undefined;
+
+  const headers =
+    input.headers !== undefined
+      ? normalizeCleanStringMap(input.headers)
+      : existing?.headers;
+  const headersHelper =
+    input.headersHelper !== undefined
+      ? input.headersHelper.trim() || undefined
+      : existing?.headersHelper;
+  const env = input.env !== undefined ? normalizeCleanStringMap(input.env) : existing?.env;
+  const args =
+    input.args !== undefined
+      ? input.args.map((a) => a.trim()).filter((a) => a.length > 0)
+      : existing?.args;
+  const oauthScopes =
+    input.oauthScopes !== undefined
+      ? input.oauthScopes.map((s) => s.trim()).filter((s) => s.length > 0)
+      : existing?.oauthScopes;
+
+  const record: T3AppMcpServerRecord = {
+    id,
+    name,
+    ...(input.displayName?.trim() ? { displayName: input.displayName.trim() } : {}),
+    ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+    transport,
+    ...(transport !== "stdio" && url ? { url } : {}),
+    authType: transport === "stdio" ? "none" : authType,
+    ...(bearerToken ? { bearerToken } : {}),
+    ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
+    ...(apiKeyHeader ? { apiKeyHeader } : {}),
+    ...(apiKeyValue ? { apiKeyValue } : {}),
+    ...(headers ? { headers } : {}),
+    ...(headersHelper ? { headersHelper } : {}),
+    ...(authType === "oauth" && input.oauthClientId?.trim()
+      ? { oauthClientId: input.oauthClientId.trim() }
+      : {}),
+    ...(authType === "oauth" && oauthScopes && oauthScopes.length > 0 ? { oauthScopes } : {}),
+    ...(transport === "stdio" && command ? { command } : {}),
+    ...(transport === "stdio" && args && args.length > 0 ? { args } : {}),
+    ...(transport === "stdio" && input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
+    ...(transport === "stdio" && env ? { env } : {}),
+    ...(typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? { timeoutMs: Math.round(input.timeoutMs) }
+      : existing?.timeoutMs
+        ? { timeoutMs: existing.timeoutMs }
+        : {}),
+    origin: existing?.origin ?? "t3-custom",
+    originDetail: existing?.originDetail ?? "T3 Custom",
+    enabled: input.enabled ?? existing?.enabled ?? true,
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+
+  const nextServers = existing
+    ? appStore.servers.map((s) => (s.id === existing.id ? record : s))
+    : [...appStore.servers, record];
+
+  await saveAppMcpStore(baseDir, {
+    ...appStore,
+    servers: nextServers,
+  });
+
   const state = await loadState(baseDir);
-  state.customMcpServers = [
-    ...state.customMcpServers.filter((m) => m.id !== id),
-    {
-      id,
-      name,
-      type: input.type,
-      ...(input.url?.trim() ? { url: input.url.trim() } : {}),
-      ...(input.command?.trim() ? { command: input.command.trim() } : {}),
-      ...(input.args ? { args: input.args.filter((a) => a.trim().length > 0) } : {}),
-      enabled: true,
-    },
-  ];
-  state.mcpEnabledById[id] = true;
+  state.mcpEnabledById[id] = record.enabled;
   await saveState(baseDir, state);
+
   return listAllGlobalMcps(baseDir);
+}
+
+export async function addCustomMcpServer(
+  baseDir: string,
+  input: UpsertAppMcpInput,
+): Promise<T3GlobalMcpsResponse> {
+  return upsertAppMcpServer(baseDir, input);
 }
 
 export async function removeCustomMcpServer(
   baseDir: string,
   mcpId: string,
 ): Promise<T3GlobalMcpsResponse> {
+  const appStore = await loadAppMcpStore(baseDir);
+  const filtered = appStore.servers.filter((s) => s.id !== mcpId);
+  if (filtered.length !== appStore.servers.length) {
+    await saveAppMcpStore(baseDir, {
+      ...appStore,
+      servers: filtered,
+    });
+  }
   const state = await loadState(baseDir);
   state.customMcpServers = state.customMcpServers.filter((m) => m.id !== mcpId);
   delete state.mcpEnabledById[mcpId];
   await saveState(baseDir, state);
   return listAllGlobalMcps(baseDir);
+}
+
+async function resolveExecutableAsync(cmd: string): Promise<string | null> {
+  if (!cmd) return null;
+  if (path.isAbsolute(cmd)) {
+    try {
+      await fs.access(cmd, 0o1);
+      return cmd;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, cmd);
+    try {
+      await fs.access(candidate, 0o1);
+      return candidate;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+export async function testAppMcpConnection(
+  baseDir: string,
+  input: UpsertAppMcpInput,
+): Promise<TestMcpResult> {
+  const started = Date.now();
+  const appStore = await loadAppMcpStore(baseDir);
+  const existing = input.id ? appStore.servers.find((s) => s.id === input.id) : undefined;
+
+  const rawTransport =
+    input.transport ?? input.type ?? existing?.transport ?? (input.command ? "stdio" : "http");
+  const transport: T3AppMcpTransport =
+    rawTransport === "sse" ? "sse" : rawTransport === "stdio" ? "stdio" : "http";
+
+  if (transport === "stdio") {
+    const command = input.command?.trim() || existing?.command || "";
+    if (!command) {
+      return { ok: false, latencyMs: Date.now() - started, message: "Command is required." };
+    }
+    const resolvedBin = await resolveExecutableAsync(command);
+    if (!resolvedBin) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: `Executable '${command}' was not found in PATH.`,
+      };
+    }
+    const cwd = input.cwd?.trim() || existing?.cwd;
+    if (cwd && !(await pathExists(cwd))) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - started,
+        message: `Working directory '${cwd}' does not exist.`,
+      };
+    }
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      message: `Executable verified: ${resolvedBin}`,
+    };
+  }
+
+  const url = input.url?.trim() || existing?.url || "";
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      message: "A valid http:// or https:// endpoint URL is required.",
+    };
+  }
+
+  const authType: T3AppMcpAuthType = input.authType ?? existing?.authType ?? "none";
+  const mergedRecord: T3AppMcpServerRecord = {
+    id: existing?.id ?? "test",
+    name: input.name?.trim() || existing?.name || "test",
+    transport,
+    url,
+    authType,
+    ...(input.bearerToken?.trim() || existing?.bearerToken
+      ? { bearerToken: input.bearerToken?.trim() || existing?.bearerToken }
+      : {}),
+    ...(input.bearerTokenEnvVar?.trim() || existing?.bearerTokenEnvVar
+      ? { bearerTokenEnvVar: input.bearerTokenEnvVar?.trim() || existing?.bearerTokenEnvVar }
+      : {}),
+    ...(input.apiKeyHeader?.trim() || existing?.apiKeyHeader
+      ? { apiKeyHeader: input.apiKeyHeader?.trim() || existing?.apiKeyHeader }
+      : {}),
+    ...(input.apiKeyValue?.trim() || existing?.apiKeyValue
+      ? { apiKeyValue: input.apiKeyValue?.trim() || existing?.apiKeyValue }
+      : {}),
+    ...(input.headers ?? existing?.headers ? { headers: input.headers ?? existing?.headers } : {}),
+    ...(input.headersHelper?.trim() || existing?.headersHelper
+      ? { headersHelper: input.headersHelper?.trim() || existing?.headersHelper }
+      : {}),
+    origin: existing?.origin ?? "t3-custom",
+    enabled: true,
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const resolvedHeaders = resolveHeadersForAppMcpSync(mergedRecord);
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...resolvedHeaders,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "t3-code", version: "1.0.0" },
+        },
+      }),
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - started;
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        needsAuth: true,
+        status: response.status,
+        latencyMs,
+        message: `Endpoint reachable (HTTP ${response.status}) — requires authentication (OAuth / Bearer / API Key).`,
+      };
+    }
+
+    if (response.status === 405 && transport === "sse") {
+      // Legacy GET-only SSE endpoint check
+      const getController = new AbortController();
+      const getTimer = setTimeout(() => getController.abort(), 3000);
+      try {
+        const getRes = await fetch(url, {
+          method: "GET",
+          headers: { accept: "text/event-stream", ...resolvedHeaders },
+          signal: getController.signal,
+        });
+        getController.abort();
+        const totalMs = Date.now() - started;
+        if (getRes.ok) {
+          return {
+            ok: true,
+            status: getRes.status,
+            latencyMs: totalMs,
+            message: `SSE endpoint reachable (HTTP ${getRes.status}).`,
+          };
+        }
+        if (getRes.status === 401 || getRes.status === 403) {
+          return {
+            ok: false,
+            needsAuth: true,
+            status: getRes.status,
+            latencyMs: totalMs,
+            message: `SSE endpoint reachable (HTTP ${getRes.status}) — requires authentication.`,
+          };
+        }
+      } finally {
+        clearTimeout(getTimer);
+      }
+    }
+
+    if (response.ok) {
+      let serverInfo: string | undefined;
+      try {
+        const text = await response.text();
+        const jsonCandidate = text.startsWith("data:")
+          ? text
+              .split(/\r?\n/)
+              .find((l) => l.startsWith("data:"))
+              ?.slice(5)
+              .trim()
+          : text.trim();
+        if (jsonCandidate) {
+          const parsed = JSON.parse(jsonCandidate) as {
+            result?: { serverInfo?: { name?: string; version?: string } };
+          };
+          const info = parsed?.result?.serverInfo;
+          if (info?.name) {
+            serverInfo = info.version ? `${info.name} v${info.version}` : info.name;
+          }
+        }
+      } catch {
+        // ignore body parse failures on streaming responses
+      }
+      return {
+        ok: true,
+        status: response.status,
+        latencyMs,
+        message: serverInfo
+          ? `Connected to ${serverInfo} (HTTP ${response.status})`
+          : `Connected (HTTP ${response.status})`,
+        ...(serverInfo ? { serverInfo } : {}),
+      };
+    }
+
+    return {
+      ok: false,
+      status: response.status,
+      latencyMs,
+      message: `Endpoint returned HTTP ${response.status} ${response.statusText || ""}`.trim(),
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    const msg =
+      err instanceof Error && err.name === "AbortError"
+        ? "Connection timed out after 6s."
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    return { ok: false, latencyMs, message: msg };
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
 }
 
 // ============================================================================
@@ -1992,13 +2937,14 @@ export async function enrichPromptWithActivePlugins(
   baseDir: string,
   prompt: string,
 ): Promise<string> {
-  if (!prompt || (!prompt.includes("@") && !prompt.includes("$"))) {
+  if (!prompt) {
     return prompt;
   }
 
   const sections: string[] = [];
   let remainingBytes = MAX_TOTAL_INJECTED_BYTES;
   const injectedSkillPaths = new Set<string>();
+  const hasExplicitMention = prompt.includes("@") || prompt.includes("$");
 
   // 1. Mentioned Plugins (@PluginName)
   if (prompt.includes("@")) {
@@ -2093,7 +3039,47 @@ export async function enrichPromptWithActivePlugins(
     }
   }
 
-  if (sections.length === 0) return prompt;
+  if (sections.length > 0) {
+    return `<t3_active_plugins>\nThe user invoked the following enabled T3 Code plugins, skills, or MCP servers. Follow their instructions and use their referenced files/tools as needed:\n\n${sections.join("\n\n---\n\n")}\n</t3_active_plugins>\n\n${prompt}`;
+  }
 
-  return `<t3_active_plugins>\nThe user invoked the following enabled T3 Code plugins, skills, or MCP servers. Follow their instructions and use their referenced files/tools as needed:\n\n${sections.join("\n\n---\n\n")}\n</t3_active_plugins>\n\n${prompt}`;
+  // 4. Universal T3 App-level plugin discovery across ALL providers:
+  // When no explicit @/$ mention was given (and not running under unit tests),
+  // expose a compact index of enabled T3 App plugins whose slug or skill name is relevant,
+  // or a lightweight directory pointer so any provider can read their SKILL.md files on demand.
+  if (!hasExplicitMention && !process.env.VITEST) {
+    const entries = await scanAllPluginEntries(baseDir);
+    const enabledAppPlugins = entries
+      .map((e) => e.record)
+      .filter(
+        (p) =>
+          p.enabled &&
+          p.skills.length > 0 &&
+          (p.source === "t3-app" || p.source === "t3-local" || p.source === "t3-store"),
+      );
+    if (enabledAppPlugins.length > 0) {
+      const lowerPrompt = prompt.toLowerCase();
+      const matched = enabledAppPlugins.filter((p) => {
+        if (p.slug.length >= 3 && lowerPrompt.includes(p.slug.toLowerCase())) return true;
+        return p.skills.some(
+          (s) => s.name.length >= 3 && lowerPrompt.includes(s.name.toLowerCase()),
+        );
+      });
+      if (matched.length > 0) {
+        const lines: string[] = [
+          "Relevant enabled T3 Code App-level plugins (read their SKILL.md if applicable):",
+        ];
+        for (const p of matched.slice(0, 6)) {
+          const skillRefs = p.skills
+            .slice(0, 4)
+            .map((s) => `${s.name} (${s.path})`)
+            .join(", ");
+          lines.push(`- ${p.displayName} (@${p.slug}): ${skillRefs}`);
+        }
+        return `<t3_app_plugins>\n${lines.join("\n")}\n</t3_app_plugins>\n\n${prompt}`;
+      }
+    }
+  }
+
+  return prompt;
 }

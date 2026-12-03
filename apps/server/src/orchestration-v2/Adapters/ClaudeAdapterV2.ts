@@ -1,4 +1,5 @@
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { buildClaudeAppMcpServers } from "@t3tools/shared/appMcpServers";
 import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
@@ -2917,9 +2918,14 @@ export function claudeMcpQueryOverrides(input: {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
 } {
+  const appMcpServers = buildClaudeAppMcpServers();
+  const hasAppMcps = Object.keys(appMcpServers).length > 0;
   const session = input.mcpSession;
   if (session === undefined) {
-    return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    return {
+      ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
+      ...(hasAppMcps ? { mcpServers: appMcpServers } : {}),
+    };
   }
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
@@ -2927,6 +2933,7 @@ export function claudeMcpQueryOverrides(input: {
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
+      ...appMcpServers,
       [CLAUDE_T3_MCP_SERVER]: {
         type: "http",
         url: session.endpoint,

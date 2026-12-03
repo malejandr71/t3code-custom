@@ -5,9 +5,12 @@ import type {
   CreatePluginInput,
   T3GlobalMcpsResponse,
   T3GlobalSkillsResponse,
+  T3MigrationResult,
   T3PluginsCatalogResponse,
   T3StoreQueryResponse,
   T3StoreSource,
+  TestMcpResult,
+  UpsertAppMcpInput,
 } from "./pluginTypes";
 
 export * from "./pluginTypes";
@@ -114,13 +117,15 @@ export function usePluginsCatalog(environmentId?: EnvironmentId | null) {
   );
 
   const syncFromCodex = useCallback(async () => {
-    const result = await jsonRequest<{ syncedCount: number; catalog: T3PluginsCatalogResponse }>(
-      resolvePluginApiUrl(httpBaseUrl, "/api/plugins/sync-codex"),
+    const result = await jsonRequest<T3MigrationResult>(
+      resolvePluginApiUrl(httpBaseUrl, "/api/plugins/migrate-all"),
       { method: "POST" },
     );
     applyCatalog(result.catalog);
     return result;
   }, [applyCatalog, httpBaseUrl]);
+
+  const migrateAllToT3App = syncFromCodex;
 
   const installLocalPlugin = useCallback(
     async (directoryPath: string) => {
@@ -187,6 +192,7 @@ export function usePluginsCatalog(environmentId?: EnvironmentId | null) {
     refresh,
     togglePlugin,
     syncFromCodex,
+    migrateAllToT3App,
     installLocalPlugin,
     createPlugin,
     removePlugin,
@@ -406,15 +412,9 @@ export function useGlobalMcpServers(environmentId?: EnvironmentId | null, enable
   );
 
   const addMcp = useCallback(
-    async (input: {
-      name: string;
-      type: "http" | "streamable-http" | "stdio";
-      url?: string;
-      command?: string;
-      args?: string[];
-    }) => {
+    async (input: UpsertAppMcpInput) => {
       const next = await jsonRequest<T3GlobalMcpsResponse>(
-        resolvePluginApiUrl(httpBaseUrl, "/api/mcps/add"),
+        resolvePluginApiUrl(httpBaseUrl, "/api/mcps/upsert"),
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -426,6 +426,30 @@ export function useGlobalMcpServers(environmentId?: EnvironmentId | null, enable
     },
     [httpBaseUrl],
   );
+
+  const upsertMcp = addMcp;
+
+  const testMcp = useCallback(
+    async (input: UpsertAppMcpInput) =>
+      jsonRequest<TestMcpResult>(resolvePluginApiUrl(httpBaseUrl, "/api/mcps/test"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      }),
+    [httpBaseUrl],
+  );
+
+  const migrateMcps = useCallback(async () => {
+    const result = await jsonRequest<T3MigrationResult>(
+      resolvePluginApiUrl(httpBaseUrl, "/api/mcps/migrate"),
+      { method: "POST" },
+    );
+    setData(result.mcps);
+    cachedCatalog = result.catalog;
+    cachedBaseUrl = httpBaseUrl;
+    notifyAll();
+    return result;
+  }, [httpBaseUrl]);
 
   const removeMcp = useCallback(
     async (mcpId: string) => {
@@ -439,5 +463,17 @@ export function useGlobalMcpServers(environmentId?: EnvironmentId | null, enable
     [httpBaseUrl],
   );
 
-  return { data, mcps: data?.mcps ?? [], isLoading, error, refresh, toggleMcp, addMcp, removeMcp };
+  return {
+    data,
+    mcps: data?.mcps ?? [],
+    isLoading,
+    error,
+    refresh,
+    toggleMcp,
+    addMcp,
+    upsertMcp,
+    testMcp,
+    migrateMcps,
+    removeMcp,
+  };
 }

@@ -3,7 +3,6 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import { ServerConfig } from "../config.ts";
 import {
-  addCustomMcpServer,
   createCustomPlugin,
   createStandaloneSkill,
   getInstalledPluginSlugs,
@@ -11,6 +10,7 @@ import {
   listAllGlobalMcps,
   listAllGlobalSkills,
   listPluginsCatalog,
+  migrateAllToT3App,
   readGlobalSkillContent,
   readPluginIcon,
   readPluginSkillContent,
@@ -21,7 +21,10 @@ import {
   setGlobalSkillEnabled,
   setPluginEnabled,
   syncCodexPluginsToT3,
+  testAppMcpConnection,
+  upsertAppMcpServer,
   type CreatePluginInput,
+  type UpsertAppMcpInput,
 } from "./PluginService.ts";
 import {
   installPluginFromStore,
@@ -133,6 +136,23 @@ const createPluginRoute = HttpRouter.add(
       Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
       Effect.catch((message) =>
         Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 400 })),
+      ),
+    );
+  }),
+);
+
+const migrateAllRoute = HttpRouter.add(
+  "POST",
+  "/api/plugins/migrate-all",
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    return yield* Effect.tryPromise({
+      try: () => migrateAllToT3App(config.baseDir),
+      catch: (err) => (err instanceof Error ? err.message : String(err)),
+    }).pipe(
+      Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
+      Effect.catch((message) =>
+        Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 500 })),
       ),
     );
   }),
@@ -371,6 +391,67 @@ const listMcpsRoute = HttpRouter.add(
   }),
 );
 
+function parseStringRecord(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function parseUpsertMcpBody(body: Record<string, unknown>): UpsertAppMcpInput {
+  const rawTransport = body.transport ?? body.type;
+  const transport: "http" | "sse" | "stdio" | undefined =
+    rawTransport === "sse"
+      ? "sse"
+      : rawTransport === "stdio"
+        ? "stdio"
+        : rawTransport === "http" || rawTransport === "streamable-http"
+          ? "http"
+          : undefined;
+  const rawAuth = body.authType;
+  const authType: UpsertAppMcpInput["authType"] =
+    rawAuth === "none" ||
+    rawAuth === "bearer" ||
+    rawAuth === "api-key" ||
+    rawAuth === "env-bearer" ||
+    rawAuth === "headers" ||
+    rawAuth === "oauth"
+      ? rawAuth
+      : undefined;
+
+  return {
+    ...(typeof body.id === "string" && body.id.trim() ? { id: body.id.trim() } : {}),
+    name: typeof body.name === "string" ? body.name : "",
+    ...(typeof body.displayName === "string" ? { displayName: body.displayName } : {}),
+    ...(typeof body.description === "string" ? { description: body.description } : {}),
+    ...(transport ? { transport } : {}),
+    ...(typeof body.url === "string" ? { url: body.url } : {}),
+    ...(authType ? { authType } : {}),
+    ...(typeof body.bearerToken === "string" ? { bearerToken: body.bearerToken } : {}),
+    ...(typeof body.bearerTokenEnvVar === "string"
+      ? { bearerTokenEnvVar: body.bearerTokenEnvVar }
+      : {}),
+    ...(typeof body.apiKeyHeader === "string" ? { apiKeyHeader: body.apiKeyHeader } : {}),
+    ...(typeof body.apiKeyValue === "string" ? { apiKeyValue: body.apiKeyValue } : {}),
+    ...(body.headers !== undefined ? { headers: parseStringRecord(body.headers) } : {}),
+    ...(typeof body.headersHelper === "string" ? { headersHelper: body.headersHelper } : {}),
+    ...(typeof body.oauthClientId === "string" ? { oauthClientId: body.oauthClientId } : {}),
+    ...(Array.isArray(body.oauthScopes)
+      ? { oauthScopes: body.oauthScopes.filter((s): s is string => typeof s === "string") }
+      : {}),
+    ...(typeof body.command === "string" ? { command: body.command } : {}),
+    ...(Array.isArray(body.args)
+      ? { args: body.args.filter((a): a is string => typeof a === "string") }
+      : {}),
+    ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+    ...(body.env !== undefined ? { env: parseStringRecord(body.env) } : {}),
+    ...(typeof body.timeoutMs === "number" ? { timeoutMs: body.timeoutMs } : {}),
+    ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+  };
+}
+
 const addMcpRoute = HttpRouter.add(
   "POST",
   "/api/mcps/add",
@@ -378,25 +459,68 @@ const addMcpRoute = HttpRouter.add(
     const config = yield* ServerConfig;
     const request = yield* HttpServerRequest.HttpServerRequest;
     const body = yield* readJsonBody(request);
-    const rawType = body.type;
-    const type: "http" | "streamable-http" | "stdio" =
-      rawType === "streamable-http" || rawType === "stdio" ? rawType : "http";
     return yield* Effect.tryPromise({
-      try: () =>
-        addCustomMcpServer(config.baseDir, {
-          name: typeof body.name === "string" ? body.name : "",
-          type,
-          ...(typeof body.url === "string" ? { url: body.url } : {}),
-          ...(typeof body.command === "string" ? { command: body.command } : {}),
-          ...(Array.isArray(body.args)
-            ? { args: body.args.filter((a): a is string => typeof a === "string") }
-            : {}),
-        }),
+      try: () => upsertAppMcpServer(config.baseDir, parseUpsertMcpBody(body)),
       catch: (err) => (err instanceof Error ? err.message : String(err)),
     }).pipe(
       Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
       Effect.catch((message) =>
         Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 400 })),
+      ),
+    );
+  }),
+);
+
+const upsertMcpRoute = HttpRouter.add(
+  "POST",
+  "/api/mcps/upsert",
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const body = yield* readJsonBody(request);
+    return yield* Effect.tryPromise({
+      try: () => upsertAppMcpServer(config.baseDir, parseUpsertMcpBody(body)),
+      catch: (err) => (err instanceof Error ? err.message : String(err)),
+    }).pipe(
+      Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
+      Effect.catch((message) =>
+        Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 400 })),
+      ),
+    );
+  }),
+);
+
+const testMcpRoute = HttpRouter.add(
+  "POST",
+  "/api/mcps/test",
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const body = yield* readJsonBody(request);
+    return yield* Effect.tryPromise({
+      try: () => testAppMcpConnection(config.baseDir, parseUpsertMcpBody(body)),
+      catch: (err) => (err instanceof Error ? err.message : String(err)),
+    }).pipe(
+      Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
+      Effect.catch((message) =>
+        Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 400 })),
+      ),
+    );
+  }),
+);
+
+const migrateMcpsRoute = HttpRouter.add(
+  "POST",
+  "/api/mcps/migrate",
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    return yield* Effect.tryPromise({
+      try: () => migrateAllToT3App(config.baseDir),
+      catch: (err) => (err instanceof Error ? err.message : String(err)),
+    }).pipe(
+      Effect.map((data) => HttpServerResponse.jsonUnsafe(data, { status: 200 })),
+      Effect.catch((message) =>
+        Effect.succeed(HttpServerResponse.jsonUnsafe({ error: message }, { status: 500 })),
       ),
     );
   }),
@@ -444,6 +568,7 @@ export const layer = Layer.mergeAll(
   queryStoreRoute,
   installStoreRoute,
   createPluginRoute,
+  migrateAllRoute,
   syncCodexRoute,
   installLocalRoute,
   pluginGetSubRoute,
@@ -456,6 +581,9 @@ export const layer = Layer.mergeAll(
   skillsDeleteSubRoute,
   listMcpsRoute,
   addMcpRoute,
+  upsertMcpRoute,
+  testMcpRoute,
+  migrateMcpsRoute,
   mcpsPostSubRoute,
   mcpsDeleteSubRoute,
 );

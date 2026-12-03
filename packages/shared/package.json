@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./appMcpServers": {
+      "types": "./src/appMcpServers.ts",
+      "import": "./src/appMcpServers.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"

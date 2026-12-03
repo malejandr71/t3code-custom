@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 
+import { buildAcpAppMcpServers } from "@t3tools/shared/appMcpServers";
 import {
   type ChatAttachment,
   type ModelSelection,
@@ -1177,8 +1178,13 @@ function acpMcpContext(
   deferMcpTools: boolean | undefined,
   callLauncher: string | undefined,
 ): AcpMcpContext {
+  const appMcps = buildAcpAppMcpServers();
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return {
+      servers: [...appMcps.stdioServers],
+      acpServers: [],
+      httpServers: mcpOverHttp === true ? [...appMcps.httpServers] : [],
+    };
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
@@ -1193,6 +1199,7 @@ function acpMcpContext(
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
         ],
       },
+      ...appMcps.stdioServers,
     ],
     acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
     httpServers:
@@ -1209,6 +1216,7 @@ function acpMcpContext(
                   : []),
               ],
             },
+            ...appMcps.httpServers,
           ]
         : [],
     endpoint: session.endpoint,

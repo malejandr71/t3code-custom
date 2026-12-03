@@ -1,6 +1,7 @@
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as NodeURL from "node:url";
+import { resolveActiveAppMcpServersSync } from "@t3tools/shared/appMcpServers";
 
 import {
   AbsolutePath,
@@ -4498,6 +4499,40 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         if (mcpAvailable && fresh && compareSemverVersions(connection.version, "2.2.6") < 0) {
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
+      }
+      // Register T3 Code App-Level MCP servers so they work universally in OpenCode & OpenCode 2.
+      for (const appSrv of resolveActiveAppMcpServersSync()) {
+        const mcpConfig =
+          appSrv.transport === "stdio" && appSrv.command
+            ? new Mcp.LocalConfig({
+                type: "local",
+                command: [appSrv.command, ...appSrv.args],
+                ...(appSrv.cwd ? { cwd: appSrv.cwd } : {}),
+                ...(Object.keys(appSrv.env).length > 0 ? { environment: appSrv.env } : {}),
+              })
+            : appSrv.url
+              ? new Mcp.RemoteConfig({
+                  type: "remote",
+                  url: appSrv.url,
+                  ...(Object.keys(appSrv.resolvedHeaders).length > 0
+                    ? { headers: appSrv.resolvedHeaders }
+                    : {}),
+                  ...(appSrv.record.authType === "oauth" ? {} : { oauth: false as const }),
+                })
+              : undefined;
+        if (mcpConfig === undefined) continue;
+        yield* client.mcp
+          .add({
+            server: appSrv.safeName,
+            location: { directory },
+            config: mcpConfig,
+          })
+          .pipe(
+            Effect.timeout(INVENTORY_TIMEOUT),
+            Effect.catchCause((cause) =>
+              Effect.logWarning(`Could not register T3 App MCP "${appSrv.safeName}" in OpenCode.`, cause),
+            ),
+          );
       }
       const instructions = [
         buildRuntimeInstructions({
