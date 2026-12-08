@@ -9,6 +9,7 @@ Personal fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) maint
 3. **All-Providers & Multi-Account Usage Limits** — Shows every enabled provider and every connected account separately with live quota windows (Claude, OpenCode, OpenCode 2, ZCode, Kimi Code, and managed Codex).
 4. **Kimi Code ACP Plan Mode Fix** — Treats `"Already in plan mode"` responses idempotently during `session/set_config_option` and `session/set_mode`.
 5. **One-Click MCP OAuth Sign-In** — Auto-opens the browser, auto-detects localhost OAuth completion, and allows verifying completion without pasting a callback URL.
+6. **Built-in Google Colab CLI Plugin, Skill & App-Level MCP Server (`colab-cli`)** — Automatically provisions the local `colab-cli` plugin, `colab-operator` skill, and zero-dependency `app:colab-cli` stdio MCP server across all T3 Code providers (`PluginHttp` / `PluginService` bootstrap).
 
 ## Commands
 
@@ -33,4 +34,8 @@ Personal fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) maint
   ```bash
   gh auth login
   t3code-fork-push
+  ```
+- **Install the `colab` CLI binary and link skills across agent harnesses:**
+  ```bash
+  ./scripts/t3code-fork/install-colab-cli.sh
   ```

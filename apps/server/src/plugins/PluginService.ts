@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
 import {
   getAppMcpServersPath,
   loadAppMcpStore,
@@ -1038,6 +1039,9 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
 }
 
 async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntry[]> {
+  if (!process.env.VITEST) {
+    await ensureBuiltInColabCliInstalled(baseDir).catch(() => {});
+  }
   const state = await loadState(baseDir);
   const byId = new Map<string, InternalPluginEntry>();
 
@@ -2220,6 +2224,9 @@ function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
 }
 
 export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsResponse> {
+  if (!process.env.VITEST) {
+    await ensureBuiltInColabCliInstalled(baseDir).catch(() => {});
+  }
   const state = await loadState(baseDir);
   const home = getRealHomeDir();
   const byId = new Map<string, T3GlobalMcpRecord>();

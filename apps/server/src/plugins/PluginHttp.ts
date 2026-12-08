@@ -31,6 +31,7 @@ import {
   queryStoreCatalog,
   type T3StoreSource,
 } from "./PluginStoreService.ts";
+import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
 
 function parseRequestUrl(request: HttpServerRequest.HttpServerRequest): URL {
   return new URL(request.url, "http://localhost");
@@ -563,7 +564,19 @@ const mcpsDeleteSubRoute = HttpRouter.add(
   }),
 );
 
+const bootstrapBuiltInPluginsLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig;
+    if (!process.env.VITEST) {
+      yield* Effect.promise(() =>
+        ensureBuiltInColabCliInstalled(config.baseDir).catch(() => {}),
+      );
+    }
+  }),
+);
+
 export const layer = Layer.mergeAll(
+  bootstrapBuiltInPluginsLayer,
   listPluginsRoute,
   queryStoreRoute,
   installStoreRoute,
