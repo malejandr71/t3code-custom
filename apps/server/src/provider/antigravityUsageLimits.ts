@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -30,6 +31,10 @@ import type { AntigravityInstallationError } from "./AntigravityInstallation.ts"
 
 /** The first release with `agy usage`. */
 const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
+const USAGE_PROBE_MAX_ATTEMPTS = 3;
+// Serialize `agy usage --json` across all Antigravity instances so multiple accounts
+// never unpack 1 GB PyInstaller bundles into /tmp concurrently.
+const usageProbeGate = Semaphore.makeUnsafe(1);
 
 const UPDATE_MESSAGE = `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see limits.`;
 const SIGN_IN_MESSAGE = "Sign in with Google to see Antigravity limits.";
@@ -209,20 +214,44 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     );
   });
 
-  return {
-    probe: read.pipe(
-      Effect.scoped,
-      Effect.timeout("30 seconds"),
-      Effect.catch(() =>
-        Effect.map(DateTime.now, (now) =>
-          makeUnavailableUsageLimits({
-            checkedAt: DateTime.formatIso(now),
-            reason: "probeFailed",
-            message: FAILED_MESSAGE,
-          }),
-        ),
+  const readOnce = read.pipe(
+    Effect.scoped,
+    Effect.timeout("45 seconds"),
+    Effect.catch(() =>
+      Effect.map(DateTime.now, (now) =>
+        makeUnavailableUsageLimits({
+          checkedAt: DateTime.formatIso(now),
+          reason: "probeFailed",
+          message: FAILED_MESSAGE,
+        }),
       ),
     ),
+  );
+
+  const probe = Effect.gen(function* () {
+    let lastResult: ServerProviderUsageLimits | undefined;
+    for (let attempt = 0; attempt < USAGE_PROBE_MAX_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        yield* Effect.sleep("2 seconds");
+      }
+      const result = yield* usageProbeGate.withPermit(readOnce);
+      lastResult = result;
+      if (result.unavailable?.reason !== "probeFailed") {
+        return result;
+      }
+    }
+    return (
+      lastResult ??
+      makeUnavailableUsageLimits({
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+        reason: "probeFailed",
+        message: FAILED_MESSAGE,
+      })
+    );
+  });
+
+  return {
+    probe,
     // Sign-out removes the copied credential with the instance's own.
     clear: fs.remove(usageTokenPath, { force: true }).pipe(Effect.ignore),
   };

@@ -320,9 +320,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   let lastUsageReadAt: number | undefined;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (throttled = false) {
     if (!options.probeUsage || (yield* PublishingUsage)) return;
+    const current = yield* SubscriptionRef.get(metadata);
+    const hasHealthyLimits =
+      current.draft.usageLimits !== undefined &&
+      current.draft.usageLimits.windows.length > 0 &&
+      current.draft.usageLimits.unavailable === undefined;
     const now = yield* Clock.currentTimeMillis;
     if (
       throttled &&
+      hasHealthyLimits &&
       lastUsageReadAt !== undefined &&
       now - lastUsageReadAt < USAGE_REFRESH_INTERVAL_MS
     ) {
@@ -332,6 +338,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     yield* FiberHandle.run(
       usageRead,
       options.probeUsage.pipe(
+        Effect.tap((probed) =>
+          Effect.gen(function* () {
+            if (probed.unavailable?.reason === "probeFailed") {
+              lastUsageReadAt = undefined;
+            } else {
+              lastUsageReadAt = yield* Clock.currentTimeMillis;
+            }
+          }),
+        ),
         Effect.flatMap((probed) =>
           SubscriptionRef.update(metadata, (state) => ({
             ...state,
