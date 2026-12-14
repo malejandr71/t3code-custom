@@ -634,6 +634,20 @@ def _probe_drive_file(file_id: str, account: dict[str, Any] | None = None, timeo
     }
 
 
+def sanitize_drive_urls_fast(text: str) -> str:
+    """Instantly replace raw drive.google.com URLs in history or tool outputs so Gemini Web's Drive extension never hijacks/hangs agent turns."""
+    if not text or "drive.google.com" not in text.lower():
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        fid = next((g for g in match.groups() if g), "")
+        if not fid:
+            return match.group(0)
+        return f'[cloud-drive-file id="{fid}" (use fetch_drive_file tool)]'
+
+    return _DRIVE_URL_RE.sub(_repl, text)
+
+
 def preprocess_drive_urls_for_agent(prompt: str, account: dict[str, Any] | None = None) -> str:
     """Replace raw drive.google.com URLs with fast-probed asset tags so Gemini Web's server-side Drive extension does not hang/crash on large files."""
     if "drive.google.com" not in (prompt or "").lower():
@@ -2479,7 +2493,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "3.2.1",
+                    "version": "3.3.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -2971,6 +2985,11 @@ class Agent:
                 and is_broken_or_truncated_reply(str(hist_msg.get("content") or ""), use_tools)
             ):
                 continue
+            if use_tools and isinstance(hist_msg.get("content"), str):
+                sanitized = sanitize_drive_urls_fast(hist_msg["content"])
+                if sanitized != hist_msg["content"]:
+                    conv_messages.append({**hist_msg, "content": sanitized})
+                    continue
             conv_messages.append(hist_msg)
         conv_messages.append({"role": "user", "content": prompt_for_model})
 
@@ -2999,16 +3018,11 @@ class Agent:
 
             step_messages = self._compact_conv_messages(conv_messages) if use_tools else conv_messages
 
-            # Self-healing escalation ladder:
+            # Self-healing escalation ladder (keeps the user's exact model & effort first!):
             # 1) active account + active model + active effort
-            # 2) active account + active model + effort='auto' (avoids Pro rejecting explicit effort)
-            # 3) active account + gemini-4-hydrogen + effort='auto' (fast & reliable on same account)
-            # 4) healthy backup accounts (first with active_model, then gemini-4-hydrogen) so a stalled/throttled account never breaks a long run
+            # 2) healthy backup accounts with the SAME active model + active effort (preserves user's effort!)
+            # 3) same account with gemini-4-hydrogen (last resort if Pro tier itself is degraded globally)
             attempts: list[tuple[dict[str, Any], str, str]] = [(active_account, active_model, active_effort)]
-            if active_effort != "auto":
-                attempts.append((active_account, active_model, "auto"))
-            if active_model != "gemini-4-hydrogen":
-                attempts.append((active_account, "gemini-4-hydrogen", "auto"))
 
             backups_loaded = False
             tool_calls: list[dict[str, Any]] = []
@@ -3021,9 +3035,11 @@ class Agent:
                     return
                 backups_loaded = True
                 for b_acct in self._healthy_backup_accounts(int(active_account.get("slot") or -1), limit=2):
-                    if active_model != "gemini-4-hydrogen":
-                        attempts.append((b_acct, active_model, "auto"))
-                    attempts.append((b_acct, "gemini-4-hydrogen", "auto"))
+                    attempts.append((b_acct, active_model, active_effort))
+                if active_effort != "auto":
+                    attempts.append((active_account, active_model, "auto"))
+                if active_model != "gemini-4-hydrogen":
+                    attempts.append((active_account, "gemini-4-hydrogen", "auto"))
 
             idx = 0
             while idx < len(attempts):
@@ -3033,12 +3049,9 @@ class Agent:
                     return "cancelled"
 
                 has_more_or_backups = (idx < len(attempts)) or (not backups_loaded and use_tools)
-                if idx == 1:
-                    cand_timeout = 70.0 if cand_model != "gemini-4-hydrogen" else 55.0
-                elif cand_account.get("slot") != active_account.get("slot") and cand_model != "gemini-4-hydrogen":
-                    cand_timeout = 35.0
-                else:
-                    cand_timeout = 45.0
+                # vertex_gateway.py emits SSE `: keepalive` every 3s while Google is actively streaming,
+                # so 60s of total wire silence only fires on a genuine dead upstream freeze (never during active generation).
+                cand_timeout = 60.0 if idx == 1 else 45.0
                 if idx > 1:
                     reset_conn(cand_account, timeout_sec=cand_timeout)
                     cand_label = cand_account["t3_label"]
@@ -3169,12 +3182,13 @@ class Agent:
                     result_json,
                     result_obj,
                 )
+                model_tool_content = sanitize_drive_urls_fast(result_json) if use_tools else result_json
                 conv_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
                         "name": fn_name,
-                        "content": result_json,
+                        "content": model_tool_content,
                     }
                 )
 
