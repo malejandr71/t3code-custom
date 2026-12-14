@@ -5,6 +5,10 @@ export {
   type GoogleGeminiDriverEnv,
 } from "./server/googleGeminiDriver.ts";
 export {
+  GoogleFlowDriver,
+  type GoogleFlowDriverEnv,
+} from "./server/googleFlowDriver.ts";
+export {
   AcpRegistryAdapterV2Driver,
   type AcpRegistryAdapterV2DriverEnv,
 } from "./server/adapter.ts";

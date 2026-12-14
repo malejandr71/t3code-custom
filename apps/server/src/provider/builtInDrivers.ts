@@ -1,8 +1,10 @@
 import {
   AcpRegistryDriver,
+  GoogleFlowDriver,
   GoogleGeminiDriver,
   ZCodeDriver,
   type AcpRegistryDriverEnv,
+  type GoogleFlowDriverEnv,
   type GoogleGeminiDriverEnv,
   type ZCodeDriverEnv,
 } from "@t3tools/provider-acp-registry/server";
@@ -27,6 +29,7 @@ import { KiroDriver, type KiroDriverEnv } from "@t3tools/provider-kiro/server";
 
 export type BuiltInDriversEnv =
   | AcpRegistryDriverEnv
+  | GoogleFlowDriverEnv
   | GoogleGeminiDriverEnv
   | ZCodeDriverEnv
   | AntigravityDriverEnv
@@ -51,6 +54,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   ZCodeDriver,
   AntigravityDriver,
   GoogleGeminiDriver,
+  GoogleFlowDriver,
   KiroDriver,
   PiDriver,
   MuseDriver,

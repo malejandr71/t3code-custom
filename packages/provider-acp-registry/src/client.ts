@@ -5,6 +5,7 @@ import { AcpRegistrySettings } from "./settings.ts";
 
 export { zcodeClient } from "./zcodeClient.ts";
 export { googleGeminiClient } from "./googleGeminiClient.ts";
+export { googleFlowClient } from "./googleFlowClient.ts";
 
 export const acpRegistryClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("acpRegistry"),

@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import {
   acpRegistryClient,
+  googleFlowClient,
   googleGeminiClient,
   zcodeClient,
 } from "@t3tools/provider-acp-registry/client";
@@ -53,6 +54,7 @@ export const providerClients = makeProviderClientRegistry([
   openCode2Client,
   zcodeClient,
   googleGeminiClient,
+  googleFlowClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",

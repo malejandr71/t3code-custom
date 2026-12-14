@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   acpRegistryClient,
+  googleFlowClient,
   googleGeminiClient,
   zcodeClient,
 } from "@t3tools/provider-acp-registry/client";
@@ -56,6 +57,7 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   openCode2Client,
   zcodeClient,
   googleGeminiClient,
+  googleFlowClient,
   piClient,
   acpRegistryClient,
 ];

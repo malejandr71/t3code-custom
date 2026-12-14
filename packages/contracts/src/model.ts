@@ -129,6 +129,7 @@ const PI_DRIVER_KIND = ProviderDriverKind.make("pi");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const ZCODE_DRIVER_KIND = ProviderDriverKind.make("zcode");
 const GOOGLE_GEMINI_DRIVER_KIND = ProviderDriverKind.make("googleGemini");
+const GOOGLE_FLOW_DRIVER_KIND = ProviderDriverKind.make("googleFlow");
 const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
 const OPENCODE_2_DRIVER_KIND = ProviderDriverKind.make("opencode2");
 
@@ -161,6 +162,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [ACP_REGISTRY_DRIVER_KIND]: "default",
   [ZCODE_DRIVER_KIND]: "default",
   [GOOGLE_GEMINI_DRIVER_KIND]: "gemini-4-neon",
+  [GOOGLE_FLOW_DRIVER_KIND]: "gemini-omni-1.2-flash",
   // "default" defers to the user's own Pi settings.json model selection.
   [PI_DRIVER_KIND]: "default",
   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
@@ -222,4 +224,5 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
   [OPENCODE_DRIVER_KIND]: "OpenCode",
   [OPENCODE_2_DRIVER_KIND]: "OpenCode 2",
   [GOOGLE_GEMINI_DRIVER_KIND]: "Google Gemini Web",
+  [GOOGLE_FLOW_DRIVER_KIND]: "Google Flow",
 };

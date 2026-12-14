@@ -70,7 +70,8 @@ export function ProviderAuthenticationSection({
   const isAcpLike =
     provider.driver === "acpRegistry" ||
     provider.driver === "zcode" ||
-    provider.driver === "googleGemini";
+    provider.driver === "googleGemini" ||
+    provider.driver === "googleFlow";
   const isDiscovering =
     isAcpLike &&
     !active &&

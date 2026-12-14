@@ -1338,7 +1338,8 @@ function ProviderInstanceRow({
     mode === "editor" &&
     (liveProvider?.driver === "acpRegistry" ||
       liveProvider?.driver === "zcode" ||
-      liveProvider?.driver === "googleGemini")
+      liveProvider?.driver === "googleGemini" ||
+      liveProvider?.driver === "googleFlow")
       ? allProjects.filter((project) => project.environmentId === environmentId)
       : undefined;
   const instance = explicitInstance ?? { driver };
@@ -1440,7 +1441,8 @@ function ProviderInstanceRow({
           (liveProvider.setup?.canAuthenticate ||
             ((liveProvider.driver === "acpRegistry" ||
               liveProvider.driver === "zcode" ||
-              liveProvider.driver === "googleGemini") &&
+              liveProvider.driver === "googleGemini" ||
+              liveProvider.driver === "googleFlow") &&
               liveProvider.installed)) ? (
           <ProviderAuthenticationSection
             key={`${environmentId}:${instanceId}`}

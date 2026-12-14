@@ -32,6 +32,7 @@ import {
   type T3StoreSource,
 } from "./PluginStoreService.ts";
 import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
+import { ensureBuiltInGoogleFlowInstalled } from "./BuiltInGoogleFlow.ts";
 
 function parseRequestUrl(request: HttpServerRequest.HttpServerRequest): URL {
   return new URL(request.url, "http://localhost");
@@ -570,6 +571,9 @@ const bootstrapBuiltInPluginsLayer = Layer.effectDiscard(
     if (!process.env.VITEST) {
       yield* Effect.promise(() =>
         ensureBuiltInColabCliInstalled(config.baseDir).catch(() => {}),
+      );
+      yield* Effect.promise(() =>
+        ensureBuiltInGoogleFlowInstalled(config.baseDir).catch(() => {}),
       );
     }
   }),

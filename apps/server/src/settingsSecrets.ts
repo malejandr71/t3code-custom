@@ -18,6 +18,7 @@ import {
 import * as Predicate from "effect/Predicate";
 import {
   acpRegistryClient,
+  googleFlowClient,
   googleGeminiClient,
   zcodeClient,
 } from "@t3tools/provider-acp-registry/client";
@@ -49,6 +50,7 @@ const providerSecretFields = new Map([
     openCode2Client,
     zcodeClient,
     googleGeminiClient,
+    googleFlowClient,
     piClient,
     acpRegistryClient,
   ].map(

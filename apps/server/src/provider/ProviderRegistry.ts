@@ -224,7 +224,8 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
   if (
     provider.driver === ProviderDriverKind.make("acpRegistry") ||
     provider.driver === ProviderDriverKind.make("zcode") ||
-    provider.driver === ProviderDriverKind.make("googleGemini")
+    provider.driver === ProviderDriverKind.make("googleGemini") ||
+    provider.driver === ProviderDriverKind.make("googleFlow")
   ) {
     // Only completed ACP discovery provides nativeSessions and inventory; placeholder probes cannot establish auth for agents without sign-in.
     return !(
@@ -907,6 +908,7 @@ export const layer = Layer.effect(
             instance.driverKind === "acpRegistry" ||
             instance.driverKind === "zcode" ||
             instance.driverKind === "googleGemini" ||
+            instance.driverKind === "googleFlow" ||
             !(yield* isCurrentInstance(instance))
           )
             return false;
