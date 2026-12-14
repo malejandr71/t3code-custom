@@ -547,6 +547,28 @@ def is_gemini_canned_error(text: str) -> bool:
     return any(sig in low for sig in _CANNED_GEMINI_ERRORS)
 
 
+def is_broken_or_truncated_reply(text: str, use_tools: bool = False) -> bool:
+    """Detect canned Gemini Web errors or truncated tool-call JSON fragments (e.g. `{"`) that should trigger automatic retry."""
+    if is_gemini_canned_error(text):
+        return True
+    if not use_tools:
+        return False
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    # Bare truncated JSON / markdown fence / XML tool prefix
+    if stripped in ("{", '{"', "{''", "[", "```", "```json", "<", "</"):
+        return True
+    if len(stripped) <= 24 and re.fullmatch(r'[\s\{\}\[\]"`:,<>a-zA-Z0-9_/\-]+', stripped):
+        low = stripped.lower()
+        if any(low.startswith(p) for p in ('{"', "{", "```json", "<agx_tool", "<tool_call", "[assistant tool")):
+            if stripped.count("{") != stripped.count("}") or len(stripped) <= 8:
+                return True
+    if stripped.startswith('{"') and stripped.count("{") > stripped.count("}") and len(stripped) <= 300:
+        return True
+    return False
+
+
 def _extract_drive_file_id(raw: str) -> str:
     s = (raw or "").strip()
     m = _DRIVE_URL_RE.search(s)
@@ -2457,7 +2479,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "3.2.0",
+                    "version": "3.2.1",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -2859,7 +2881,7 @@ class Agent:
             raise RpcError(-32603, f"The Gemini Web response from {label} was interrupted.")
         if not text_chunks and not tool_calls:
             raise RpcError(-32603, f"{label} did not return a Gemini Web message.")
-        if not flushed and (tool_calls or not is_gemini_canned_error(full_text)):
+        if not flushed and (tool_calls or not is_broken_or_truncated_reply(full_text, bool(tools))):
             flush_buffered()
         return stop_reason, full_text, tool_calls, flushed
 
@@ -2943,7 +2965,13 @@ class Agent:
         conv_messages: list[dict[str, Any]] = []
         if use_tools:
             conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
-        conv_messages.extend(history)
+        for hist_msg in history:
+            if (
+                hist_msg.get("role") == "assistant"
+                and is_broken_or_truncated_reply(str(hist_msg.get("content") or ""), use_tools)
+            ):
+                continue
+            conv_messages.append(hist_msg)
         conv_messages.append({"role": "user", "content": prompt_for_model})
 
         active_tools = AGENT_TOOLS if use_tools else None
@@ -3080,7 +3108,7 @@ class Agent:
                 if stop_reason == "cancelled" or turn.cancelled.is_set():
                     return "cancelled"
 
-                if not tool_calls and is_gemini_canned_error(reply_text):
+                if not tool_calls and is_broken_or_truncated_reply(reply_text, use_tools):
                     if idx >= len(attempts):
                         ensure_backups_loaded()
                     if idx < len(attempts):
