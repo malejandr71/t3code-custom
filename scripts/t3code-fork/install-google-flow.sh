@@ -37,6 +37,35 @@ elif command -v playwright >/dev/null 2>&1; then
   playwright install chromium || true
 fi
 
+# On Ubuntu 24.04+ with apparmor_restrict_unprivileged_userns=1, Playwright's bundled Chromium
+# needs an AppArmor userns profile so gflow's sandboxed browser launches cleanly.
+if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] \
+  && [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]] \
+  && [[ ! -f /etc/apparmor.d/playwright-chromium ]]; then
+  echo "==> Detected Ubuntu AppArmor userns restriction; configuring /etc/apparmor.d/playwright-chromium..."
+  APPARMOR_TMP="$(mktemp)"
+  cat >"$APPARMOR_TMP" <<'EOF'
+# Lets Playwright's bundled Chromium (used by gflow-cli / Google Flow) use Chrome's sandbox on Ubuntu 24.04+.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile playwright-chromium /**/.cache/ms-playwright/**/{chrome,chrome-headless-shell} flags=(unconfined) {
+  userns,
+
+  include if exists <local/playwright-chromium>
+}
+EOF
+  if [[ "$(id -u)" -eq 0 ]]; then
+    install -m 0644 "$APPARMOR_TMP" /etc/apparmor.d/playwright-chromium && apparmor_parser -r /etc/apparmor.d/playwright-chromium || true
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo install -m 0644 "$APPARMOR_TMP" /etc/apparmor.d/playwright-chromium && sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium || true
+  else
+    echo "    Note: Run once with sudo to allow Playwright Chromium sandbox:"
+    echo "      sudo install -m 0644 /dev/stdin /etc/apparmor.d/playwright-chromium <<'EOF' && sudo apparmor_parser -r /etc/apparmor.d/playwright-chromium"
+  fi
+  rm -f "$APPARMOR_TMP"
+fi
+
 PLUGIN_DIR="$T3_BASE/plugins/local/google-flow"
 SKILL_SRC="$PLUGIN_DIR/skills/google-flow-director"
 

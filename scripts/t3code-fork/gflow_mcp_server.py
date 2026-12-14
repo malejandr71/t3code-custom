@@ -439,6 +439,9 @@ def _find_bin(name: str) -> str | None:
 def _env() -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GFLOW_CLI_TELEMETRY", "0")
+    # Chromium puts SingletonSocket inside TMPDIR; Linux AF_UNIX sun_path is capped at 108 bytes.
+    if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
+        env["TMPDIR"] = "/tmp"
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
