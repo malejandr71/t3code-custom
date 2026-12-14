@@ -5,7 +5,7 @@ REAL_HOME="${T3CODE_REAL_HOME:-$HOME}"
 T3_BASE="${T3CODE_HOME:-$REAL_HOME/.t3}"
 export PATH="$REAL_HOME/.local/bin:/snap/bin:$PATH"
 
-echo "==> Checking Google Flow CLI (`gflow`)..."
+echo "==> Checking Google Flow CLI (gflow)..."
 if command -v gflow >/dev/null 2>&1; then
   echo "    Found existing binary: $(command -v gflow)"
 elif command -v uv >/dev/null 2>&1; then
