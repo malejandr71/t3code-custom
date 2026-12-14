@@ -73,3 +73,8 @@ export {
   DEFAULT_ZCODE_CLI_BIN,
   ZCodeSettings,
 } from "./zcodeSettings.ts";
+export {
+  DEFAULT_GOOGLE_GEMINI_ACP_BIN,
+  DEFAULT_GOOGLE_GEMINI_AUTH_METHOD,
+  GoogleGeminiSettings,
+} from "./googleGeminiSettings.ts";

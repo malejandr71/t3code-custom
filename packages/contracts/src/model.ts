@@ -128,6 +128,7 @@ const MUSE_DRIVER_KIND = ProviderDriverKind.make("muse");
 const PI_DRIVER_KIND = ProviderDriverKind.make("pi");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const ZCODE_DRIVER_KIND = ProviderDriverKind.make("zcode");
+const GOOGLE_GEMINI_DRIVER_KIND = ProviderDriverKind.make("googleGemini");
 const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
 const OPENCODE_2_DRIVER_KIND = ProviderDriverKind.make("opencode2");
 
@@ -159,6 +160,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [MUSE_DRIVER_KIND]: MUSE_DEFAULT_MODEL,
   [ACP_REGISTRY_DRIVER_KIND]: "default",
   [ZCODE_DRIVER_KIND]: "default",
+  [GOOGLE_GEMINI_DRIVER_KIND]: "gemini-4-neon",
   // "default" defers to the user's own Pi settings.json model selection.
   [PI_DRIVER_KIND]: "default",
   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
@@ -176,6 +178,7 @@ export const DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER: Partial<
   [OPENCODE_DRIVER_KIND]: "opencode/big-pickle",
   [OPENCODE_2_DRIVER_KIND]: "opencode/big-pickle",
   [ZCODE_DRIVER_KIND]: "default",
+  [GOOGLE_GEMINI_DRIVER_KIND]: "gemini-4-neon",
 };
 
 export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
@@ -218,4 +221,5 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
   [PI_DRIVER_KIND]: "Pi",
   [OPENCODE_DRIVER_KIND]: "OpenCode",
   [OPENCODE_2_DRIVER_KIND]: "OpenCode 2",
+  [GOOGLE_GEMINI_DRIVER_KIND]: "Google Gemini Web",
 };

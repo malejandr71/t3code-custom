@@ -1336,7 +1336,9 @@ function ProviderInstanceRow({
   const secretSources = useSecretSources(environmentId);
   const acpProjects =
     mode === "editor" &&
-    (liveProvider?.driver === "acpRegistry" || liveProvider?.driver === "zcode")
+    (liveProvider?.driver === "acpRegistry" ||
+      liveProvider?.driver === "zcode" ||
+      liveProvider?.driver === "googleGemini")
       ? allProjects.filter((project) => project.environmentId === environmentId)
       : undefined;
   const instance = explicitInstance ?? { driver };
@@ -1436,7 +1438,9 @@ function ProviderInstanceRow({
           !readOnly &&
           liveProvider &&
           (liveProvider.setup?.canAuthenticate ||
-            ((liveProvider.driver === "acpRegistry" || liveProvider.driver === "zcode") &&
+            ((liveProvider.driver === "acpRegistry" ||
+              liveProvider.driver === "zcode" ||
+              liveProvider.driver === "googleGemini") &&
               liveProvider.installed)) ? (
           <ProviderAuthenticationSection
             key={`${environmentId}:${instanceId}`}

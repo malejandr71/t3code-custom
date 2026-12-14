@@ -67,7 +67,10 @@ export function ProviderAuthenticationSection({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && auth?.phase === "succeeded");
-  const isAcpLike = provider.driver === "acpRegistry" || provider.driver === "zcode";
+  const isAcpLike =
+    provider.driver === "acpRegistry" ||
+    provider.driver === "zcode" ||
+    provider.driver === "googleGemini";
   const isDiscovering =
     isAcpLike &&
     !active &&

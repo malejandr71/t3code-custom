@@ -1,7 +1,9 @@
 import {
   AcpRegistryDriver,
+  GoogleGeminiDriver,
   ZCodeDriver,
   type AcpRegistryDriverEnv,
+  type GoogleGeminiDriverEnv,
   type ZCodeDriverEnv,
 } from "@t3tools/provider-acp-registry/server";
 import { AntigravityDriver, type AntigravityDriverEnv } from "./Drivers/AntigravityDriver.ts";
@@ -25,6 +27,7 @@ import { KiroDriver, type KiroDriverEnv } from "@t3tools/provider-kiro/server";
 
 export type BuiltInDriversEnv =
   | AcpRegistryDriverEnv
+  | GoogleGeminiDriverEnv
   | ZCodeDriverEnv
   | AntigravityDriverEnv
   | ClaudeDriverEnv
@@ -47,6 +50,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   OpenCode2Driver,
   ZCodeDriver,
   AntigravityDriver,
+  GoogleGeminiDriver,
   KiroDriver,
   PiDriver,
   MuseDriver,

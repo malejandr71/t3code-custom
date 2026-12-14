@@ -1,6 +1,6 @@
 import { rankModelPickerSearch, type ModelPickerSearchableModel } from "./modelSearch.ts";
 
-const COMPOSER_MODEL_MENTION_LIMIT = 8;
+const COMPOSER_MODEL_MENTION_LIMIT = 24;
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 

@@ -36,6 +36,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "opencode2",
   "zcode",
   "antigravity",
+  "googleGemini",
   "fx",
   "kiro",
 ];

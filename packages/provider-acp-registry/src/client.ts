@@ -4,6 +4,7 @@ import { defineProviderClient } from "@t3tools/provider-core/client";
 import { AcpRegistrySettings } from "./settings.ts";
 
 export { zcodeClient } from "./zcodeClient.ts";
+export { googleGeminiClient } from "./googleGeminiClient.ts";
 
 export const acpRegistryClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("acpRegistry"),

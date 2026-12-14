@@ -16,7 +16,11 @@ import {
   secretSettingsFields,
 } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
-import { acpRegistryClient, zcodeClient } from "@t3tools/provider-acp-registry/client";
+import {
+  acpRegistryClient,
+  googleGeminiClient,
+  zcodeClient,
+} from "@t3tools/provider-acp-registry/client";
 import { cursorClient } from "@t3tools/provider-cursor/client";
 import { grokClient } from "@t3tools/provider-grok/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
@@ -44,6 +48,7 @@ const providerSecretFields = new Map([
     openCodeClient,
     openCode2Client,
     zcodeClient,
+    googleGeminiClient,
     piClient,
     acpRegistryClient,
   ].map(

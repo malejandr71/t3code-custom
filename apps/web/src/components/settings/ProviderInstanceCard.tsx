@@ -1462,7 +1462,9 @@ export function ProviderInstanceCard({
         </div>
       </SettingsSection>
       {environmentId !== undefined &&
-      (liveProvider?.driver === "acpRegistry" || liveProvider?.driver === "zcode") ? (
+      (liveProvider?.driver === "acpRegistry" ||
+        liveProvider?.driver === "zcode" ||
+        liveProvider?.driver === "googleGemini") ? (
         <AcpSessionManagementSection
           environmentId={environmentId}
           instanceId={instanceId}
