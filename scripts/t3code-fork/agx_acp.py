@@ -2457,7 +2457,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "3.1.0",
+                    "version": "3.2.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -2658,7 +2658,7 @@ class Agent:
             if session_id in self.turns:
                 raise RpcError(-32603, "This AGX session already has a running prompt.")
             session = load_session(session_id)
-            turn = Turn(http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=300))
+            turn = Turn(http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=90))
             self.turns[session_id] = turn
 
         threading.Thread(
@@ -2676,13 +2676,59 @@ class Agent:
                 reply = {"result": {"stopReason": "cancelled"}}
             else:
                 code = error.code if isinstance(error, RpcError) else -32603
-                detail = str(error) if isinstance(error, RpcError) else "Could not complete the request through the local AGX gateway."
+                detail = str(error) if isinstance(error, RpcError) else f"AGX gateway request failed ({type(error).__name__}: {error})."
                 reply = {"error": {"code": code, "message": detail}}
         finally:
-            turn.connection.close()
+            if turn.connection is not None:
+                try:
+                    turn.connection.close()
+                except OSError:
+                    pass
             with self.lock:
                 self.turns.pop(session_id, None)
         send(id=request_id, **reply)
+
+    @staticmethod
+    def _compact_conv_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep recent tool results full while compacting older verbose tool outputs so long agent runs stay fast and never stall Gemini Web."""
+        tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        if len(tool_indices) <= 4:
+            return messages
+        keep_full = set(tool_indices[-4:])
+        compacted: list[dict[str, Any]] = []
+        for i, msg in enumerate(messages):
+            if msg.get("role") == "tool" and i not in keep_full:
+                content = str(msg.get("content") or "")
+                if len(content) > 900:
+                    content = content[:550] + "\n... [earlier tool output compacted] ...\n" + content[-250:]
+                    compacted.append({**msg, "content": content})
+                    continue
+            compacted.append(msg)
+        return compacted
+
+    @staticmethod
+    def _healthy_backup_accounts(exclude_slot: int, limit: int = 2) -> list[dict[str, Any]]:
+        """Return up to `limit` other signed-in healthy local AGX accounts for seamless automatic failover."""
+        backups: list[dict[str, Any]] = []
+        try:
+            all_accounts = load_accounts()
+        except Exception:  # noqa: BLE001
+            return backups
+        for acct in all_accounts:
+            try:
+                if int(acct.get("slot") or -1) == exclude_slot:
+                    continue
+                port = int(acct.get("gateway_port") or 0)
+                if not port:
+                    continue
+                health = fetch_gateway_health(port, timeout=1.5)
+                if health.get("service") == "agx-vertex-gateway" and (health.get("loggedIn") or health.get("logged_in")):
+                    backups.append(acct)
+                    if len(backups) >= limit:
+                        break
+            except Exception:  # noqa: BLE001
+                continue
+        return backups
 
     def _call_gateway_stream(
         self,
@@ -2694,9 +2740,12 @@ class Agent:
         *,
         tools: list[dict[str, Any]] | None = None,
         buffer_canned_error: bool = False,
+        account: dict[str, Any] | None = None,
+        socket_timeout: float = 90.0,
     ) -> tuple[str, str, list[dict[str, Any]], bool]:
-        label = self.account["t3_label"]
-        key = read_gateway_api_key(self.account)
+        acct = account or self.account
+        label = acct["t3_label"]
+        key = read_gateway_api_key(acct)
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -2710,7 +2759,7 @@ class Agent:
 
         connection = turn.connection
         if connection is None:
-            connection = http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=300)
+            connection = http.client.HTTPConnection("127.0.0.1", int(acct["gateway_port"]), timeout=socket_timeout)
             turn.connection = connection
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         body_json = json.dumps(payload, ensure_ascii=False)
@@ -2724,9 +2773,9 @@ class Agent:
         if response.status in (401, 403):
             response.read(2048)
             response.close()
-            if not turn.cancelled.is_set() and try_silent_cookie_refresh(self.account):
+            if not turn.cancelled.is_set() and try_silent_cookie_refresh(acct):
                 connection.close()
-                connection = http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=300)
+                connection = http.client.HTTPConnection("127.0.0.1", int(acct["gateway_port"]), timeout=socket_timeout)
                 turn.connection = connection
                 response = send_request(connection)
             else:
@@ -2886,6 +2935,7 @@ class Agent:
         mode = str(session.get("mode") or "agent")
         use_tools = mode != "chat"
         history = list(session.get("messages", []))
+        active_account = self.account
         active_model = str(session.get("model") or self.default_model())
         active_effort = str(session.get("thought_level") or "auto")
         prompt_for_model = preprocess_drive_urls_for_agent(prompt, self.account) if use_tools else prompt
@@ -2901,46 +2951,80 @@ class Agent:
         stop_reason = "end_turn"
         reply_text = ""
 
-        def reset_conn() -> None:
+        def reset_conn(target_account: dict[str, Any] | None = None, timeout_sec: float = 90.0) -> None:
+            acct = target_account or active_account
             if turn.connection is not None:
                 try:
                     turn.connection.close()
                 except OSError:
                     pass
+            turn.stream_socket = None
             turn.connection = http.client.HTTPConnection(
-                "127.0.0.1", int(self.account["gateway_port"]), timeout=300
+                "127.0.0.1", int(acct["gateway_port"]), timeout=timeout_sec
             )
 
         for step in range(MAX_AGENT_STEPS):
             if turn.cancelled.is_set():
                 return "cancelled"
             if step > 0:
-                reset_conn()
+                reset_conn(active_account)
 
-            # Build ordered recovery attempts:
-            # 1) user's chosen model + effort
-            # 2) same model with effort='auto' (avoids Gemini Web Pro rejection of explicit reasoning_effort)
-            # 3) gemini-4-hydrogen fallback with effort='auto' (when Pro/Neon returns canned errors or 502)
-            attempts: list[tuple[str, str]] = [(active_model, active_effort)]
+            step_messages = self._compact_conv_messages(conv_messages) if use_tools else conv_messages
+
+            # Self-healing escalation ladder:
+            # 1) active account + active model + active effort
+            # 2) active account + active model + effort='auto' (avoids Pro rejecting explicit effort)
+            # 3) active account + gemini-4-hydrogen + effort='auto' (fast & reliable on same account)
+            # 4) healthy backup accounts (first with active_model, then gemini-4-hydrogen) so a stalled/throttled account never breaks a long run
+            attempts: list[tuple[dict[str, Any], str, str]] = [(active_account, active_model, active_effort)]
             if active_effort != "auto":
-                attempts.append((active_model, "auto"))
+                attempts.append((active_account, active_model, "auto"))
             if active_model != "gemini-4-hydrogen":
-                attempts.append(("gemini-4-hydrogen", "auto"))
+                attempts.append((active_account, "gemini-4-hydrogen", "auto"))
 
+            backups_loaded = False
             tool_calls: list[dict[str, Any]] = []
             flushed = True
             last_error: Exception | None = None
 
-            for idx, (cand_model, cand_effort) in enumerate(attempts):
+            def ensure_backups_loaded() -> None:
+                nonlocal backups_loaded
+                if backups_loaded or not use_tools:
+                    return
+                backups_loaded = True
+                for b_acct in self._healthy_backup_accounts(int(active_account.get("slot") or -1), limit=2):
+                    if active_model != "gemini-4-hydrogen":
+                        attempts.append((b_acct, active_model, "auto"))
+                    attempts.append((b_acct, "gemini-4-hydrogen", "auto"))
+
+            idx = 0
+            while idx < len(attempts):
+                cand_account, cand_model, cand_effort = attempts[idx]
+                idx += 1
                 if turn.cancelled.is_set():
                     return "cancelled"
-                if idx > 0:
-                    reset_conn()
-                    if cand_model != active_model:
+
+                has_more_or_backups = (idx < len(attempts)) or (not backups_loaded and use_tools)
+                if idx == 1:
+                    cand_timeout = 70.0 if cand_model != "gemini-4-hydrogen" else 55.0
+                elif cand_account.get("slot") != active_account.get("slot") and cand_model != "gemini-4-hydrogen":
+                    cand_timeout = 35.0
+                else:
+                    cand_timeout = 45.0
+                if idx > 1:
+                    reset_conn(cand_account, timeout_sec=cand_timeout)
+                    cand_label = cand_account["t3_label"]
+                    if cand_account.get("slot") != active_account.get("slot"):
                         update(
                             session_id,
                             "agent_thought_chunk",
-                            f"{active_model} returned a Gemini Web error on {label}; retrying with {cand_model}...\n",
+                            f"Switching step seamlessly to {cand_label} ({cand_model}) to recover from stall/error...\n",
+                        )
+                    elif cand_model != active_model:
+                        update(
+                            session_id,
+                            "agent_thought_chunk",
+                            f"{active_model} stalled/errored on {cand_label}; continuing with {cand_model}...\n",
                         )
                     else:
                         update(
@@ -2948,32 +3032,62 @@ class Agent:
                             "agent_thought_chunk",
                             f"Retrying {cand_model} with auto thinking level...\n",
                         )
-                is_last = idx == len(attempts) - 1
+                elif step == 0:
+                    reset_conn(cand_account, timeout_sec=cand_timeout)
+
                 try:
                     stop_reason, reply_text, tool_calls, flushed = self._call_gateway_stream(
                         session_id,
-                        conv_messages,
+                        step_messages,
                         cand_model,
                         cand_effort,
                         turn,
                         tools=active_tools,
-                        buffer_canned_error=not is_last,
+                        buffer_canned_error=has_more_or_backups,
+                        account=cand_account,
+                        socket_timeout=cand_timeout,
                     )
+                except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                    if turn.cancelled.is_set():
+                        return "cancelled"
+                    last_error = exc
+                    if isinstance(exc, ConnectionRefusedError):
+                        try:
+                            ensure_gateway_running(cand_account)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if idx >= len(attempts):
+                        ensure_backups_loaded()
+                    if idx < len(attempts):
+                        continue
+                    raise
                 except RpcError as exc:
+                    if turn.cancelled.is_set():
+                        return "cancelled"
                     last_error = exc
                     msg_l = str(exc).lower()
-                    retryable = ("http 502" in msg_l or "http 503" in msg_l or "interrupted" in msg_l or "did not return" in msg_l)
-                    if retryable and not is_last:
-                        continue
+                    retryable = any(
+                        token in msg_l
+                        for token in ("http 429", "http 500", "http 502", "http 503", "http 504", "interrupted", "did not return", "timed out")
+                    )
+                    if retryable:
+                        if idx >= len(attempts):
+                            ensure_backups_loaded()
+                        if idx < len(attempts):
+                            continue
                     raise
 
                 if stop_reason == "cancelled" or turn.cancelled.is_set():
                     return "cancelled"
 
-                if not tool_calls and is_gemini_canned_error(reply_text) and not is_last:
-                    continue
+                if not tool_calls and is_gemini_canned_error(reply_text):
+                    if idx >= len(attempts):
+                        ensure_backups_loaded()
+                    if idx < len(attempts):
+                        continue
 
                 # Success on this candidate — keep it sticky for remaining tool-loop steps in this turn!
+                active_account = cand_account
                 active_model = cand_model
                 active_effort = cand_effort
                 if not flushed and reply_text:
