@@ -436,9 +436,12 @@ def _find_bin(name: str) -> str | None:
     return None
 
 
-def _env() -> dict[str, str]:
+def _env(*, for_login: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GFLOW_CLI_TELEMETRY", "0")
+    if not for_login:
+        # Keep all generation/upscale/edit calls invisible in the background (no popup browser window).
+        env.setdefault("GFLOW_CLI_BROWSER_VISIBILITY", "headless")
     # Chromium puts SingletonSocket inside TMPDIR; Linux AF_UNIX sun_path is capped at 108 bytes.
     if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
         env["TMPDIR"] = "/tmp"
@@ -1069,7 +1072,7 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cmd = [gflow_bin, "auth", "login", "--profile", profile, "--browser", browser]
         if args.get("account"):
             cmd.extend(["--account", str(args["account"]).strip()])
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, env=_env())
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, env=_env(for_login=True))
         return {
             "ok": proc.returncode == 0,
             "profile": profile,

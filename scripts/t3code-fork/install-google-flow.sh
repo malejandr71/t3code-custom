@@ -29,6 +29,7 @@ if [[ ! -x "$GFLOW_BIN" ]]; then
 fi
 
 "$GFLOW_BIN" telemetry off >/dev/null 2>&1 || true
+"$GFLOW_BIN" config set GFLOW_CLI_BROWSER_VISIBILITY headless >/dev/null 2>&1 || true
 
 echo "==> Ensuring Playwright Chromium browser is installed for gflow-cli..."
 if command -v uv >/dev/null 2>&1; then

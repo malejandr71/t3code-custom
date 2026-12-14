@@ -332,9 +332,12 @@ def find_gflow_bin() -> str | None:
     return None
 
 
-def gflow_env() -> dict[str, str]:
+def gflow_env(*, for_login: bool = False) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("GFLOW_CLI_TELEMETRY", "0")
+    if not for_login:
+        # Never pop a visible browser window onto the user's desktop during generation/upscale/edit.
+        env.setdefault("GFLOW_CLI_BROWSER_VISIBILITY", "headless")
     # Chromium puts SingletonSocket inside TMPDIR; Linux AF_UNIX sun_path is capped at 108 bytes,
     # so long agent TMPDIR paths crash Chromium on launch with "Socket path too long".
     if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
@@ -343,6 +346,18 @@ def gflow_env() -> dict[str, str]:
     if local_bin not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
     return env
+
+
+def wrap_invisible_display(cmd: list[str], env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """If xvfb-run is installed, run headed fallback shapes invisibly off-screen without HeadlessChrome."""
+    if env.get("GFLOW_ACP_VISIBLE_BROWSER") == "1":
+        return cmd, env
+    xvfb = shutil.which("xvfb-run")
+    if xvfb and env.get("GFLOW_CLI_BROWSER_VISIBILITY") == "auto":
+        clean_env = dict(env)
+        clean_env.pop("WAYLAND_DISPLAY", None)
+        return [xvfb, "-a", "-s", "-screen 0 1920x1080x24", *cmd], clean_env
+    return cmd, env
 
 
 def sanitize_profile(raw: str) -> str:
@@ -1123,7 +1138,7 @@ class GoogleFlowAgent:
             stderr=subprocess.STDOUT,
             text=True,
             timeout=600,
-            env=gflow_env(),
+            env=gflow_env(for_login=True),
         )
         if proc.returncode != 0:
             detail = (proc.stdout or "").strip()[-600:]
@@ -1358,14 +1373,15 @@ class GoogleFlowAgent:
         *,
         cwd: str | None = None,
     ) -> tuple[int, str, str]:
+        run_cmd, run_env = wrap_invisible_display(cmd, gflow_env())
         proc = subprocess.Popen(
-            cmd,
+            run_cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             cwd=cwd,
-            env=gflow_env(),
+            env=run_env,
         )
         turn.proc = proc
         stdout, stderr = proc.communicate()
