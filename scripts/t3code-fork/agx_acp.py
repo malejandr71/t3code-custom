@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -172,6 +173,421 @@ def update(session_id: str, kind: str, text: str) -> None:
             "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
         },
     )
+
+
+GEMINI_CONNECTORS_URL = "https://gemini.google.com/customize/connectors"
+
+# Maps normalized app/extension aliases (English & Arabic) -> (Gemini connector card name, friendly display label)
+GEMINI_CONNECTOR_ALIASES: dict[str, tuple[str, str]] = {
+    "google workspace": ("Google Workspace", "Google Workspace (Drive, Gmail, Docs, Calendar, Keep, Tasks)"),
+    "workspace": ("Google Workspace", "Google Workspace (Drive, Gmail, Docs, Calendar, Keep, Tasks)"),
+    "google drive": ("Google Workspace", "Google Drive (via Google Workspace)"),
+    "drive": ("Google Workspace", "Google Drive (via Google Workspace)"),
+    "google-drive": ("Google Workspace", "Google Drive (via Google Workspace)"),
+    "gmail": ("Google Workspace", "Gmail (via Google Workspace)"),
+    "google docs": ("Google Workspace", "Google Docs (via Google Workspace)"),
+    "docs": ("Google Workspace", "Google Docs (via Google Workspace)"),
+    "google sheets": ("Google Workspace", "Google Sheets (via Google Workspace)"),
+    "sheets": ("Google Workspace", "Google Sheets (via Google Workspace)"),
+    "google slides": ("Google Workspace", "Google Slides (via Google Workspace)"),
+    "slides": ("Google Workspace", "Google Slides (via Google Workspace)"),
+    "google calendar": ("Google Workspace", "Google Calendar (via Google Workspace)"),
+    "calendar": ("Google Workspace", "Google Calendar (via Google Workspace)"),
+    "google keep": ("Google Workspace", "Google Keep (via Google Workspace)"),
+    "keep": ("Google Workspace", "Google Keep (via Google Workspace)"),
+    "google tasks": ("Google Workspace", "Google Tasks (via Google Workspace)"),
+    "tasks": ("Google Workspace", "Google Tasks (via Google Workspace)"),
+    "جوجل درايف": ("Google Workspace", "Google Drive (via Google Workspace)"),
+    "درايف": ("Google Workspace", "Google Drive (via Google Workspace)"),
+    "جيميل": ("Google Workspace", "Gmail (via Google Workspace)"),
+    "مستندات جوجل": ("Google Workspace", "Google Docs (via Google Workspace)"),
+    "مساحة عمل جوجل": ("Google Workspace", "Google Workspace (Drive, Gmail, Docs)"),
+    "search services": ("Search services", "Google Search Services (Search, Maps, Flights, Hotels)"),
+    "google search": ("Search services", "Google Search Services (Search, Maps, Flights, Hotels)"),
+    "google maps": ("Search services", "Google Maps (via Search services)"),
+    "maps": ("Search services", "Google Maps (via Search services)"),
+    "google flights": ("Search services", "Google Flights (via Search services)"),
+    "flights": ("Search services", "Google Flights (via Search services)"),
+    "google hotels": ("Search services", "Google Hotels (via Search services)"),
+    "hotels": ("Search services", "Google Hotels (via Search services)"),
+    "google shopping": ("Search services", "Google Shopping (via Search services)"),
+    "google news": ("Search services", "Google News (via Search services)"),
+    "خرائط جوجل": ("Search services", "Google Maps (via Search services)"),
+    "google photos": ("Google Photos", "Google Photos"),
+    "photos": ("Google Photos", "Google Photos"),
+    "صور جوجل": ("Google Photos", "Google Photos"),
+    "youtube music": ("YouTube Music", "YouTube Music"),
+    "youtube": ("YouTube", "YouTube"),
+    "يوتيوب": ("YouTube", "YouTube"),
+    "google contacts": ("Contacts", "Google Contacts"),
+    "contacts": ("Contacts", "Google Contacts"),
+    "جهات الاتصال": ("Contacts", "Google Contacts"),
+    "github": ("GitHub", "GitHub"),
+    "canva": ("Canva", "Canva"),
+    "dropbox": ("Dropbox", "Dropbox"),
+    "shopify": ("Shopify", "Shopify"),
+    "adobe": ("Adobe", "Adobe"),
+    "google ads": ("Google Ads", "Google Ads"),
+    "google business profile": ("Google Business Profile", "Google Business Profile"),
+    "any.do": ("Any.do", "Any.do"),
+    "granola": ("Granola", "Granola"),
+    "hootsuite": ("Hootsuite", "Hootsuite"),
+    "picsart": ("Picsart", "Picsart"),
+    "vistaprint": ("VistaPrint", "VistaPrint"),
+    "webflow": ("Webflow", "Webflow"),
+    "wispr": ("Wispr", "Wispr"),
+    "wix": ("Wix", "Wix"),
+    "monday.com": ("monday.com", "monday.com"),
+    "xero": ("Xero", "Xero"),
+    "fever": ("Fever", "Fever"),
+}
+
+AGX_AVAILABLE_COMMANDS: list[dict[str, Any]] = [
+    {
+        "name": "apps",
+        "description": "List installed and available Gemini Web Connected Apps (Google Workspace/Drive, YouTube, Photos, etc.)",
+    },
+    {
+        "name": "connect",
+        "description": "Connect/turn on a Gemini Web app right from chat (e.g. /connect drive, /connect workspace, /connect youtube)",
+        "input": {"hint": "<drive|workspace|gmail|youtube|photos|maps|contacts|github|...>"},
+    },
+]
+
+
+def advertise_commands(session_id: str) -> None:
+    send(
+        method="session/update",
+        params={
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": AGX_AVAILABLE_COMMANDS,
+            },
+        },
+    )
+
+
+def resolve_connector_name(raw_name: str) -> tuple[str, str] | None:
+    cleaned = re.sub(r"[\s_\-]+", " ", (raw_name or "").strip().strip("\"'`.,!؟?")).lower()
+    cleaned = re.sub(r"^(?:the|a|an|app|extension|connector|تطبيق|إضافة|أداة)\s+", "", cleaned).strip()
+    cleaned = re.sub(r"\s+(?:app|extension|connector|tool|integration)$", "", cleaned).strip()
+    if not cleaned:
+        return None
+    if cleaned in GEMINI_CONNECTOR_ALIASES:
+        return GEMINI_CONNECTOR_ALIASES[cleaned]
+    for alias, target in GEMINI_CONNECTOR_ALIASES.items():
+        if alias in cleaned or cleaned in alias:
+            return target
+    return None
+
+
+def detect_gemini_app_permission(reply_text: str, prompt_text: str = "") -> tuple[str, str] | None:
+    """Detect when Gemini Web asks for permission to turn on/connect an app or extension."""
+    text = (reply_text or "").strip()
+    if not text or len(text) > 1000:
+        return None
+    low = text.lower()
+
+    en_patterns = (
+        r"(?:i(?:'|’)ll |i will |i )?need your permission to (?:turn on|enable|connect|use|access) (?:the )?([^\.\n!?]{2,60})",
+        r"(?:please |first,?\s*)?(?:turn on|enable|connect) (?:the )?([^\.\n!?]{2,60}?)\s+(?:app|extension|connector)(?:\s+in gemini|\s+first|\.|!|\?|$)",
+        r"don(?:'|’)t have (?:access|permission) to (?:use |access )?(?:your )?([^\.\n!?]{2,60})",
+        r"permission to turn on (?:the )?([^\.\n!?]{2,60})",
+        r"connect (?:your )?([^\.\n!?]{2,50}?) (?:to|in) gemini",
+    )
+    for pat in en_patterns:
+        m = re.search(pat, low)
+        if m:
+            resolved = resolve_connector_name(m.group(1))
+            if resolved:
+                return resolved
+
+    ar_patterns = (
+        r"(?:إذنك|أذنك|صلاحية|موافقتك).{0,35}(?:لتشغيل|لتفعيل|لربط|لاستخدام|للوصول إلى|للوصول لـ)\s*(?:تطبيق|إضافة)?\s*([^\.\n،!؟]{2,60})",
+        r"(?:يرجى|أحتاج|تحتاج).{0,25}(?:تفعيل|تشغيل|ربط)\s+(?:تطبيق|إضافة)?\s*([^\.\n،!؟]{2,60})",
+    )
+    for pat in ar_patterns:
+        m = re.search(pat, text)
+        if m:
+            resolved = resolve_connector_name(m.group(1))
+            if resolved:
+                return resolved
+
+    # Fallback: explicit permission wording + known connector mentioned in reply or prompt
+    has_perm_cue = any(
+        cue in low
+        for cue in (
+            "need your permission",
+            "permission to turn on",
+            "turn on the ",
+            "connected apps",
+            "extensions settings",
+            "إذنك لتشغيل",
+            "صلاحية لتشغيل",
+            "تفعيل تطبيق",
+        )
+    )
+    if has_perm_cue:
+        combined = f"{text}\n{prompt_text}".lower()
+        for alias, target in GEMINI_CONNECTOR_ALIASES.items():
+            if len(alias) >= 4 and alias in combined:
+                return target
+    return None
+
+
+def _browser_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
+        env["TMPDIR"] = "/tmp"
+    return env
+
+
+def _open_connectors_cdp(
+    account: dict[str, Any],
+    cancel_event: threading.Event | None = None,
+) -> tuple[subprocess.Popen[Any], MinimalCdpClient, Path] | tuple[None, None, None]:
+    browser_bin, is_snap_brave = find_chromium_browser()
+    profile_dir = browser_profile_dir(account, is_snap_brave)
+    if not profile_dir.exists():
+        return None, None, None
+    cleanup_profile_browsers(profile_dir)
+
+    cdp_port = allocate_loopback_port()
+    proc = subprocess.Popen(
+        [
+            browser_bin,
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={cdp_port}",
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1280,900",
+            GEMINI_CONNECTORS_URL,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=_browser_env(),
+    )
+    with _ACTIVE_LOGIN_LOCK:
+        _ACTIVE_LOGIN_PROCS.add(proc)
+
+    ws_url: str | None = None
+    ready_deadline = time.monotonic() + 12.0
+    while time.monotonic() < ready_deadline:
+        if cancel_event and cancel_event.is_set():
+            break
+        if proc.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1.0) as res:
+                targets = json.load(res)
+            for t in targets:
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                    ws_url = str(t["webSocketDebuggerUrl"])
+                    break
+            if ws_url:
+                break
+        except Exception:  # noqa: BLE001
+            time.sleep(0.25)
+
+    if not ws_url:
+        with _ACTIVE_LOGIN_LOCK:
+            _ACTIVE_LOGIN_PROCS.discard(proc)
+        terminate_process(proc)
+        cleanup_profile_browsers(profile_dir)
+        return None, None, None
+
+    cdp = MinimalCdpClient(ws_url, timeout=15.0)
+    hydrate_deadline = time.monotonic() + 20.0
+    while time.monotonic() < hydrate_deadline:
+        if cancel_event and cancel_event.is_set():
+            break
+        if proc.poll() is not None:
+            break
+        try:
+            ev = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "JSON.stringify({"
+                        "url: location.href,"
+                        "addCount: document.querySelectorAll('button[aria-label^=\"Add \"]').length,"
+                        "titleCount: document.querySelectorAll('span.title-text').length"
+                        "})"
+                    ),
+                    "returnByValue": True,
+                },
+            )
+            info = json.loads(ev.get("result", {}).get("value") or "{}")
+            url = str(info.get("url") or "")
+            if "accounts.google.com" in url:
+                break
+            if int(info.get("addCount") or 0) > 0 or int(info.get("titleCount") or 0) >= 8:
+                time.sleep(0.8)
+                break
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.5)
+    return proc, cdp, profile_dir
+
+
+def _close_connectors_cdp(proc: subprocess.Popen[Any] | None, cdp: MinimalCdpClient | None, profile_dir: Path | None) -> None:
+    if cdp is not None:
+        try:
+            cdp.call("Browser.close")
+        except OSError:
+            pass
+        cdp.close()
+    if proc is not None:
+        with _ACTIVE_LOGIN_LOCK:
+            _ACTIVE_LOGIN_PROCS.discard(proc)
+        terminate_process(proc)
+    if profile_dir is not None:
+        cleanup_profile_browsers(profile_dir)
+
+
+def list_gemini_connectors(account: dict[str, Any], cancel_event: threading.Event | None = None) -> dict[str, Any]:
+    """Read installed and available Gemini Web connectors for this account."""
+    proc, cdp, profile_dir = _open_connectors_cdp(account, cancel_event)
+    if proc is None or cdp is None:
+        return {"ok": False, "error": "Could not open saved browser profile for this Google account."}
+    try:
+        ev = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                    const url = location.href;
+                    if (url.includes('accounts.google.com')) return JSON.stringify({ok: false, error: 'session_expired', url});
+                    const addNames = Array.from(document.querySelectorAll('button[aria-label^="Add "]'))
+                        .map(b => (b.getAttribute('aria-label') || '').replace(/^Add\\s+/i, '').trim())
+                        .filter(Boolean);
+                    const addSet = new Set(addNames.map(n => n.toLowerCase()));
+                    const allTitles = Array.from(document.querySelectorAll('span.title-text'))
+                        .map(s => (s.innerText || '').trim())
+                        .filter(Boolean);
+                    const navNoise = new Set(['New chat','Library','Images','Scheduled','Customize','More','Activity','Business','Productivity suite','Travel planning']);
+                    const installed = allTitles.filter(t => !navNoise.has(t) && !addSet.has(t.toLowerCase()));
+                    return JSON.stringify({ok: true, url, installed, available: addNames});
+                })()""",
+                "returnByValue": True,
+            },
+        )
+        return json.loads(ev.get("result", {}).get("value") or '{"ok": false, "error": "empty"}')
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    finally:
+        _close_connectors_cdp(proc, cdp, profile_dir)
+
+
+def connect_gemini_app(
+    account: dict[str, Any],
+    connector_name: str,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Turn on/connect a Gemini Web connector headlessly using this account's saved browser profile."""
+    proc, cdp, profile_dir = _open_connectors_cdp(account, cancel_event)
+    if proc is None or cdp is None:
+        return False, "Could not launch this account's saved browser profile. Try signing in again."
+    try:
+        ev_url = cdp.call("Runtime.evaluate", {"expression": "location.href", "returnByValue": True})
+        cur_url = str(ev_url.get("result", {}).get("value") or "")
+        if "accounts.google.com" in cur_url:
+            return False, "Google browser session expired. Click Sign in on this provider in T3 Code first."
+
+        target_json = json.dumps(connector_name)
+        ev_click = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": f"""(() => {{
+                    const target = {target_json};
+                    const targetLow = target.toLowerCase();
+                    const buttons = Array.from(document.querySelectorAll('button[aria-label]'));
+                    const addBtn = buttons.find(b => (b.getAttribute('aria-label') || '').trim().toLowerCase() === ('add ' + targetLow))
+                        || buttons.find(b => {{
+                            const al = (b.getAttribute('aria-label') || '').trim().toLowerCase();
+                            return al.startsWith('add ') && al.includes(targetLow);
+                        }});
+                    if (!addBtn) {{
+                        const titles = Array.from(document.querySelectorAll('span.title-text')).map(s => (s.innerText || '').trim().toLowerCase());
+                        if (titles.includes(targetLow)) {{
+                            return JSON.stringify({{status: 'already_connected'}});
+                        }}
+                        return JSON.stringify({{status: 'not_found'}});
+                    }}
+                    addBtn.scrollIntoView({{block: 'center'}});
+                    addBtn.click();
+                    return JSON.stringify({{status: 'clicked_add', label: addBtn.getAttribute('aria-label')}});
+                }})()""",
+                "returnByValue": True,
+            },
+        )
+        click_res = json.loads(ev_click.get("result", {}).get("value") or "{}")
+        status = click_res.get("status")
+        if status == "already_connected":
+            return True, "already_connected"
+        if status != "clicked_add":
+            return False, f"Connector '{connector_name}' was not found on gemini.google.com/customize/connectors."
+
+        # Wait for confirmation dialog ("Connect" / "Continue" / "Allow" / "Turn on") or immediate activation
+        confirm_clicked = False
+        deadline = time.monotonic() + 14.0
+        while time.monotonic() < deadline:
+            if cancel_event and cancel_event.is_set():
+                return False, "cancelled"
+            ev_check = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": f"""(() => {{
+                        const url = location.href;
+                        const targetLow = {target_json}.toLowerCase();
+                        const stillHasAdd = Array.from(document.querySelectorAll('button[aria-label]'))
+                            .some(b => (b.getAttribute('aria-label') || '').trim().toLowerCase() === ('add ' + targetLow));
+                        const dialogBtns = Array.from(document.querySelectorAll('[role="dialog"] button, mat-dialog-container button, .cdk-overlay-pane button'));
+                        const confirmWords = ['connect', 'continue', 'allow', 'turn on', 'enable', 'agree', 'accept', 'اتصال', 'ربط', 'متابعة', 'تفعيل', 'سماح', 'موافق'];
+                        let clicked = null;
+                        for (const b of dialogBtns) {{
+                            const txt = (b.innerText || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                            if (!txt || b.disabled) continue;
+                            if (confirmWords.includes(txt) || confirmWords.some(w => txt === w || txt.startsWith(w + ' '))) {{
+                                b.click();
+                                clicked = txt;
+                                break;
+                            }}
+                        }}
+                        return JSON.stringify({{url, stillHasAdd, clicked, dialogCount: dialogBtns.length}});
+                    }})()""",
+                    "returnByValue": True,
+                },
+            )
+            st = json.loads(ev_check.get("result", {}).get("value") or "{}")
+            st_url = str(st.get("url") or "")
+            if st_url and "gemini.google.com" not in st_url:
+                return False, f"Connector '{connector_name}' requires external third-party OAuth sign-in ({st_url})."
+            if st.get("clicked"):
+                confirm_clicked = True
+                time.sleep(1.5)
+                continue
+            if not st.get("stillHasAdd"):
+                # Sync refreshed cookies back into agx so the gateway picks up updated session state.
+                try:
+                    cookies_res = cdp.call("Storage.getCookies")
+                    cookie_header, cookie_names = build_google_cookie_header(cookies_res.get("cookies", []))
+                    if "__Secure-1PSID" in cookie_names and cookie_header:
+                        run_agx_cli(account, ["login", "--from-stdin"], stdin_text=cookie_header, timeout=25.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                return True, "connected"
+            time.sleep(0.5)
+
+        if confirm_clicked:
+            return True, "connected"
+        return False, f"Timed out waiting for '{connector_name}' connection confirmation on Gemini Web."
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Failed to connect '{connector_name}': {exc}"
+    finally:
+        _close_connectors_cdp(proc, cdp, profile_dir)
 
 
 def terminate_process(proc: subprocess.Popen[Any] | None) -> None:
@@ -966,6 +1382,100 @@ class Agent:
         self.turns: dict[str, Turn] = {}
         self.lock = threading.Lock()
         self.models: list[tuple[str, str]] = list(FALLBACK_MODELS)
+        self.pending_client_requests: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self.client_supports_elicitation: bool = True
+
+    def resolve_client_response(self, message: dict[str, Any]) -> None:
+        req_id = str(message.get("id") or "")
+        with self.lock:
+            entry = self.pending_client_requests.pop(req_id, None)
+        if entry is not None:
+            event, box = entry
+            box["response"] = message
+            event.set()
+
+    def request_client(
+        self,
+        method: str,
+        params: dict[str, Any],
+        turn: Turn,
+        *,
+        timeout: float = 600.0,
+    ) -> dict[str, Any] | None:
+        req_id = f"agx-client-{uuid.uuid4().hex}"
+        event = threading.Event()
+        box: dict[str, Any] = {}
+        with self.lock:
+            self.pending_client_requests[req_id] = (event, box)
+        send(id=req_id, method=method, params=params)
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                if turn.cancelled.is_set():
+                    return None
+                if event.wait(timeout=0.25):
+                    return box.get("response")
+            return None
+        finally:
+            with self.lock:
+                self.pending_client_requests.pop(req_id, None)
+
+    def request_app_permission_in_chat(
+        self,
+        session_id: str,
+        connector_name: str,
+        display_name: str,
+        turn: Turn,
+    ) -> bool:
+        """Show a native Approve/Decline permission card inside T3 Code chat via ACP elicitation/create."""
+        if not self.client_supports_elicitation:
+            return False
+        label = self.account["t3_label"]
+        message = (
+            f"Gemini Web ({label}) needs permission to turn on {display_name}. "
+            f"Approve to connect '{connector_name}' directly from chat and retry your request?"
+        )
+        resp = self.request_client(
+            "elicitation/create",
+            {
+                "sessionId": session_id,
+                "mode": "form",
+                "message": message,
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "decision": {
+                            "type": "string",
+                            "title": f"Turn on {connector_name}",
+                            "description": message,
+                            "oneOf": [
+                                {
+                                    "const": "approve",
+                                    "title": f"Approve & Connect {connector_name}",
+                                    "description": f"Turn on {connector_name} on {label} automatically and retry your prompt immediately",
+                                },
+                                {
+                                    "const": "decline",
+                                    "title": "Decline",
+                                    "description": f"Keep {connector_name} turned off",
+                                },
+                            ],
+                        }
+                    },
+                    "required": ["decision"],
+                },
+            },
+            turn,
+        )
+        if not isinstance(resp, dict) or "error" in resp:
+            return False
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            return False
+        if result.get("action") != "accept":
+            return False
+        content = result.get("content")
+        return isinstance(content, dict) and content.get("decision") == "approve"
 
     def refresh_models(self) -> list[tuple[str, str]]:
         self.models = fetch_account_models(self.account)
@@ -1019,12 +1529,18 @@ class Agent:
 
     def dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
+            client_caps = params.get("clientCapabilities")
+            if isinstance(client_caps, dict) and "elicitation" in client_caps:
+                elicit_cap = client_caps.get("elicitation")
+                self.client_supports_elicitation = bool(
+                    isinstance(elicit_cap, dict) and ("form" in elicit_cap or elicit_cap)
+                )
             return {
                 "protocolVersion": 1,
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "2.3.0",
+                    "version": "2.4.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -1077,6 +1593,7 @@ class Agent:
                     "messages": [],
                 },
             )
+            advertise_commands(session_id)
             return {
                 "sessionId": session_id,
                 "configOptions": self.config_options(model, default_level),
@@ -1105,6 +1622,7 @@ class Agent:
             for message in session.get("messages", []):
                 kind = "user_message_chunk" if message["role"] == "user" else "agent_message_chunk"
                 update(session_id, kind, message["content"])
+            advertise_commands(session_id)
             return {
                 "configOptions": self.config_options(
                     str(session.get("model") or self.default_model()),
@@ -1219,17 +1737,16 @@ class Agent:
                 self.turns.pop(session_id, None)
         send(id=request_id, **reply)
 
-    def stream_prompt(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str:
-        self.require_authenticated()
-        if turn.cancelled.is_set():
-            return "cancelled"
-
+    def _call_gateway_stream(
+        self,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        model: str,
+        thought_level: str,
+        turn: Turn,
+    ) -> tuple[str, str]:
         label = self.account["t3_label"]
         key = read_gateway_api_key(self.account)
-        messages = [*session.get("messages", []), {"role": "user", "content": prompt}]
-        model = str(session.get("model") or self.default_model())
-        thought_level = str(session.get("thought_level") or "auto")
-
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -1249,7 +1766,7 @@ class Agent:
 
         response = send_request(connection)
         if response.status in (401, 403):
-            err_preview = response.read(2048).decode("utf-8", errors="replace")
+            response.read(2048)
             response.close()
             # Try one silent headless cookie refresh from the slot's saved browser profile before failing.
             if not turn.cancelled.is_set() and try_silent_cookie_refresh(self.account):
@@ -1270,7 +1787,7 @@ class Agent:
                 raise RpcError(-32603, f"{label} rejected the Gemini Web request (HTTP {response.status}).")
             for line in response:
                 if turn.cancelled.is_set():
-                    return "cancelled"
+                    return "cancelled", "".join(text_chunks)
                 if not line.startswith(b"data:"):
                     continue
                 data = line[5:].strip()
@@ -1293,12 +1810,146 @@ class Agent:
                         stop_reason = "max_tokens"
 
         if turn.cancelled.is_set():
-            return "cancelled"
+            return "cancelled", "".join(text_chunks)
         if not completed:
             raise RpcError(-32603, f"The Gemini Web response from {label} was interrupted.")
         if not text_chunks:
             raise RpcError(-32603, f"{label} did not return a Gemini Web message.")
-        session["messages"] = [*messages, {"role": "assistant", "content": "".join(text_chunks)}]
+        return stop_reason, "".join(text_chunks)
+
+    def _handle_slash_command(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str | None:
+        stripped = prompt.strip()
+        low = stripped.lower()
+        label = self.account["t3_label"]
+
+        if low in ("/apps", "/connectors"):
+            update(session_id, "agent_thought_chunk", f"Checking Connected Apps on {label}...\n")
+            info = list_gemini_connectors(self.account, turn.cancelled)
+            if turn.cancelled.is_set():
+                return "cancelled"
+            if not info.get("ok"):
+                reply = f"Could not list Gemini Connected Apps for **{label}**: `{info.get('error')}`"
+            else:
+                installed = info.get("installed") or []
+                available = info.get("available") or []
+                reply = (
+                    f"### Gemini Connected Apps (`{label}`)\n\n"
+                    f"- **Connected ({len(installed)})**: {', '.join(installed) if installed else 'None'}\n"
+                    f"- **Available to connect ({len(available)})**: {', '.join(available) if available else 'None'}\n\n"
+                    "Use `/connect <app>` (e.g. `/connect drive`, `/connect workspace`, `/connect youtube`) to turn on any app right from chat."
+                )
+            update(session_id, "agent_message_chunk", reply)
+            return "end_turn"
+
+        if low.startswith("/connect"):
+            target_raw = stripped[len("/connect"):].strip()
+            if not target_raw:
+                update(
+                    session_id,
+                    "agent_message_chunk",
+                    "Specify which Gemini app to connect, e.g. `/connect drive`, `/connect workspace`, `/connect youtube`, `/connect photos`, `/connect maps`.",
+                )
+                return "end_turn"
+            resolved = resolve_connector_name(target_raw)
+            connector_name, display_name = resolved if resolved else (target_raw, target_raw)
+            approved = self.request_app_permission_in_chat(session_id, connector_name, display_name, turn)
+            if turn.cancelled.is_set():
+                return "cancelled"
+            if not approved:
+                update(session_id, "agent_message_chunk", f"Declined connecting **{connector_name}** on **{label}**.")
+                return "end_turn"
+            update(session_id, "agent_thought_chunk", f"Connecting **{connector_name}** on {label}...\n")
+            ok, detail = connect_gemini_app(self.account, connector_name, turn.cancelled)
+            if turn.cancelled.is_set():
+                return "cancelled"
+            if ok:
+                msg = (
+                    f"**{connector_name}** is already connected on **{label}**."
+                    if detail == "already_connected"
+                    else f"✅ Connected **{connector_name}** on **{label}**."
+                )
+            else:
+                msg = f"Could not connect **{connector_name}** on **{label}**: {detail}"
+            update(session_id, "agent_message_chunk", msg)
+            return "end_turn"
+
+        return None
+
+    def stream_prompt(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str:
+        self.require_authenticated()
+        if turn.cancelled.is_set():
+            return "cancelled"
+
+        slash_stop = self._handle_slash_command(session_id, session, prompt, turn)
+        if slash_stop is not None:
+            return slash_stop
+
+        label = self.account["t3_label"]
+        history = list(session.get("messages", []))
+        messages = [*history, {"role": "user", "content": prompt}]
+        model = str(session.get("model") or self.default_model())
+        thought_level = str(session.get("thought_level") or "auto")
+
+        stop_reason, reply_text = self._call_gateway_stream(session_id, messages, model, thought_level, turn)
+        if stop_reason == "cancelled" or turn.cancelled.is_set():
+            return "cancelled"
+
+        # Detect if Gemini Web asked for permission to turn on an app/connector (e.g. Google Drive / Workspace).
+        perm_request = detect_gemini_app_permission(reply_text, prompt)
+        if perm_request is not None and self.client_supports_elicitation:
+            connector_name, display_name = perm_request
+            approved = self.request_app_permission_in_chat(session_id, connector_name, display_name, turn)
+            if turn.cancelled.is_set():
+                return "cancelled"
+            if approved:
+                update(
+                    session_id,
+                    "agent_thought_chunk",
+                    f"Connecting **{connector_name}** on {label} via Gemini Connected Apps...\n",
+                )
+                ok, detail = connect_gemini_app(self.account, connector_name, turn.cancelled)
+                if turn.cancelled.is_set():
+                    return "cancelled"
+                if ok:
+                    status_note = (
+                        f"\n\n---\n✅ **{connector_name}** is connected on **{label}**. Retrying your request...\n\n"
+                        if detail == "already_connected"
+                        else f"\n\n---\n✅ Connected **{connector_name}** on **{label}**. Retrying your request...\n\n"
+                    )
+                    update(session_id, "agent_message_chunk", status_note)
+
+                    # Strip prior permission-refusal assistant messages so the retry completes the real task cleanly.
+                    cleaned_history: list[dict[str, Any]] = []
+                    for msg in history:
+                        if msg.get("role") == "assistant" and detect_gemini_app_permission(str(msg.get("content") or "")) is not None:
+                            continue
+                        cleaned_history.append(msg)
+                    retry_messages = [*cleaned_history, {"role": "user", "content": prompt}]
+
+                    # Open a fresh HTTP connection for the retry.
+                    try:
+                        turn.connection.close()
+                    except OSError:
+                        pass
+                    turn.connection = http.client.HTTPConnection(
+                        "127.0.0.1", int(self.account["gateway_port"]), timeout=300
+                    )
+                    stop_reason, retry_reply = self._call_gateway_stream(
+                        session_id, retry_messages, model, thought_level, turn
+                    )
+                    if stop_reason == "cancelled" or turn.cancelled.is_set():
+                        return "cancelled"
+                    session["messages"] = [*retry_messages, {"role": "assistant", "content": retry_reply}]
+                    save_session(session_id, session)
+                    return stop_reason
+                else:
+                    update(
+                        session_id,
+                        "agent_message_chunk",
+                        f"\n\n> ⚠️ Could not turn on **{connector_name}** automatically: {detail}\n",
+                    )
+
+        session["messages"] = [*messages, {"role": "assistant", "content": reply_text}]
         save_session(session_id, session)
         return stop_reason
 
@@ -1317,6 +1968,12 @@ def main(slot_hint: str | None = None) -> None:
             request_id = None
             try:
                 message = json.loads(line)
+                if not isinstance(message, dict):
+                    continue
+                # Handle JSON-RPC responses from T3 Code to our agent->client requests (e.g. elicitation/create).
+                if "method" not in message and "id" in message:
+                    agent.resolve_client_response(message)
+                    continue
                 request_id = message.get("id")
                 method = message["method"]
                 params = message.get("params") or {}
