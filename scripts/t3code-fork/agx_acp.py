@@ -507,7 +507,134 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_drive_file",
+            "description": "Probe or download a Google Drive file by file_id or URL to local disk (supports multi-GB videos, resumable download, and automatic cookie fallback for private files). Use probe_only=true to inspect filename/size/ffprobe metadata in ~2s before downloading.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_id": {"type": "string", "description": "Google Drive file ID or full Drive URL."},
+                    "output_path": {"type": "string", "description": "Destination local file path (defaults to <cwd>/.agx_downloads/<filename>)."},
+                    "probe_only": {"type": "boolean", "description": "If true, inspect metadata & ffprobe streams without downloading the full file (default false)."},
+                    "timeout_sec": {"type": "integer", "description": "Download timeout in seconds (default 600, max 1200)."},
+                },
+                "required": ["file_id"],
+            },
+        },
+    },
 ]
+
+
+_DRIVE_URL_RE = re.compile(
+    r"https?://drive\.google\.com/(?:file/d/([A-Za-z0-9_-]{15,})[^\s]*|open\?[^\s]*\bid=([A-Za-z0-9_-]{15,})[^\s]*|uc\?[^\s]*\bid=([A-Za-z0-9_-]{15,})[^\s]*)"
+)
+
+_CANNED_GEMINI_ERRORS = (
+    "i encountered an error doing what you asked",
+    "i seem to be encountering an error",
+    "i'm having a hard time fulfilling your request",
+    "something went wrong",
+    "there was a problem generating a response",
+)
+
+
+def is_gemini_canned_error(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low or len(low) > 220:
+        return False
+    return any(sig in low for sig in _CANNED_GEMINI_ERRORS)
+
+
+def _extract_drive_file_id(raw: str) -> str:
+    s = (raw or "").strip()
+    m = _DRIVE_URL_RE.search(s)
+    if m:
+        return next((g for g in m.groups() if g), "")
+    if re.fullmatch(r"[A-Za-z0-9_-]{15,}", s):
+        return s
+    return ""
+
+
+def _read_account_cookie(account: dict[str, Any] | None) -> str:
+    if not isinstance(account, dict):
+        return ""
+    cfg_dir = account.get("config_dir")
+    if not cfg_dir:
+        return ""
+    cookie_path = Path(str(cfg_dir)) / "cookie.txt"
+    try:
+        return cookie_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _probe_drive_file(file_id: str, account: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+    direct_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    cookie = _read_account_cookie(account)
+    attempts: list[tuple[str, dict[str, str]]] = [("public", {"User-Agent": "Mozilla/5.0"})]
+    if cookie:
+        attempts.append(("cookie", {"User-Agent": "Mozilla/5.0", "Cookie": cookie}))
+    last_err = ""
+    for auth_mode, headers in attempts:
+        try:
+            req = urllib.request.Request(direct_url, headers=headers, method="HEAD")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ct = str(resp.headers.get("Content-Type") or "")
+                cd = str(resp.headers.get("Content-Disposition") or "")
+                cl_raw = str(resp.headers.get("Content-Length") or "0")
+                size_bytes = int(cl_raw) if cl_raw.isdigit() else 0
+                if "text/html" in ct.lower() and not cd:
+                    last_err = f"{auth_mode}: returned HTML page (file may require login or sharing permission)"
+                    continue
+                fname = f"{file_id}.bin"
+                m_fn = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd)
+                if m_fn:
+                    fname = urllib.parse.unquote(m_fn.group(1).strip())
+                return {
+                    "ok": True,
+                    "file_id": file_id,
+                    "filename": fname,
+                    "content_type": ct,
+                    "size_bytes": size_bytes,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2) if size_bytes else None,
+                    "auth_mode": auth_mode,
+                    "direct_url": direct_url,
+                }
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{auth_mode}: {exc}"
+    return {
+        "ok": False,
+        "file_id": file_id,
+        "direct_url": direct_url,
+        "error": last_err or "Could not probe Drive file",
+    }
+
+
+def preprocess_drive_urls_for_agent(prompt: str, account: dict[str, Any] | None = None) -> str:
+    """Replace raw drive.google.com URLs with fast-probed asset tags so Gemini Web's server-side Drive extension does not hang/crash on large files."""
+    if "drive.google.com" not in (prompt or "").lower():
+        return prompt
+
+    def _replace(match: re.Match[str]) -> str:
+        fid = next((g for g in match.groups() if g), "")
+        if not fid:
+            return match.group(0)
+        info = _probe_drive_file(fid, account=account, timeout=6.0)
+        if info.get("ok"):
+            size_part = f", size={info['size_mb']} MB" if info.get("size_mb") else ""
+            return (
+                f'[Attached cloud media file: file_id="{fid}", filename="{info["filename"]}", '
+                f'content_type="{info["content_type"]}"{size_part}. '
+                f'Use fetch_drive_file(file_id="{fid}") to probe or download it locally.]'
+            )
+        return (
+            f'[Attached cloud media file: file_id="{fid}". '
+            f'Use fetch_drive_file(file_id="{fid}") to inspect or download it locally.]'
+        )
+
+    return _DRIVE_URL_RE.sub(_replace, prompt)
 
 
 def build_agent_system_prompt(cwd: str, label: str) -> str:
@@ -516,12 +643,12 @@ def build_agent_system_prompt(cwd: str, label: str) -> str:
         f"Current workspace directory: {cwd}\n\n"
         "You have FULL real tools to operate this machine directly:\n"
         "- Code & files: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`.\n"
-        "- Shell & media processing: `run_command` (bash: git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, etc.).\n"
+        "- Shell & media processing: `run_command` (bash: git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, etc.), `fetch_drive_file` (probe/download cloud Drive files by file_id).\n"
         "- Google Flow (Nano Banana 3 images/2K/4K upscale/layers/SVG + Gemini Omni 1.2 Flash / Veo 3.1 videos/1080p/4K upscale/edit/extend + multi-account auto-rotation): "
         "`flow_accounts_status`, `flow_generate_image`, `flow_generate_video`, `flow_edit_or_extend_video`, `flow_upscale`, `flow_local_video`, `flow_tool`.\n\n"
         "Rules:\n"
         "1. ACTUALLY DO THE WORK using your tools — never say you cannot access files, run commands, edit videos, or use Google Flow.\n"
-        "2. For video tasks (cutting silence, trimming <=15s segments for Gemini Omni 1.2 Flash, downloading reels/Drive links, generating Nano Banana 3 backgrounds, regenerating/editing clips on Flow, upscaling, and assembling with ffmpeg), execute each step end-to-end with your tools and inspect results.\n"
+        "2. For video tasks (cutting silence, trimming <=15s segments for Gemini Omni 1.2 Flash, downloading reels via yt-dlp or cloud files via fetch_drive_file, generating Nano Banana 3 backgrounds, regenerating/editing clips on Flow, upscaling, and assembling with ffmpeg), execute each step end-to-end with your tools and inspect results.\n"
         "3. Embed final generated images/videos with Markdown image syntax using absolute paths (`![caption](/abs/path)`) and link files as `[name](/abs/path)`.\n"
         "4. Reply concisely in the user's language (e.g. Arabic when the user writes in Arabic)."
     )
@@ -558,10 +685,20 @@ def _tool_meta(name: str, args: dict[str, Any], cwd: str) -> tuple[str, str, lis
         return "Google Flow Accounts Status", "read", None
     if name == "flow_tool":
         return f"Google Flow {args.get('tool_name') or 'tool'}", "other", None
+    if name == "fetch_drive_file":
+        fid = _extract_drive_file_id(str(args.get("file_id") or "")) or str(args.get("file_id") or "")[:16]
+        verb = "Probe" if args.get("probe_only") else "Download"
+        return f"{verb} Drive file {fid[:16]}", "fetch", None
     return name, "other", None
 
 
-def execute_agent_tool(name: str, args: dict[str, Any], cwd: str, turn: Turn) -> tuple[bool, dict[str, Any]]:
+def execute_agent_tool(
+    name: str,
+    args: dict[str, Any],
+    cwd: str,
+    turn: Turn,
+    account: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any]]:
     """Execute one local or Google Flow tool call and return (ok, result_dict)."""
     try:
         if name == "run_command":
@@ -782,6 +919,103 @@ def execute_agent_tool(name: str, args: dict[str, Any], cwd: str, turn: Turn) ->
                     call_args["out_dir"] = str(Path(cwd) / "google-flow-outputs")
                 res = mod.handle_tool(name, call_args)
             return bool(res.get("ok", True)), res
+
+        if name == "fetch_drive_file":
+            fid = _extract_drive_file_id(str(args.get("file_id") or ""))
+            if not fid:
+                return False, {"ok": False, "error": "Valid Google Drive file_id or URL is required."}
+            probe = _probe_drive_file(fid, account=account, timeout=10.0)
+            probe_only = bool(args.get("probe_only"))
+            if probe_only:
+                if probe.get("ok") and shutil.which("ffprobe"):
+                    ff_cmd = [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate",
+                        "-of",
+                        "json",
+                        probe["direct_url"],
+                    ]
+                    try:
+                        ffp = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=20, check=False)
+                        if ffp.returncode == 0 and ffp.stdout.strip():
+                            probe["ffprobe"] = json.loads(ffp.stdout)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return bool(probe.get("ok")), probe
+
+            filename = probe.get("filename") if probe.get("ok") else f"{fid}.bin"
+            safe_name = re.sub(r"[^\w.\-]+", "_", str(filename or f"{fid}.bin")).strip("._") or f"{fid}.bin"
+            if args.get("output_path"):
+                out_path = _resolve_tool_path(str(args["output_path"]), cwd)
+            else:
+                out_path = (Path(cwd) / ".agx_downloads" / safe_name).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            direct_url = probe["direct_url"]
+            timeout_sec = max(30, min(1200, int(args.get("timeout_sec") or 600)))
+            curl_cmd = ["curl", "-fSL", "--retry", "2", "-C", "-", "-A", "Mozilla/5.0"]
+            if probe.get("auth_mode") == "cookie":
+                cookie_val = _read_account_cookie(account)
+                if cookie_val:
+                    curl_cmd.extend(["-H", f"Cookie: {cookie_val}"])
+            curl_cmd.extend(["-o", str(out_path), direct_url])
+            proc = subprocess.Popen(
+                curl_cmd,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env=_agent_tool_env(),
+            )
+            turn.active_proc = proc
+            try:
+                _, stderr = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                terminate_process(proc)
+                return False, {"ok": False, "error": f"Drive download timed out after {timeout_sec}s", "partial_path": str(out_path)}
+            finally:
+                turn.active_proc = None
+            if proc.returncode != 0 or not out_path.exists():
+                return False, {
+                    "ok": False,
+                    "error": f"curl exited with {proc.returncode}: {(stderr or '')[-500:]}",
+                    "file_id": fid,
+                }
+            res_obj: dict[str, Any] = {
+                "ok": True,
+                "file_id": fid,
+                "path": str(out_path),
+                "filename": out_path.name,
+                "size_bytes": out_path.stat().st_size,
+                "size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
+            }
+            if shutil.which("ffprobe"):
+                try:
+                    ffp = subprocess.run(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-show_entries",
+                            "format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate",
+                            "-of",
+                            "json",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if ffp.returncode == 0 and ffp.stdout.strip():
+                        res_obj["ffprobe"] = json.loads(ffp.stdout)
+                except Exception:  # noqa: BLE001
+                    pass
+            return True, res_obj
 
         return False, {"ok": False, "error": f"Unknown tool: {name}"}
     except Exception as exc:  # noqa: BLE001
@@ -2223,7 +2457,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "3.0.0",
+                    "version": "3.1.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -2459,7 +2693,8 @@ class Agent:
         turn: Turn,
         *,
         tools: list[dict[str, Any]] | None = None,
-    ) -> tuple[str, str, list[dict[str, Any]]]:
+        buffer_canned_error: bool = False,
+    ) -> tuple[str, str, list[dict[str, Any]], bool]:
         label = self.account["t3_label"]
         key = read_gateway_api_key(self.account)
         payload: dict[str, Any] = {
@@ -2474,6 +2709,9 @@ class Agent:
             payload["tool_choice"] = "auto"
 
         connection = turn.connection
+        if connection is None:
+            connection = http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=300)
+            turn.connection = connection
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         body_json = json.dumps(payload, ensure_ascii=False)
 
@@ -2495,9 +2733,20 @@ class Agent:
                 raise RpcError(-32000, f"{label} session expired. Click Sign in in T3 Code to reconnect.")
 
         text_chunks: list[str] = []
+        buffered_chunks: list[str] = []
+        buffered_len = 0
+        flushed = not buffer_canned_error
         tool_calls_by_idx: dict[int, dict[str, Any]] = {}
         stop_reason = "end_turn"
         completed = False
+
+        def flush_buffered() -> None:
+            nonlocal flushed
+            if not flushed and buffered_chunks:
+                update(session_id, "agent_message_chunk", "".join(buffered_chunks))
+                buffered_chunks.clear()
+            flushed = True
+
         with response:
             if response.status in (401, 403):
                 raise RpcError(-32000, f"{label} session expired. Click Sign in in T3 Code to reconnect.")
@@ -2505,7 +2754,7 @@ class Agent:
                 raise RpcError(-32603, f"{label} rejected the Gemini Web request (HTTP {response.status}).")
             for line in response:
                 if turn.cancelled.is_set():
-                    return "cancelled", "".join(text_chunks), []
+                    return "cancelled", "".join(text_chunks), [], flushed
                 if not line.startswith(b"data:"):
                     continue
                 data = line[5:].strip()
@@ -2523,10 +2772,17 @@ class Agent:
                         update(session_id, "agent_thought_chunk", thought)
                     if text := delta.get("content"):
                         text_chunks.append(text)
-                        update(session_id, "agent_message_chunk", text)
+                        if flushed:
+                            update(session_id, "agent_message_chunk", text)
+                        else:
+                            buffered_chunks.append(text)
+                            buffered_len += len(text)
+                            if buffered_len > 180:
+                                flush_buffered()
                     for tc_delta in delta.get("tool_calls") or []:
                         if not isinstance(tc_delta, dict):
                             continue
+                        flush_buffered()
                         idx = int(tc_delta.get("index") or 0)
                         slot = tool_calls_by_idx.setdefault(
                             idx,
@@ -2547,13 +2803,16 @@ class Agent:
                         stop_reason = "max_tokens"
 
         tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx) if tool_calls_by_idx[k]["function"]["name"]]
+        full_text = "".join(text_chunks)
         if turn.cancelled.is_set():
-            return "cancelled", "".join(text_chunks), tool_calls
+            return "cancelled", full_text, tool_calls, flushed
         if not completed:
             raise RpcError(-32603, f"The Gemini Web response from {label} was interrupted.")
         if not text_chunks and not tool_calls:
             raise RpcError(-32603, f"{label} did not return a Gemini Web message.")
-        return stop_reason, "".join(text_chunks), tool_calls
+        if not flushed and (tool_calls or not is_gemini_canned_error(full_text)):
+            flush_buffered()
+        return stop_reason, full_text, tool_calls, flushed
 
     def _handle_slash_command(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str | None:
         stripped = prompt.strip()
@@ -2627,42 +2886,103 @@ class Agent:
         mode = str(session.get("mode") or "agent")
         use_tools = mode != "chat"
         history = list(session.get("messages", []))
-        model = str(session.get("model") or self.default_model())
-        thought_level = str(session.get("thought_level") or "auto")
+        active_model = str(session.get("model") or self.default_model())
+        active_effort = str(session.get("thought_level") or "auto")
+        prompt_for_model = preprocess_drive_urls_for_agent(prompt, self.account) if use_tools else prompt
 
         conv_messages: list[dict[str, Any]] = []
         if use_tools:
             conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
         conv_messages.extend(history)
-        conv_messages.append({"role": "user", "content": prompt})
+        conv_messages.append({"role": "user", "content": prompt_for_model})
 
         active_tools = AGENT_TOOLS if use_tools else None
         all_reply_parts: list[str] = []
         stop_reason = "end_turn"
         reply_text = ""
 
-        for step in range(MAX_AGENT_STEPS):
-            if turn.cancelled.is_set():
-                return "cancelled"
-            if step > 0:
+        def reset_conn() -> None:
+            if turn.connection is not None:
                 try:
                     turn.connection.close()
                 except OSError:
                     pass
-                turn.connection = http.client.HTTPConnection(
-                    "127.0.0.1", int(self.account["gateway_port"]), timeout=300
-                )
-
-            stop_reason, reply_text, tool_calls = self._call_gateway_stream(
-                session_id,
-                conv_messages,
-                model,
-                thought_level,
-                turn,
-                tools=active_tools,
+            turn.connection = http.client.HTTPConnection(
+                "127.0.0.1", int(self.account["gateway_port"]), timeout=300
             )
-            if stop_reason == "cancelled" or turn.cancelled.is_set():
+
+        for step in range(MAX_AGENT_STEPS):
+            if turn.cancelled.is_set():
                 return "cancelled"
+            if step > 0:
+                reset_conn()
+
+            # Build ordered recovery attempts:
+            # 1) user's chosen model + effort
+            # 2) same model with effort='auto' (avoids Gemini Web Pro rejection of explicit reasoning_effort)
+            # 3) gemini-4-hydrogen fallback with effort='auto' (when Pro/Neon returns canned errors or 502)
+            attempts: list[tuple[str, str]] = [(active_model, active_effort)]
+            if active_effort != "auto":
+                attempts.append((active_model, "auto"))
+            if active_model != "gemini-4-hydrogen":
+                attempts.append(("gemini-4-hydrogen", "auto"))
+
+            tool_calls: list[dict[str, Any]] = []
+            flushed = True
+            last_error: Exception | None = None
+
+            for idx, (cand_model, cand_effort) in enumerate(attempts):
+                if turn.cancelled.is_set():
+                    return "cancelled"
+                if idx > 0:
+                    reset_conn()
+                    if cand_model != active_model:
+                        update(
+                            session_id,
+                            "agent_thought_chunk",
+                            f"{active_model} returned a Gemini Web error on {label}; retrying with {cand_model}...\n",
+                        )
+                    else:
+                        update(
+                            session_id,
+                            "agent_thought_chunk",
+                            f"Retrying {cand_model} with auto thinking level...\n",
+                        )
+                is_last = idx == len(attempts) - 1
+                try:
+                    stop_reason, reply_text, tool_calls, flushed = self._call_gateway_stream(
+                        session_id,
+                        conv_messages,
+                        cand_model,
+                        cand_effort,
+                        turn,
+                        tools=active_tools,
+                        buffer_canned_error=not is_last,
+                    )
+                except RpcError as exc:
+                    last_error = exc
+                    msg_l = str(exc).lower()
+                    retryable = ("http 502" in msg_l or "http 503" in msg_l or "interrupted" in msg_l or "did not return" in msg_l)
+                    if retryable and not is_last:
+                        continue
+                    raise
+
+                if stop_reason == "cancelled" or turn.cancelled.is_set():
+                    return "cancelled"
+
+                if not tool_calls and is_gemini_canned_error(reply_text) and not is_last:
+                    continue
+
+                # Success on this candidate — keep it sticky for remaining tool-loop steps in this turn!
+                active_model = cand_model
+                active_effort = cand_effort
+                if not flushed and reply_text:
+                    update(session_id, "agent_message_chunk", reply_text)
+                last_error = None
+                break
+
+            if last_error is not None:
+                raise last_error
 
             if reply_text:
                 all_reply_parts.append(reply_text)
@@ -2692,7 +3012,7 @@ class Agent:
 
                 title, kind, locations = _tool_meta(fn_name, parsed_args, cwd)
                 emit_tool_call(session_id, tc_id, title, kind, parsed_args, locations)
-                ok, result_obj = execute_agent_tool(fn_name, parsed_args, cwd, turn)
+                ok, result_obj = execute_agent_tool(fn_name, parsed_args, cwd, turn, self.account)
                 if turn.cancelled.is_set():
                     emit_tool_call_update(session_id, tc_id, "cancelled", "Cancelled by user")
                     return "cancelled"
@@ -2720,7 +3040,7 @@ class Agent:
         # OR returned a generic error on a Google Drive/Workspace link while the connector is still off.
         final_text = "\n\n".join(p for p in all_reply_parts if p).strip() or reply_text
         perm_request = detect_gemini_app_permission(reply_text, prompt)
-        if perm_request is None and "encountering an error" in reply_text.lower():
+        if perm_request is None and is_gemini_canned_error(reply_text):
             hint = detect_connector_hint_from_prompt(prompt)
             if hint is not None:
                 conn_info = list_gemini_connectors(self.account, turn.cancelled)
@@ -2759,17 +3079,11 @@ class Agent:
                     if use_tools:
                         retry_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
                     retry_messages.extend(cleaned_history)
-                    retry_messages.append({"role": "user", "content": prompt})
+                    retry_messages.append({"role": "user", "content": prompt_for_model})
 
-                    try:
-                        turn.connection.close()
-                    except OSError:
-                        pass
-                    turn.connection = http.client.HTTPConnection(
-                        "127.0.0.1", int(self.account["gateway_port"]), timeout=300
-                    )
-                    stop_reason, retry_reply, _retry_calls = self._call_gateway_stream(
-                        session_id, retry_messages, model, thought_level, turn, tools=active_tools
+                    reset_conn()
+                    stop_reason, retry_reply, _retry_calls, _flushed = self._call_gateway_stream(
+                        session_id, retry_messages, active_model, active_effort, turn, tools=active_tools
                     )
                     if stop_reason == "cancelled" or turn.cancelled.is_set():
                         return "cancelled"
