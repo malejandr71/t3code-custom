@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -149,9 +150,13 @@ class Turn:
     connection: http.client.HTTPConnection
     cancelled: threading.Event = field(default_factory=threading.Event)
     stream_socket: socket.socket | None = None
+    active_proc: subprocess.Popen[Any] | None = None
 
     def cancel(self) -> None:
         self.cancelled.set()
+        proc = self.active_proc
+        if proc is not None and proc.poll() is None:
+            terminate_process(proc)
         active_socket = self.stream_socket or self.connection.sock
         if active_socket is not None:
             try:
@@ -173,6 +178,614 @@ def update(session_id: str, kind: str, text: str) -> None:
             "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
         },
     )
+
+
+def emit_tool_call(
+    session_id: str,
+    tool_call_id: str,
+    title: str,
+    kind: str,
+    raw_input: dict[str, Any],
+    locations: list[dict[str, Any]] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "sessionUpdate": "tool_call",
+        "toolCallId": tool_call_id,
+        "title": title,
+        "kind": kind,
+        "status": "in_progress",
+        "rawInput": raw_input,
+    }
+    if locations:
+        payload["locations"] = locations
+    send(method="session/update", params={"sessionId": session_id, "update": payload})
+
+
+def emit_tool_call_update(
+    session_id: str,
+    tool_call_id: str,
+    status: str,
+    text_output: str,
+    raw_output: Any = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": tool_call_id,
+        "status": status,
+        "content": [{"type": "content", "content": {"type": "text", "text": text_output[:16000]}}],
+    }
+    if raw_output is not None:
+        payload["rawOutput"] = raw_output
+    send(method="session/update", params={"sessionId": session_id, "update": payload})
+
+
+MAX_AGENT_STEPS = 40
+MAX_TOOL_RESULT_CHARS = 14000
+_GFLOW_MCP_MODULE: Any = None
+_GFLOW_MCP_LOCK = threading.Lock()
+
+
+def _load_gflow_mcp_module() -> Any:
+    global _GFLOW_MCP_MODULE
+    with _GFLOW_MCP_LOCK:
+        if _GFLOW_MCP_MODULE is not None:
+            return _GFLOW_MCP_MODULE
+        for candidate in (
+            Path.home() / ".t3" / "plugins" / "local" / "google-flow" / "scripts" / "gflow_mcp_server.py",
+            Path(__file__).resolve().parent / "gflow_mcp_server.py",
+        ):
+            if candidate.is_file():
+                spec = importlib.util.spec_from_file_location("gflow_mcp_server_bridge", str(candidate))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _GFLOW_MCP_MODULE = mod
+                    return mod
+    return None
+
+
+def _agent_tool_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("GFLOW_CLI_TELEMETRY", "0")
+    env.setdefault("GFLOW_CLI_BROWSER_VISIBILITY", "headless")
+    if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
+        env["TMPDIR"] = "/tmp"
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def _resolve_tool_path(raw_path: str, cwd: str) -> Path:
+    expanded = os.path.expanduser((raw_path or "").strip())
+    p = Path(expanded)
+    if not p.is_absolute():
+        p = Path(cwd) / p
+    return p.resolve()
+
+
+AGENT_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Execute any shell command in bash on this Linux machine (git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, builds, tests, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Bash command line to execute."},
+                    "cwd": {"type": "string", "description": "Optional working directory (defaults to workspace cwd)."},
+                    "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 180, max 600)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file (with line numbers) or inspect media file metadata (image/video dimensions, duration, codecs).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path (absolute or relative to workspace cwd)."},
+                    "start_line": {"type": "integer", "description": "Optional 1-based start line."},
+                    "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file on disk (creates parent directories automatically).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Target file path."},
+                    "content": {"type": "string", "description": "Full text content to write."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace an exact text block in an existing file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Existing file path."},
+                    "target": {"type": "string", "description": "Exact existing text to replace."},
+                    "replacement": {"type": "string", "description": "Replacement text."},
+                },
+                "required": ["path", "target", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files and directories under a folder (ignoring .git, node_modules, dist, __pycache__).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory path (defaults to workspace cwd)."},
+                    "max_depth": {"type": "integer", "description": "Recursion depth (1-4, default 2)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Search file contents with regex (ripgrep) across the workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex or literal search pattern."},
+                    "path": {"type": "string", "description": "Optional directory or file path (defaults to cwd)."},
+                    "glob": {"type": "string", "description": "Optional file glob filter e.g. '*.ts'."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_accounts_status",
+            "description": "List all configured Google Flow accounts, their sign-in status, and live credit balances (spends 0 credits).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_credits": {"type": "boolean", "description": "Query live credit balances (default true)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_generate_image",
+            "description": "Generate or edit images on Google Flow using Nano Banana 3 (default, up to 14 refs), Nano Banana 2.1, Nano Banana Pro, Nano Banana 2 Lite, or Imagen 4. Supports automatic 2K/4K upscaling and multi-account credit rotation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Detailed image generation or editing prompt."},
+                    "model": {"type": "string", "description": "Model alias: nano3 (default), nano2.1, nano-pro, nano2-lite, imagen4."},
+                    "aspect": {"type": "string", "description": "Aspect ratio: 16:9, 9:16, 1:1, 4:3, 3:4, 21:9, 3:2, 2:3, 4:5, 5:4, 4:1, 1:4, 8:1, 1:8."},
+                    "count": {"type": "integer", "description": "Number of images (1-4, default 1)."},
+                    "upscale": {"type": "string", "description": "Target resolution: '1k' (native), '2k' (auto-upscale), or '4k' (Ultra auto-upscale)."},
+                    "thinking_level": {"type": "string", "description": "Optional: 'low', 'medium', or 'high'."},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional local reference image paths or Flow media UUIDs."},
+                    "out_dir": {"type": "string", "description": "Directory to save generated PNGs."},
+                    "out_file": {"type": "string", "description": "Explicit output PNG path (when count=1)."},
+                    "project": {"type": "string", "description": "Optional existing Flow project ID."},
+                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto' (default)."},
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_generate_video",
+            "description": "Generate a video on Google Flow using Gemini Omni 1.2 Flash (default, 3-15s, audio, up to 7 refs) or Veo 3.1 Lite. Supports t2v, i2v (initial_frame/end_frame), r2v (refs), automatic 1080p/4K upscale, and multi-account rotation.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Cinematic video prompt (action, camera, lighting, audio/dialogue)."},
+                    "model": {"type": "string", "description": "Model alias: omni-1.2-flash (default), veo-lite, veo-lite-lp."},
+                    "aspect": {"type": "string", "description": "Video aspect ratio: '16:9' or '9:16'."},
+                    "duration": {"type": "integer", "description": "Clip length in seconds (3-15 for omni-1.2-flash; 4/6/8 for veo-lite)."},
+                    "resolution": {"type": "string", "description": "Optional native Omni resolution: '720p' or '360p'."},
+                    "upscale": {"type": "string", "description": "Optional auto-upscale: 'none', '1080p', '4k', '720p', or '270p' (GIF)."},
+                    "initial_frame": {"type": "string", "description": "Optional start frame local image path or Flow media UUID."},
+                    "end_frame": {"type": "string", "description": "Optional end frame local image path or Flow media UUID."},
+                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional reference image paths (up to 7 for omni-1.2-flash)."},
+                    "count": {"type": "integer", "description": "Variations (1-4, default 1)."},
+                    "out_dir": {"type": "string", "description": "Directory to save .mp4."},
+                    "out_file": {"type": "string", "description": "Explicit output .mp4 path."},
+                    "project": {"type": "string", "description": "Optional Flow project ID."},
+                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto' (default)."},
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_edit_or_extend_video",
+            "description": "Edit an existing local video or Flow clip UUID with a prompt (action='edit'), or seamlessly extend an existing Flow clip (action='extend').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["edit", "extend"], "description": "'edit' or 'extend'."},
+                    "target": {"type": "string", "description": "Local .mp4 path or Flow clip UUID."},
+                    "prompt": {"type": "string", "description": "Edit or continuation prompt."},
+                    "out_file": {"type": "string", "description": "Optional output .mp4 path."},
+                    "out_dir": {"type": "string", "description": "Optional output directory."},
+                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto'."},
+                },
+                "required": ["action", "target", "prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_upscale",
+            "description": "Upscale a Google Flow image (scale='2k'|'4k') or Flow video (scale='1080p'|'4k'|'720p'|'270p').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["image", "video"], "description": "'image' or 'video'."},
+                    "media_id": {"type": "string", "description": "Flow media UUID."},
+                    "scale": {"type": "string", "description": "For image: '2k' or '4k'. For video: '1080p', '4k', '720p', or '270p'."},
+                    "project": {"type": "string", "description": "Optional Flow project ID."},
+                    "out_dir": {"type": "string", "description": "Directory to save upscaled asset."},
+                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto'."},
+                },
+                "required": ["kind", "media_id", "scale"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_local_video",
+            "description": "Credit-free local ffmpeg video inspection & editing: extract_frames, trim, concat (with crossfade), add_audio, captions, speed, resize.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "type": "string",
+                        "enum": ["extract_frames", "trim", "concat", "add_audio", "captions", "speed", "resize"],
+                    },
+                    "input_path": {"type": "string", "description": "Input video path (for extract_frames, trim, add_audio, captions, speed, resize)."},
+                    "inputs": {"type": "array", "items": {"type": "string"}, "description": "Ordered clip paths (for concat)."},
+                    "output_path": {"type": "string", "description": "Output .mp4 path (required for all edit ops except extract_frames)."},
+                    "out_dir": {"type": "string", "description": "Optional output dir (for extract_frames)."},
+                    "num_frames": {"type": "integer", "description": "Number of keyframes to extract (default 6)."},
+                    "start_sec": {"type": "number", "description": "Trim start seconds."},
+                    "end_sec": {"type": "number", "description": "Trim end seconds."},
+                    "crossfade_sec": {"type": "number", "description": "Crossfade duration for concat."},
+                    "audio_path": {"type": "string", "description": "Audio path for add_audio."},
+                    "audio_volume": {"type": "number", "description": "Audio volume multiplier."},
+                    "replace_audio": {"type": "boolean", "description": "Replace existing audio instead of mixing."},
+                    "srt_path": {"type": "string", "description": "SRT subtitle file for captions."},
+                    "speed_factor": {"type": "number", "description": "Playback speed factor."},
+                    "width": {"type": "integer", "description": "Target width for resize."},
+                    "height": {"type": "integer", "description": "Target height for resize."},
+                },
+                "required": ["operation"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flow_tool",
+            "description": "Invoke any additional Google Flow tool: flow_models, flow_image_layers, flow_image_svg, flow_character_manage, flow_voice_tts, flow_data_list, flow_run_cli.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool_name": {"type": "string", "description": "Exact google-flow MCP tool name."},
+                    "arguments": {"type": "object", "description": "Arguments object for that tool."},
+                },
+                "required": ["tool_name"],
+            },
+        },
+    },
+]
+
+
+def build_agent_system_prompt(cwd: str, label: str) -> str:
+    return (
+        f"You are an autonomous AI Software Engineer, System Operator, and AI Film Director running inside T3 Code on Linux (account: {label}).\n"
+        f"Current workspace directory: {cwd}\n\n"
+        "You have FULL real tools to operate this machine directly:\n"
+        "- Code & files: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`.\n"
+        "- Shell & media processing: `run_command` (bash: git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, etc.).\n"
+        "- Google Flow (Nano Banana 3 images/2K/4K upscale/layers/SVG + Gemini Omni 1.2 Flash / Veo 3.1 videos/1080p/4K upscale/edit/extend + multi-account auto-rotation): "
+        "`flow_accounts_status`, `flow_generate_image`, `flow_generate_video`, `flow_edit_or_extend_video`, `flow_upscale`, `flow_local_video`, `flow_tool`.\n\n"
+        "Rules:\n"
+        "1. ACTUALLY DO THE WORK using your tools — never say you cannot access files, run commands, edit videos, or use Google Flow.\n"
+        "2. For video tasks (cutting silence, trimming <=15s segments for Gemini Omni 1.2 Flash, downloading reels/Drive links, generating Nano Banana 3 backgrounds, regenerating/editing clips on Flow, upscaling, and assembling with ffmpeg), execute each step end-to-end with your tools and inspect results.\n"
+        "3. Embed final generated images/videos with Markdown image syntax using absolute paths (`![caption](/abs/path)`) and link files as `[name](/abs/path)`.\n"
+        "4. Reply concisely in the user's language (e.g. Arabic when the user writes in Arabic)."
+    )
+
+
+def _tool_meta(name: str, args: dict[str, Any], cwd: str) -> tuple[str, str, list[dict[str, Any]] | None]:
+    if name == "run_command":
+        cmd = str(args.get("command") or "").strip().splitlines()[0][:80]
+        return (f"$ {cmd}" if cmd else "Run command"), "execute", None
+    if name == "read_file":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Read {os.path.basename(p) or p}", "read", ([{"path": p}] if p else None)
+    if name == "write_file":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Write {os.path.basename(p) or p}", "edit", ([{"path": p}] if p else None)
+    if name == "edit_file":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Edit {os.path.basename(p) or p}", "edit", ([{"path": p}] if p else None)
+    if name == "list_files":
+        return f"List {args.get('path') or '.'}", "search", None
+    if name == "search_files":
+        return f"Search `{str(args.get('pattern') or '')[:40]}`", "search", None
+    if name == "flow_generate_image":
+        return f"Google Flow Image ({args.get('model') or 'nano3'})", "other", None
+    if name == "flow_generate_video":
+        return f"Google Flow Video ({args.get('model') or 'omni-1.2-flash'})", "other", None
+    if name == "flow_edit_or_extend_video":
+        return f"Google Flow Video {args.get('action') or 'edit'}", "other", None
+    if name == "flow_upscale":
+        return f"Google Flow Upscale {args.get('kind') or ''} -> {args.get('scale') or ''}", "other", None
+    if name == "flow_local_video":
+        return f"FFmpeg {args.get('operation') or 'edit'}", "execute", None
+    if name == "flow_accounts_status":
+        return "Google Flow Accounts Status", "read", None
+    if name == "flow_tool":
+        return f"Google Flow {args.get('tool_name') or 'tool'}", "other", None
+    return name, "other", None
+
+
+def execute_agent_tool(name: str, args: dict[str, Any], cwd: str, turn: Turn) -> tuple[bool, dict[str, Any]]:
+    """Execute one local or Google Flow tool call and return (ok, result_dict)."""
+    try:
+        if name == "run_command":
+            command = str(args.get("command") or "").strip()
+            if not command:
+                return False, {"ok": False, "error": "command is required"}
+            run_cwd = str(_resolve_tool_path(str(args["cwd"]), cwd)) if args.get("cwd") else cwd
+            if not os.path.isdir(run_cwd):
+                os.makedirs(run_cwd, exist_ok=True)
+            timeout_sec = max(5, min(600, int(args.get("timeout_sec") or 180)))
+            proc = subprocess.Popen(
+                ["/bin/bash", "-lc", command],
+                cwd=run_cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env=_agent_tool_env(),
+            )
+            turn.active_proc = proc
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_sec)
+            except subprocess.TimeoutExpired:
+                terminate_process(proc)
+                return False, {"ok": False, "error": f"Command timed out after {timeout_sec}s"}
+            finally:
+                turn.active_proc = None
+            if turn.cancelled.is_set():
+                return False, {"ok": False, "error": "Cancelled by user"}
+            return proc.returncode == 0, {
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "stdout": (stdout or "")[-10000:],
+                "stderr": (stderr or "")[-4000:],
+            }
+
+        if name == "read_file":
+            raw_p = str(args.get("path") or "").strip()
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            if not target.is_file():
+                return False, {"ok": False, "error": f"File not found: {target}"}
+            low = target.name.lower()
+            if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav")):
+                ffprobe = shutil.which("ffprobe")
+                meta: Any = {"size_bytes": target.stat().st_size}
+                if ffprobe:
+                    pr = subprocess.run(
+                        [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(target)],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    try:
+                        meta["ffprobe"] = json.loads(pr.stdout)
+                    except Exception:
+                        pass
+                return True, {"ok": True, "path": str(target), "media": True, **meta}
+            text = target.read_text(encoding="utf-8", errors="replace")
+            all_lines = text.splitlines()
+            start = max(1, int(args.get("start_line") or 1))
+            end = min(len(all_lines), int(args.get("end_line") or min(len(all_lines), start + 399)))
+            numbered = "\n".join(f"{i}: {all_lines[i - 1]}" for i in range(start, end + 1))
+            return True, {
+                "ok": True,
+                "path": str(target),
+                "total_lines": len(all_lines),
+                "shown": f"{start}-{end}",
+                "content": numbered[:12000],
+            }
+
+        if name == "write_file":
+            raw_p = str(args.get("path") or "").strip()
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = str(args.get("content") or "")
+            target.write_text(content, encoding="utf-8")
+            return True, {"ok": True, "path": str(target), "bytes": len(content.encode("utf-8")), "lines": len(content.splitlines())}
+
+        if name == "edit_file":
+            raw_p = str(args.get("path") or "").strip()
+            target_str = str(args.get("target") or "")
+            replacement = str(args.get("replacement") or "")
+            if not raw_p or not target_str:
+                return False, {"ok": False, "error": "path and target are required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            if not target.is_file():
+                return False, {"ok": False, "error": f"File not found: {target}"}
+            text = target.read_text(encoding="utf-8")
+            count = text.count(target_str)
+            if count == 0:
+                return False, {"ok": False, "error": f"Target text not found in {target}"}
+            new_text = text.replace(target_str, replacement)
+            target.write_text(new_text, encoding="utf-8")
+            return True, {"ok": True, "path": str(target), "replacements": count}
+
+        if name == "list_files":
+            base = _resolve_tool_path(str(args.get("path") or "."), cwd)
+            if not base.is_dir():
+                return False, {"ok": False, "error": f"Not a directory: {base}"}
+            max_depth = max(1, min(4, int(args.get("max_depth") or 2)))
+            skip = {".git", "node_modules", "dist", "__pycache__", ".venv", ".next"}
+            entries: list[str] = []
+
+            def walk(cur: Path, depth: int) -> None:
+                if depth > max_depth or len(entries) >= 300:
+                    return
+                try:
+                    kids = sorted(cur.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+                except OSError:
+                    return
+                for kid in kids:
+                    if kid.name in skip:
+                        continue
+                    rel = str(kid.relative_to(base))
+                    entries.append(rel + ("/" if kid.is_dir() else ""))
+                    if kid.is_dir() and depth < max_depth:
+                        walk(kid, depth + 1)
+
+            walk(base, 1)
+            return True, {"ok": True, "root": str(base), "count": len(entries), "entries": entries}
+
+        if name == "search_files":
+            pattern = str(args.get("pattern") or "").strip()
+            if not pattern:
+                return False, {"ok": False, "error": "pattern is required"}
+            base = str(_resolve_tool_path(str(args.get("path") or "."), cwd))
+            rg = shutil.which("rg")
+            if rg:
+                cmd = [rg, "-n", "--max-count", "100", "--color", "never"]
+                if args.get("glob"):
+                    cmd.extend(["-g", str(args["glob"])])
+                cmd.extend([pattern, base])
+                pr = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                out = (pr.stdout or "").strip()[:12000]
+                return True, {"ok": True, "matches": out or "(no matches)"}
+            matches: list[str] = []
+            rx = re.compile(pattern)
+            for root_dir, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "dist", "__pycache__")]
+                for fn in files:
+                    fp = os.path.join(root_dir, fn)
+                    try:
+                        for idx, line in enumerate(Path(fp).read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                            if rx.search(line):
+                                matches.append(f"{fp}:{idx}:{line[:200]}")
+                                if len(matches) >= 100:
+                                    return True, {"ok": True, "matches": "\n".join(matches)}
+                    except OSError:
+                        continue
+            return True, {"ok": True, "matches": "\n".join(matches) or "(no matches)"}
+
+        # Google Flow & Local FFmpeg Director tools (delegated straight to gflow_mcp_server.py)
+        if name in (
+            "flow_accounts_status",
+            "flow_generate_image",
+            "flow_generate_video",
+            "flow_edit_or_extend_video",
+            "flow_upscale",
+            "flow_local_video",
+            "flow_tool",
+        ):
+            mod = _load_gflow_mcp_module()
+            if mod is None:
+                return False, {"ok": False, "error": "Google Flow bridge script (~/.t3/plugins/local/google-flow/scripts/gflow_mcp_server.py) not found."}
+            if name == "flow_edit_or_extend_video":
+                act = str(args.get("action") or "edit").strip().lower()
+                if act == "extend":
+                    mapped = {
+                        "media_id": args.get("target"),
+                        "prompt": args.get("prompt"),
+                        "out_file": args.get("out_file"),
+                        "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
+                        "profile": args.get("profile") or "auto",
+                    }
+                    res = mod.handle_tool("flow_extend_video", mapped)
+                else:
+                    mapped = {
+                        "target": args.get("target"),
+                        "prompt": args.get("prompt"),
+                        "out_file": args.get("out_file"),
+                        "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
+                        "profile": args.get("profile") or "auto",
+                    }
+                    res = mod.handle_tool("flow_edit_video", mapped)
+            elif name == "flow_upscale":
+                kind = str(args.get("kind") or "image").strip().lower()
+                mapped = {
+                    "media_id": args.get("media_id"),
+                    "scale": args.get("scale"),
+                    "project": args.get("project"),
+                    "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
+                    "profile": args.get("profile") or "auto",
+                }
+                res = mod.handle_tool("flow_upscale_video" if kind == "video" else "flow_image_upscale", mapped)
+            elif name == "flow_local_video":
+                op = str(args.get("operation") or "").strip().lower()
+                if op == "extract_frames":
+                    res = mod.handle_tool(
+                        "flow_extract_frames",
+                        {
+                            "video_path": args.get("input_path"),
+                            "num_frames": args.get("num_frames") or 6,
+                            "out_dir": args.get("out_dir"),
+                        },
+                    )
+                else:
+                    res = mod.handle_tool("flow_edit_local_video", args)
+            elif name == "flow_tool":
+                tname = str(args.get("tool_name") or "").strip()
+                targs = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                res = mod.handle_tool(tname, targs)
+            else:
+                call_args = dict(args)
+                if name in ("flow_generate_image", "flow_generate_video") and not call_args.get("out_dir") and not call_args.get("out_file"):
+                    call_args["out_dir"] = str(Path(cwd) / "google-flow-outputs")
+                res = mod.handle_tool(name, call_args)
+            return bool(res.get("ok", True)), res
+
+        return False, {"ok": False, "error": f"Unknown tool: {name}"}
+    except Exception as exc:  # noqa: BLE001
+        return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 GEMINI_CONNECTORS_URL = "https://gemini.google.com/customize/connectors"
@@ -1531,7 +2144,12 @@ class Agent:
             return self.models[0][0]
         return FALLBACK_MODELS[0][0]
 
-    def config_options(self, model: str, thought_level: str | None = None) -> list[dict[str, Any]]:
+    def config_options(
+        self,
+        model: str,
+        thought_level: str | None = None,
+        mode: str | None = None,
+    ) -> list[dict[str, Any]]:
         model_ids = [mid for mid, _ in self.models]
         if model not in model_ids and self.models:
             model = self.models[0][0]
@@ -1539,6 +2157,7 @@ class Agent:
         valid_levels = [lvl for lvl, _ in level_options]
         if not thought_level or thought_level not in valid_levels:
             thought_level = default_level
+        effective_mode = mode if mode in ("agent", "chat") else "agent"
         return [
             {
                 "id": "model",
@@ -1555,6 +2174,25 @@ class Agent:
                 "type": "select",
                 "currentValue": thought_level,
                 "options": [{"value": lvl, "name": name} for lvl, name in level_options],
+            },
+            {
+                "id": "mode",
+                "name": "Mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": effective_mode,
+                "options": [
+                    {
+                        "value": "agent",
+                        "name": "Agent (Tools + Flow)",
+                        "description": "Full autonomous coding, bash/ffmpeg, file editing, and Google Flow Director tools",
+                    },
+                    {
+                        "value": "chat",
+                        "name": "Web Chat Only",
+                        "description": "Direct Gemini Web chat without local machine tools",
+                    },
+                ],
             },
         ]
 
@@ -1585,7 +2223,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "2.4.0",
+                    "version": "3.0.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -1628,20 +2266,23 @@ class Agent:
             self.refresh_models()
             model = self.default_model()
             default_level, _ = thought_levels_for_model(model)
+            cwd = str(params.get("cwd") or os.getcwd())
             session_id = uuid.uuid4().hex
             save_session(
                 session_id,
                 {
                     "slot": self.account.get("slot"),
+                    "cwd": cwd,
                     "model": model,
                     "thought_level": default_level,
+                    "mode": "agent",
                     "messages": [],
                 },
             )
             advertise_commands(session_id)
             return {
                 "sessionId": session_id,
-                "configOptions": self.config_options(model, default_level),
+                "configOptions": self.config_options(model, default_level, "agent"),
             }
 
         session_id = params.get("sessionId")
@@ -1672,6 +2313,7 @@ class Agent:
                 "configOptions": self.config_options(
                     str(session.get("model") or self.default_model()),
                     str(session.get("thought_level") or "auto"),
+                    str(session.get("mode") or "agent"),
                 )
             }
 
@@ -1693,7 +2335,13 @@ class Agent:
                 if current_level not in {lvl for lvl, _ in level_options}:
                     session["thought_level"] = default_level
                 save_session(session_id, session)
-            return {"configOptions": self.config_options(model, str(session.get("thought_level") or default_level))}
+            return {
+                "configOptions": self.config_options(
+                    model,
+                    str(session.get("thought_level") or default_level),
+                    str(session.get("mode") or "agent"),
+                )
+            }
 
         if method == "session/set_config_option":
             config_id = params.get("configId")
@@ -1719,6 +2367,10 @@ class Agent:
                     if value not in {lvl for lvl, _ in level_options}:
                         raise RpcError(-32602, "Select a valid thinking level.")
                     session["thought_level"] = value
+                elif config_id == "mode":
+                    if value not in ("agent", "chat"):
+                        raise RpcError(-32602, "Select 'agent' or 'chat' mode.")
+                    session["mode"] = value
                 else:
                     raise RpcError(-32602, f"Unsupported config option: {config_id}")
                 save_session(session_id, session)
@@ -1726,6 +2378,7 @@ class Agent:
                 "configOptions": self.config_options(
                     str(session.get("model") or self.default_model()),
                     str(session.get("thought_level") or ""),
+                    str(session.get("mode") or "agent"),
                 )
             }
 
@@ -1735,22 +2388,37 @@ class Agent:
         session_id = params.get("sessionId")
         blocks = params.get("prompt", [])
         text_parts: list[str] = []
+        attachment_notes: list[str] = []
         for block in blocks:
             if not isinstance(block, dict):
                 continue
             btype = block.get("type")
             if btype == "text":
                 text_parts.append(str(block.get("text") or ""))
+            elif btype == "image":
+                uri = str(block.get("uri") or "")
+                data = block.get("data")
+                mime = str(block.get("mimeType") or "image/png")
+                if uri.startswith("file://") and os.path.isfile(uri[7:]):
+                    attachment_notes.append(f"[Attached image file: {uri[7:]}]")
+                elif isinstance(data, str) and data:
+                    ext = ".jpg" if "jpeg" in mime or "jpg" in mime else ".webp" if "webp" in mime else ".png"
+                    fd, tmp_path = tempfile.mkstemp(prefix="agx-attach-", suffix=ext, dir="/tmp")
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(base64.b64decode(data))
+                    attachment_notes.append(f"[Attached image file: {tmp_path}]")
             elif btype == "resource" and isinstance(block.get("resource"), dict):
                 res = block["resource"]
+                uri = str(res.get("uri") or "")
                 if res.get("text"):
-                    uri = res.get("uri") or "resource"
-                    text_parts.append(f"[{uri}]\n{res['text']}")
-            else:
-                raise RpcError(-32602, "The AGX Gemini Web provider currently accepts text prompts.")
+                    text_parts.append(f"[{uri or 'resource'}]\n{res['text']}")
+                elif uri.startswith("file://") and os.path.isfile(uri[7:]):
+                    attachment_notes.append(f"[Attached file: {uri[7:]}]")
         prompt = unwrap_t3_user_prompt("\n".join(text_parts))
+        if attachment_notes:
+            prompt = (prompt + "\n\n" + "\n".join(attachment_notes)).strip()
         if not prompt.strip():
-            raise RpcError(-32602, "Enter a text prompt for Gemini Web.")
+            raise RpcError(-32602, "Enter a prompt or attach a file for Gemini Web.")
 
         with self.lock:
             if session_id in self.turns:
@@ -1789,7 +2457,9 @@ class Agent:
         model: str,
         thought_level: str,
         turn: Turn,
-    ) -> tuple[str, str]:
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, str, list[dict[str, Any]]]:
         label = self.account["t3_label"]
         key = read_gateway_api_key(self.account)
         payload: dict[str, Any] = {
@@ -1799,13 +2469,16 @@ class Agent:
         }
         if thought_level and thought_level != "auto":
             payload["reasoning_effort"] = thought_level
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
 
         connection = turn.connection
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        body_json = json.dumps(payload)
+        body_json = json.dumps(payload, ensure_ascii=False)
 
         def send_request(conn: http.client.HTTPConnection) -> http.client.HTTPResponse:
-            conn.request("POST", "/v1/chat/completions", body=body_json, headers=headers)
+            conn.request("POST", "/v1/chat/completions", body=body_json.encode("utf-8"), headers=headers)
             turn.stream_socket = conn.sock
             return conn.getresponse()
 
@@ -1813,7 +2486,6 @@ class Agent:
         if response.status in (401, 403):
             response.read(2048)
             response.close()
-            # Try one silent headless cookie refresh from the slot's saved browser profile before failing.
             if not turn.cancelled.is_set() and try_silent_cookie_refresh(self.account):
                 connection.close()
                 connection = http.client.HTTPConnection("127.0.0.1", int(self.account["gateway_port"]), timeout=300)
@@ -1823,6 +2495,7 @@ class Agent:
                 raise RpcError(-32000, f"{label} session expired. Click Sign in in T3 Code to reconnect.")
 
         text_chunks: list[str] = []
+        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
         stop_reason = "end_turn"
         completed = False
         with response:
@@ -1832,7 +2505,7 @@ class Agent:
                 raise RpcError(-32603, f"{label} rejected the Gemini Web request (HTTP {response.status}).")
             for line in response:
                 if turn.cancelled.is_set():
-                    return "cancelled", "".join(text_chunks)
+                    return "cancelled", "".join(text_chunks), []
                 if not line.startswith(b"data:"):
                     continue
                 data = line[5:].strip()
@@ -1851,16 +2524,36 @@ class Agent:
                     if text := delta.get("content"):
                         text_chunks.append(text)
                         update(session_id, "agent_message_chunk", text)
+                    for tc_delta in delta.get("tool_calls") or []:
+                        if not isinstance(tc_delta, dict):
+                            continue
+                        idx = int(tc_delta.get("index") or 0)
+                        slot = tool_calls_by_idx.setdefault(
+                            idx,
+                            {
+                                "id": tc_delta.get("id") or f"call_{uuid.uuid4().hex[:16]}",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if tc_delta.get("id"):
+                            slot["id"] = str(tc_delta["id"])
+                        fn = tc_delta.get("function") or {}
+                        if fn.get("name"):
+                            slot["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["function"]["arguments"] += str(fn["arguments"])
                     if choice.get("finish_reason") == "length":
                         stop_reason = "max_tokens"
 
+        tool_calls = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx) if tool_calls_by_idx[k]["function"]["name"]]
         if turn.cancelled.is_set():
-            return "cancelled", "".join(text_chunks)
+            return "cancelled", "".join(text_chunks), tool_calls
         if not completed:
             raise RpcError(-32603, f"The Gemini Web response from {label} was interrupted.")
-        if not text_chunks:
+        if not text_chunks and not tool_calls:
             raise RpcError(-32603, f"{label} did not return a Gemini Web message.")
-        return stop_reason, "".join(text_chunks)
+        return stop_reason, "".join(text_chunks), tool_calls
 
     def _handle_slash_command(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str | None:
         stripped = prompt.strip()
@@ -1930,17 +2623,102 @@ class Agent:
             return slash_stop
 
         label = self.account["t3_label"]
+        cwd = str(session.get("cwd") or os.getcwd())
+        mode = str(session.get("mode") or "agent")
+        use_tools = mode != "chat"
         history = list(session.get("messages", []))
-        messages = [*history, {"role": "user", "content": prompt}]
         model = str(session.get("model") or self.default_model())
         thought_level = str(session.get("thought_level") or "auto")
 
-        stop_reason, reply_text = self._call_gateway_stream(session_id, messages, model, thought_level, turn)
-        if stop_reason == "cancelled" or turn.cancelled.is_set():
-            return "cancelled"
+        conv_messages: list[dict[str, Any]] = []
+        if use_tools:
+            conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
+        conv_messages.extend(history)
+        conv_messages.append({"role": "user", "content": prompt})
+
+        active_tools = AGENT_TOOLS if use_tools else None
+        all_reply_parts: list[str] = []
+        stop_reason = "end_turn"
+        reply_text = ""
+
+        for step in range(MAX_AGENT_STEPS):
+            if turn.cancelled.is_set():
+                return "cancelled"
+            if step > 0:
+                try:
+                    turn.connection.close()
+                except OSError:
+                    pass
+                turn.connection = http.client.HTTPConnection(
+                    "127.0.0.1", int(self.account["gateway_port"]), timeout=300
+                )
+
+            stop_reason, reply_text, tool_calls = self._call_gateway_stream(
+                session_id,
+                conv_messages,
+                model,
+                thought_level,
+                turn,
+                tools=active_tools,
+            )
+            if stop_reason == "cancelled" or turn.cancelled.is_set():
+                return "cancelled"
+
+            if reply_text:
+                all_reply_parts.append(reply_text)
+
+            if not tool_calls:
+                break
+
+            conv_messages.append(
+                {
+                    "role": "assistant",
+                    "content": reply_text if reply_text else None,
+                    "tool_calls": tool_calls,
+                }
+            )
+            for tc in tool_calls:
+                if turn.cancelled.is_set():
+                    return "cancelled"
+                tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:16]}")
+                fn_name = str(tc.get("function", {}).get("name") or "").strip()
+                raw_args_str = str(tc.get("function", {}).get("arguments") or "{}")
+                try:
+                    parsed_args = json.loads(raw_args_str) if raw_args_str.strip() else {}
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+                except json.JSONDecodeError:
+                    parsed_args = {}
+
+                title, kind, locations = _tool_meta(fn_name, parsed_args, cwd)
+                emit_tool_call(session_id, tc_id, title, kind, parsed_args, locations)
+                ok, result_obj = execute_agent_tool(fn_name, parsed_args, cwd, turn)
+                if turn.cancelled.is_set():
+                    emit_tool_call_update(session_id, tc_id, "cancelled", "Cancelled by user")
+                    return "cancelled"
+
+                result_json = json.dumps(result_obj, ensure_ascii=False)
+                if len(result_json) > MAX_TOOL_RESULT_CHARS:
+                    result_json = result_json[:MAX_TOOL_RESULT_CHARS] + "\n... [truncated]"
+                emit_tool_call_update(
+                    session_id,
+                    tc_id,
+                    "completed" if ok else "failed",
+                    result_json,
+                    result_obj,
+                )
+                conv_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fn_name,
+                        "content": result_json,
+                    }
+                )
 
         # Detect if Gemini Web asked for permission to turn on an app/connector (e.g. Google Drive / Workspace),
         # OR returned a generic error on a Google Drive/Workspace link while the connector is still off.
+        final_text = "\n\n".join(p for p in all_reply_parts if p).strip() or reply_text
         perm_request = detect_gemini_app_permission(reply_text, prompt)
         if perm_request is None and "encountering an error" in reply_text.lower():
             hint = detect_connector_hint_from_prompt(prompt)
@@ -1972,15 +2750,17 @@ class Agent:
                     )
                     update(session_id, "agent_message_chunk", status_note)
 
-                    # Strip prior permission-refusal assistant messages so the retry completes the real task cleanly.
                     cleaned_history: list[dict[str, Any]] = []
                     for msg in history:
                         if msg.get("role") == "assistant" and detect_gemini_app_permission(str(msg.get("content") or "")) is not None:
                             continue
                         cleaned_history.append(msg)
-                    retry_messages = [*cleaned_history, {"role": "user", "content": prompt}]
+                    retry_messages: list[dict[str, Any]] = []
+                    if use_tools:
+                        retry_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
+                    retry_messages.extend(cleaned_history)
+                    retry_messages.append({"role": "user", "content": prompt})
 
-                    # Open a fresh HTTP connection for the retry.
                     try:
                         turn.connection.close()
                     except OSError:
@@ -1988,12 +2768,12 @@ class Agent:
                     turn.connection = http.client.HTTPConnection(
                         "127.0.0.1", int(self.account["gateway_port"]), timeout=300
                     )
-                    stop_reason, retry_reply = self._call_gateway_stream(
-                        session_id, retry_messages, model, thought_level, turn
+                    stop_reason, retry_reply, _retry_calls = self._call_gateway_stream(
+                        session_id, retry_messages, model, thought_level, turn, tools=active_tools
                     )
                     if stop_reason == "cancelled" or turn.cancelled.is_set():
                         return "cancelled"
-                    session["messages"] = [*retry_messages, {"role": "assistant", "content": retry_reply}]
+                    session["messages"] = [*cleaned_history, {"role": "user", "content": prompt}, {"role": "assistant", "content": retry_reply}]
                     save_session(session_id, session)
                     return stop_reason
                 else:
@@ -2003,7 +2783,7 @@ class Agent:
                         f"\n\n> ⚠️ Could not turn on **{connector_name}** automatically: {detail}\n",
                     )
 
-        session["messages"] = [*messages, {"role": "assistant", "content": reply_text}]
+        session["messages"] = [*history, {"role": "user", "content": prompt}, {"role": "assistant", "content": final_text}]
         save_session(session_id, session)
         return stop_reason
 
