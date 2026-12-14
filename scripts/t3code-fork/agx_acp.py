@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
+import html as html_mod
 import http.client
 import importlib.util
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -219,10 +222,47 @@ def emit_tool_call_update(
     send(method="session/update", params={"sessionId": session_id, "update": payload})
 
 
-MAX_AGENT_STEPS = 40
+def emit_plan_update(session_id: str, steps: list[dict[str, Any]]) -> None:
+    entries: list[dict[str, Any]] = []
+    status_map = {
+        "pending": "pending",
+        "in_progress": "in_progress",
+        "done": "completed",
+        "completed": "completed",
+        "skipped": "completed",
+        "failed": "completed",
+    }
+    for item in steps[:16]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or item.get("content") or "").strip()
+        if not title:
+            continue
+        raw_st = str(item.get("status") or "pending").strip().lower()
+        entries.append(
+            {
+                "content": title,
+                "priority": str(item.get("priority") or "medium"),
+                "status": status_map.get(raw_st, "pending"),
+            }
+        )
+    if entries:
+        send(
+            method="session/update",
+            params={"sessionId": session_id, "update": {"sessionUpdate": "plan", "entries": entries}},
+        )
+
+
+MAX_AGENT_STEPS = 100
+MAX_AUTO_CONTINUATIONS = 3
 MAX_TOOL_RESULT_CHARS = 14000
+MEDIA_VENV_PYTHON = Path.home() / ".local" / "opt" / "agx" / "media-venv" / "bin" / "python"
 _GFLOW_MCP_MODULE: Any = None
 _GFLOW_MCP_LOCK = threading.Lock()
+_BG_TASKS: dict[str, dict[str, Any]] = {}
+_BG_TASKS_LOCK = threading.Lock()
+_BG_TASK_SEQ = 0
+_SKILLS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
 
 
 def _load_gflow_mcp_module() -> Any:
@@ -269,15 +309,31 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Execute any shell command in bash on this Linux machine (git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, builds, tests, etc.).",
+            "description": "Execute any shell command in bash on this Linux machine (git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, builds, tests, installs, etc.). Set background=true for dev servers or long-running jobs.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Bash command line to execute."},
                     "cwd": {"type": "string", "description": "Optional working directory (defaults to workspace cwd)."},
-                    "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 180, max 600)."},
+                    "timeout_sec": {"type": "integer", "description": "Timeout in seconds for foreground commands (default 180, max 600)."},
+                    "background": {"type": "boolean", "description": "If true, launch in background and return task_id immediately (manage with manage_task)."},
                 },
                 "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_task",
+            "description": "Manage background shell tasks started with run_command(background=true): list running tasks, inspect status & recent logs, or kill a task.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "'list', 'status', or 'kill'."},
+                    "task_id": {"type": "string", "description": "Background task ID (required for 'status' and 'kill')."},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -316,15 +372,56 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace an exact text block in an existing file.",
+            "description": "Replace exact text block(s) in an existing file. Supports either a single {target, replacement} or a batch `edits` array applied atomically.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Existing file path."},
-                    "target": {"type": "string", "description": "Exact existing text to replace."},
-                    "replacement": {"type": "string", "description": "Replacement text."},
+                    "target": {"type": "string", "description": "Exact existing text to replace (single-edit mode)."},
+                    "replacement": {"type": "string", "description": "Replacement text (single-edit mode)."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Batch edits [{target, replacement}, ...] applied atomically.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "replacement": {"type": "string"},
+                            },
+                            "required": ["target", "replacement"],
+                        },
+                    },
                 },
-                "required": ["path", "target", "replacement"],
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Delete a file from disk.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to delete."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob_files",
+            "description": "Find files matching a glob pattern (e.g. '**/*.ts', 'work/*.mp4') under a directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py' or '*.png'."},
+                    "path": {"type": "string", "description": "Base directory (defaults to workspace cwd)."},
+                },
+                "required": ["pattern"],
             },
         },
     },
@@ -524,6 +621,126 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_media",
+            "description": "ACTUALLY SEE images, video frames/clips, PDFs, or HEAR audio files using native Gemini multimodal perception! Use this whenever you need to view a screenshot, inspect a logo/frame/generated image, verify a video clip visually, read a PDF, or listen to audio tone/speech.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Local path to image (.png/.jpg/.webp), video (.mp4/.mov/.mkv/.webm), audio (.mp3/.wav/.m4a), or PDF."},
+                    "question": {"type": "string", "description": "Specific visual or audio question to answer (e.g. describe layout/colors/text/defects, check lip-sync/framing, describe speaker tone/content)."},
+                    "mode": {"type": "string", "description": "Optional for video: 'visual' (timestamped keyframe contact sheet, default), 'audio' (listen to audio track), or 'video' (upload short <=25s clip directly)."},
+                    "num_frames": {"type": "integer", "description": "For video contact sheet: number of frames to sample (default 9, max 16)."},
+                    "start_sec": {"type": "number", "description": "Optional start time in seconds for audio/video inspection."},
+                    "duration_sec": {"type": "number", "description": "Optional duration in seconds to inspect (audio default max 180s)."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transcribe_audio",
+            "description": "Transcribe speech in any audio or video file (Arabic, English, etc.) with exact millisecond timestamps, word timestamps, and ffmpeg silence/speech cut intervals ready for video editing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Local audio or video file path."},
+                    "language": {"type": "string", "description": "Optional ISO language code e.g. 'ar' or 'en' (auto-detect if omitted)."},
+                    "model_size": {"type": "string", "description": "Whisper model size: 'base' (fastest), 'small' (recommended for Arabic, default), or 'medium'."},
+                    "noise_db": {"type": "number", "description": "Silence detection threshold in dB for ffmpeg silencedetect (default -32)."},
+                    "min_silence": {"type": "number", "description": "Minimum silence duration in seconds to flag as cuttable gap (default 0.45)."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": "Search the public web for up-to-date docs, errors, libraries, APIs, or facts. Returns titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "max_results": {"type": "integer", "description": "Max results (1-10, default 6)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch a web page or JSON API URL and return clean readable text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch."},
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default 10000, max 24000)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan",
+            "description": "Show/update a live step-by-step checklist in T3 Code UI for multi-step tasks (3-10 concise steps).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "done", "skipped", "failed"]},
+                            },
+                            "required": ["title", "status"],
+                        },
+                    },
+                },
+                "required": ["steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_list_tools",
+            "description": "List available MCP servers (t3-code, google-flow, t3-browser-use, colab-cli, etc.) and optionally inspect all tool schemas on a specific server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "Optional server name to query live tool schemas from."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call_tool",
+            "description": "Call any tool exposed by an available MCP server (e.g. t3-browser-use, colab-cli, google-flow, t3-code preview/device/html_render tools).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name (from mcp_list_tools)."},
+                    "tool_name": {"type": "string", "description": "Exact MCP tool name."},
+                    "arguments": {"type": "object", "description": "Tool arguments object."},
+                },
+                "required": ["server", "tool_name"],
+            },
+        },
+    },
 ]
 
 
@@ -579,13 +796,20 @@ def _extract_drive_file_id(raw: str) -> str:
     return ""
 
 
-def _read_account_cookie(account: dict[str, Any] | None) -> str:
+def _account_home_dir(account: dict[str, Any] | None) -> Path | None:
     if not isinstance(account, dict):
-        return ""
-    cfg_dir = account.get("config_dir")
+        return None
+    raw_dir = account.get("agx_home") or account.get("config_dir") or account.get("home")
+    if not raw_dir:
+        return None
+    return Path(str(raw_dir)).expanduser()
+
+
+def _read_account_cookie(account: dict[str, Any] | None) -> str:
+    cfg_dir = _account_home_dir(account)
     if not cfg_dir:
         return ""
-    cookie_path = Path(str(cfg_dir)) / "cookie.txt"
+    cookie_path = cfg_dir / "cookie.txt"
     try:
         return cookie_path.read_text(encoding="utf-8").strip()
     except OSError:
@@ -673,20 +897,808 @@ def preprocess_drive_urls_for_agent(prompt: str, account: dict[str, Any] | None 
     return _DRIVE_URL_RE.sub(_replace, prompt)
 
 
-def build_agent_system_prompt(cwd: str, label: str) -> str:
+def discover_installed_skills() -> list[dict[str, str]]:
+    """Discover installed T3 Code / Antigravity / ~/.agents skills (cached for 5 min)."""
+    global _SKILLS_CACHE
+    now = time.monotonic()
+    if _SKILLS_CACHE[1] and (now - _SKILLS_CACHE[0]) < 300.0:
+        return _SKILLS_CACHE[1]
+    seen: dict[str, dict[str, str]] = {}
+    search_roots: list[Path] = []
+    ag_root = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+    if ag_root.is_dir():
+        for child in sorted(ag_root.iterdir()):
+            sdir = child / "config" / "skills"
+            if sdir.is_dir():
+                search_roots.append(sdir)
+                break
+    agents_skills = Path.home() / ".agents" / "skills"
+    if agents_skills.is_dir():
+        search_roots.append(agents_skills)
+    t3_plugins = Path.home() / ".t3" / "plugins" / "local"
+    if t3_plugins.is_dir():
+        for pdir in sorted(t3_plugins.iterdir()):
+            if (pdir / "skills").is_dir():
+                search_roots.append(pdir / "skills")
+    for root in search_roots:
+        try:
+            for item in sorted(root.iterdir()):
+                skill_md = item / "SKILL.md"
+                if not skill_md.is_file():
+                    continue
+                slug = item.name
+                if slug in seen:
+                    continue
+                desc = ""
+                name = slug
+                try:
+                    head = skill_md.read_text(encoding="utf-8", errors="ignore")[:1800]
+                    if head.startswith("---"):
+                        end_fm = head.find("\n---", 3)
+                        fm = head[3:end_fm] if end_fm > 0 else head[:800]
+                        m_name = re.search(r"^name:\s*(.+)$", fm, re.MULTILINE)
+                        m_desc = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
+                        if m_name:
+                            name = m_name.group(1).strip().strip('"').strip("'")
+                        if m_desc:
+                            desc = m_desc.group(1).strip().strip('"').strip("'")
+                except OSError:
+                    pass
+                seen[slug] = {"name": name, "path": str(skill_md), "description": desc[:220]}
+        except OSError:
+            continue
+    skills = list(seen.values())[:25]
+    _SKILLS_CACHE = (now, skills)
+    return skills
+
+
+def discover_mcp_servers(session_mcp_servers: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
+    """Collect MCP server definitions from T3 Code session params, T3_ACP_MCP env vars, and local T3 plugins."""
+    servers: dict[str, dict[str, Any]] = {}
+    # 1) Local T3 Code plugins (~/.t3/plugins/local/*/.mcp.json)
+    plugins_dir = Path.home() / ".t3" / "plugins" / "local"
+    if plugins_dir.is_dir():
+        for pdir in sorted(plugins_dir.iterdir()):
+            mcp_file = pdir / ".mcp.json"
+            if not mcp_file.is_file():
+                continue
+            try:
+                raw = json.loads(mcp_file.read_text(encoding="utf-8"))
+                cfg_map = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), dict) else raw
+                if isinstance(cfg_map, dict):
+                    for sname, scfg in cfg_map.items():
+                        if isinstance(scfg, dict):
+                            entry = dict(scfg)
+                            entry.setdefault("type", "http" if entry.get("url") else "stdio")
+                            entry.setdefault("cwd", str(pdir))
+                            servers[str(sname)] = entry
+            except Exception:  # noqa: BLE001
+                continue
+    # 2) T3 Code ACP MCP env vars (t3-code built-in tools)
+    t3_ep = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
+    t3_auth = os.environ.get("T3_ACP_MCP_AUTHORIZATION", "").strip()
+    if t3_ep:
+        hdrs = {"Authorization": t3_auth} if t3_auth else {}
+        servers["t3-code"] = {"type": "http", "url": t3_ep, "headers": hdrs}
+    # 3) Session-injected mcpServers from T3 Code (highest priority)
+    for item in session_mcp_servers or []:
+        if not isinstance(item, dict):
+            continue
+        sname = str(item.get("name") or item.get("serverId") or "").strip()
+        if not sname:
+            continue
+        if item.get("url"):
+            hdrs_dict: dict[str, str] = {}
+            raw_hdrs = item.get("headers")
+            if isinstance(raw_hdrs, dict):
+                hdrs_dict = {str(k): str(v) for k, v in raw_hdrs.items()}
+            elif isinstance(raw_hdrs, list):
+                for h in raw_hdrs:
+                    if isinstance(h, dict) and h.get("name"):
+                        hdrs_dict[str(h["name"])] = str(h.get("value") or "")
+            servers[sname] = {"type": "http", "url": str(item["url"]), "headers": hdrs_dict}
+        elif item.get("command"):
+            env_map: dict[str, str] = {}
+            raw_env = item.get("env")
+            if isinstance(raw_env, dict):
+                env_map = {str(k): str(v) for k, v in raw_env.items()}
+            elif isinstance(raw_env, list):
+                for e in raw_env:
+                    if isinstance(e, dict) and e.get("name"):
+                        env_map[str(e["name"])] = str(e.get("value") or "")
+            servers[sname] = {
+                "type": "stdio",
+                "command": str(item["command"]),
+                "args": [str(a) for a in (item.get("args") or [])],
+                "env": env_map,
+            }
+    return servers
+
+
+def _parse_mcp_http_body(body_text: str) -> dict[str, Any]:
+    s = (body_text or "").strip()
+    if not s:
+        return {}
+    if s.startswith("{"):
+        return json.loads(s)
+    last_obj: dict[str, Any] = {}
+    for line in s.splitlines():
+        if line.startswith("data:"):
+            part = line[5:].strip()
+            if part and part != "[DONE]":
+                try:
+                    obj = json.loads(part)
+                    if isinstance(obj, dict):
+                        last_obj = obj
+                except json.JSONDecodeError:
+                    pass
+    return last_obj
+
+
+def _mcp_rpc_call(server_cfg: dict[str, Any], method: str, params: dict[str, Any] | None = None, timeout: float = 90.0) -> dict[str, Any]:
+    """Perform a stateless JSON-RPC MCP handshake + method call over HTTP or stdio."""
+    stype = str(server_cfg.get("type") or ("http" if server_cfg.get("url") else "stdio")).lower()
+    if stype in ("http", "sse", "streamable_http"):
+        url = str(server_cfg.get("url") or "").strip()
+        if not url:
+            return {"ok": False, "error": "MCP server has no URL"}
+        base_hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        for k, v in (server_cfg.get("headers") or {}).items():
+            base_hdrs[str(k)] = str(v)
+
+        def post_rpc(payload: dict[str, Any], session_hdr: str = "") -> tuple[dict[str, Any], str]:
+            hdrs = dict(base_hdrs)
+            if session_hdr:
+                hdrs["Mcp-Session-Id"] = session_hdr
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=hdrs,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                sid = str(resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or session_hdr)
+                raw = resp.read().decode("utf-8", errors="replace")
+                return _parse_mcp_http_body(raw), sid
+
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "agx-gemini-agent", "version": "4.0.0"},
+            },
+        }
+        _, mcp_sid = post_rpc(init_req)
+        try:
+            post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, mcp_sid)
+        except Exception:  # noqa: BLE001
+            pass
+        resp_obj, _ = post_rpc({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}, mcp_sid)
+        if "error" in resp_obj:
+            return {"ok": False, "error": resp_obj["error"]}
+        return {"ok": True, "result": resp_obj.get("result")}
+
+    # Stdio MCP server
+    cmd_bin = str(server_cfg.get("command") or "").strip()
+    if not cmd_bin:
+        return {"ok": False, "error": "MCP stdio server has no command"}
+    cmd = [os.path.expanduser(cmd_bin)] + [os.path.expanduser(str(a)) for a in (server_cfg.get("args") or [])]
+    env = _agent_tool_env()
+    for k, v in (server_cfg.get("env") or {}).items():
+        env[str(k)] = str(v)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(server_cfg.get("cwd") or os.getcwd()),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        msgs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "agx-gemini-agent", "version": "4.0.0"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}},
+        ]
+        for m in msgs:
+            proc.stdin.write(json.dumps(m, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        deadline = time.monotonic() + timeout
+        result_msg: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("id") == 2:
+                result_msg = obj
+                break
+        if result_msg is None:
+            err_tail = (proc.stderr.read() if proc.stderr else "")[-600:]
+            return {"ok": False, "error": f"No MCP response for {method}. stderr: {err_tail}"}
+        if "error" in result_msg:
+            return {"ok": False, "error": result_msg["error"]}
+        return {"ok": True, "result": result_msg.get("result")}
+    finally:
+        terminate_process(proc)
+
+
+def _gemini_web_inspect_file(
+    file_path: Path,
+    question: str,
+    account: dict[str, Any] | None = None,
+    timeout: float = 45.0,
+) -> dict[str, Any]:
+    """Upload an image/audio/video/PDF natively to Gemini Web (content-push + StreamGenerate) for real multimodal vision/hearing."""
+    if not file_path.is_file():
+        return {"ok": False, "error": f"File not found: {file_path}"}
+    mime, _ = mimetypes.guess_type(str(file_path))
+    mime = mime or "application/octet-stream"
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(account, dict):
+        candidates.append(account)
+    try:
+        for a in load_accounts():
+            if not candidates or a.get("slot") != candidates[0].get("slot"):
+                candidates.append(a)
+    except Exception:  # noqa: BLE001
+        pass
+
+    last_error = "No signed-in Google Gemini account with valid session_state.json found."
+    for acct in candidates[:3]:
+        cfg_dir = _account_home_dir(acct)
+        if not cfg_dir:
+            continue
+        cookie_path = cfg_dir / "cookie.txt"
+        state_path = cfg_dir / "session_state.json"
+        if not (cookie_path.is_file() and state_path.is_file()):
+            continue
+        try:
+            cookie = cookie_path.read_text(encoding="utf-8").strip()
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last_error = str(exc)
+            continue
+        snlm0e = str(st.get("snlm0e") or "").strip()
+        bl = str(st.get("bl") or "").strip()
+        f_sid = str(st.get("f_sid") or "").strip()
+        if not (cookie and snlm0e and bl):
+            last_error = f"Account {acct.get('t3_label')} missing snlm0e/bl"
+            continue
+
+        # Step 1: Upload media file to Gemini Web content-push
+        up = subprocess.run(
+            [
+                "curl", "-sS", "-X", "POST",
+                "https://content-push.googleapis.com/upload",
+                "-H", "Push-ID: feeds/mcudyrk2a4khkz",
+                "-H", "Origin: https://gemini.google.com",
+                "-H", "Referer: https://gemini.google.com/",
+                "-H", f"Cookie: {cookie}",
+                "-F", f"file=@{file_path};type={mime}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=min(40.0, timeout),
+            check=False,
+        )
+        ref = (up.stdout or "").strip()
+        if up.returncode != 0 or not ref.startswith("/contrib_service/"):
+            last_error = f"Upload failed on {acct.get('t3_label')}: rc={up.returncode} out={ref[:140]}"
+            continue
+
+        # Step 2: Query BardFrontendService/StreamGenerate with the uploaded media ref
+        inner = [
+            [question, 0, None, [[[ref, 1], file_path.name]]],
+            None,
+            None,
+        ]
+        f_req = json.dumps([None, json.dumps(inner, ensure_ascii=False)], ensure_ascii=False)
+        form = urllib.parse.urlencode({"at": snlm0e, "f.req": f_req})
+        url = (
+            "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+            f"?bl={urllib.parse.quote(bl)}&f.sid={urllib.parse.quote(f_sid)}&hl=en&rt=c"
+        )
+        gen = subprocess.run(
+            [
+                "curl", "-sS", "-X", "POST", url,
+                "-H", "Origin: https://gemini.google.com",
+                "-H", "Referer: https://gemini.google.com/",
+                "-H", "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
+                "-H", f"Cookie: {cookie}",
+                "--data-raw", form,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        best_text = ""
+        for line in (gen.stdout or "").splitlines():
+            s = line.strip()
+            if not s.startswith("["):
+                continue
+            try:
+                arr = json.loads(s)
+                for item in arr:
+                    if isinstance(item, list) and len(item) >= 3 and item[0] == "wrb.fr" and isinstance(item[2], str):
+                        inner_obj = json.loads(item[2])
+                        cands = inner_obj[4] if len(inner_obj) > 4 and isinstance(inner_obj[4], list) else []
+                        if cands and isinstance(cands[0], list) and len(cands[0]) > 1 and isinstance(cands[0][1], list):
+                            t = str(cands[0][1][0] or "")
+                            if len(t) > len(best_text):
+                                best_text = t
+            except Exception:  # noqa: BLE001
+                continue
+        if best_text.strip() and not is_gemini_canned_error(best_text):
+            return {
+                "ok": True,
+                "account": acct.get("t3_label"),
+                "mime_type": mime,
+                "analysis": best_text.strip(),
+            }
+        last_error = f"Empty or error multimodal response on {acct.get('t3_label')}: {best_text[:140]}"
+    return {"ok": False, "error": last_error}
+
+
+def _make_video_contact_sheet(
+    video_path: Path,
+    num_frames: int = 9,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+) -> tuple[Path | None, dict[str, Any]]:
+    """Extract evenly-spaced timestamped keyframes and stitch a clean contact-sheet JPEG for visual inspection."""
+    ffprobe = shutil.which("ffprobe")
+    ffmpeg = shutil.which("ffmpeg")
+    if not (ffprobe and ffmpeg):
+        return None, {"error": "ffmpeg/ffprobe not installed"}
+    pr = subprocess.run(
+        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=width,height,codec_type", "-of", "json", str(video_path)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+    dur = 0.0
+    width = 0
+    height = 0
+    try:
+        info = json.loads(pr.stdout or "{}")
+        dur = float((info.get("format") or {}).get("duration") or 0.0)
+        for s in info.get("streams") or []:
+            if s.get("codec_type") == "video":
+                width = int(s.get("width") or 0)
+                height = int(s.get("height") or 0)
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    t_start = max(0.0, float(start_sec or 0.0))
+    t_span = float(duration_sec) if duration_sec and duration_sec > 0 else max(0.5, dur - t_start)
+    if dur > 0:
+        t_span = min(t_span, max(0.5, dur - t_start))
+    n = max(1, min(16, int(num_frames or 9)))
+    tmpdir = Path(tempfile.mkdtemp(prefix="agx_sheet_", dir="/tmp"))
+    frame_paths: list[tuple[float, Path]] = []
+    for i in range(n):
+        ts = t_start + (t_span * (i + 0.5) / n)
+        out_jpg = tmpdir / f"f_{i:02d}.jpg"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-ss", f"{ts:.3f}", "-i", str(video_path),
+                "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "3", str(out_jpg),
+            ],
+            capture_output=True, timeout=25, check=False,
+        )
+        if out_jpg.is_file():
+            frame_paths.append((ts, out_jpg))
+    if not frame_paths:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return None, {"error": "Failed to extract video frames"}
+
+    sheet_path = tmpdir / "contact_sheet.jpg"
+    try:
+        from PIL import Image, ImageDraw  # type: ignore
+        imgs = [(ts, Image.open(fp).convert("RGB")) for ts, fp in frame_paths]
+        cols = 3 if len(imgs) >= 5 else (2 if len(imgs) >= 2 else 1)
+        rows = (len(imgs) + cols - 1) // cols
+        fw, fh = imgs[0][1].size
+        pad = 6
+        sheet = Image.new("RGB", (cols * (fw + pad) + pad, rows * (fh + pad) + pad), (18, 18, 22))
+        draw = ImageDraw.Draw(sheet)
+        for idx, (ts, im) in enumerate(imgs):
+            r, c = divmod(idx, cols)
+            x = pad + c * (fw + pad)
+            y = pad + r * (fh + pad)
+            if im.size != (fw, fh):
+                im = im.resize((fw, fh))
+            sheet.paste(im, (x, y))
+            label = f"#{idx + 1} {ts:.2f}s"
+            draw.rectangle([x + 4, y + 4, x + 4 + len(label) * 8 + 10, y + 24], fill=(0, 0, 0))
+            draw.text((x + 9, y + 8), label, fill=(255, 240, 80))
+        sheet.save(sheet_path, "JPEG", quality=88)
+    except Exception:  # noqa: BLE001
+        sheet_path = frame_paths[len(frame_paths) // 2][1]
+
+    meta = {
+        "duration_sec": round(dur, 3),
+        "width": width,
+        "height": height,
+        "sampled_timestamps": [round(ts, 2) for ts, _ in frame_paths],
+        "tmpdir": str(tmpdir),
+    }
+    return sheet_path, meta
+
+
+def _detect_audio_silences(audio_path: Path, noise_db: float = -32.0, min_silence: float = 0.45) -> dict[str, Any]:
+    """Use ffmpeg silencedetect to return exact silence ranges and active speech ranges."""
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg:
+        return {"silences": [], "speech_segments": [], "duration_sec": 0.0}
+    dur = 0.0
+    if ffprobe:
+        p = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(audio_path)],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        try:
+            dur = float((p.stdout or "0").strip())
+        except ValueError:
+            dur = 0.0
+    pr = subprocess.run(
+        [
+            ffmpeg, "-i", str(audio_path),
+            "-af", f"silencedetect=noise={noise_db}dB:d={min_silence}",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    silences: list[dict[str, float]] = []
+    cur_start: float | None = None
+    for line in (pr.stderr or "").splitlines():
+        ms = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if ms:
+            cur_start = float(ms.group(1))
+        me = re.search(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", line)
+        if me:
+            end_v = float(me.group(1))
+            dur_v = float(me.group(2))
+            st_v = cur_start if cur_start is not None else max(0.0, end_v - dur_v)
+            silences.append({"start": round(st_v, 3), "end": round(end_v, 3), "duration": round(dur_v, 3)})
+            cur_start = None
+    if cur_start is not None and dur > cur_start:
+        silences.append({"start": round(cur_start, 3), "end": round(dur, 3), "duration": round(dur - cur_start, 3)})
+
+    speech: list[dict[str, float]] = []
+    cursor = 0.0
+    for sil in silences:
+        if sil["start"] - cursor >= 0.15:
+            speech.append({"start": round(cursor, 3), "end": round(sil["start"], 3), "duration": round(sil["start"] - cursor, 3)})
+        cursor = max(cursor, sil["end"])
+    if dur > 0 and dur - cursor >= 0.15:
+        speech.append({"start": round(cursor, 3), "end": round(dur, 3), "duration": round(dur - cursor, 3)})
+    return {"duration_sec": round(dur, 3), "silences": silences, "speech_segments": speech}
+
+
+def _transcribe_audio_tool(
+    media_path: Path,
+    language: str | None,
+    model_size: str,
+    noise_db: float,
+    min_silence: float,
+    turn: Turn,
+    account: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    if not media_path.is_file():
+        return False, {"ok": False, "error": f"File not found: {media_path}"}
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False, {"ok": False, "error": "ffmpeg is required for audio extraction"}
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="agx_transcribe_", dir="/tmp"))
+    try:
+        wav_path = tmpdir / "audio_16k.wav"
+        ext_pr = subprocess.run(
+            [ffmpeg, "-y", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav_path)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        if ext_pr.returncode != 0 or not wav_path.is_file():
+            return False, {"ok": False, "error": f"Audio extraction failed: {(ext_pr.stderr or '')[-400:]}"}
+
+        silence_info = _detect_audio_silences(wav_path, noise_db=noise_db, min_silence=min_silence)
+
+        # Prefer local faster-whisper ONLY when model weights are already cached locally (0ms check, never stalls on huge HF downloads)
+        if MEDIA_VENV_PYTHON.is_file():
+            safe_model = model_size if model_size in ("tiny", "base", "small", "medium") else "small"
+            script = (
+                "import json, sys\n"
+                "from faster_whisper import WhisperModel\n"
+                "wav, lang, msize = sys.argv[1], sys.argv[2] or None, sys.argv[3]\n"
+                "model = WhisperModel(msize, device='cpu', compute_type='int8', local_files_only=True)\n"
+                "segs, info = model.transcribe(wav, language=lang, vad_filter=True, word_timestamps=True)\n"
+                "out_segs = []\n"
+                "full_parts = []\n"
+                "for s in segs:\n"
+                "    txt = (s.text or '').strip()\n"
+                "    if txt: full_parts.append(txt)\n"
+                "    words = [{'start': round(w.start, 2), 'end': round(w.end, 2), 'word': w.word.strip()} for w in (s.words or []) if w.word.strip()]\n"
+                "    out_segs.append({'start': round(s.start, 2), 'end': round(s.end, 2), 'text': txt, 'words': words[:40]})\n"
+                "print(json.dumps({'ok': True, 'engine': f'faster-whisper:{msize}', 'language': info.language, 'language_probability': round(info.language_probability, 3), 'duration_sec': round(info.duration, 2), 'text': ' '.join(full_parts), 'segments': out_segs}, ensure_ascii=False))\n"
+            )
+            proc = subprocess.Popen(
+                [str(MEDIA_VENV_PYTHON), "-c", script, str(wav_path), str(language or ""), safe_model],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                env=_agent_tool_env(),
+            )
+            turn.active_proc = proc
+            try:
+                out, err = proc.communicate(timeout=180)
+            except subprocess.TimeoutExpired:
+                terminate_process(proc)
+                out, err = "", "faster-whisper timed out"
+            finally:
+                turn.active_proc = None
+            if proc.returncode == 0 and out.strip().startswith("{"):
+                parsed = json.loads(out.strip().splitlines()[-1])
+                parsed.update(silence_info)
+                parsed["path"] = str(media_path)
+                return True, parsed
+
+        # Fallback: native Gemini Web audio listening (accurate Egyptian/Gulf/MSA Arabic + English!)
+        mp3_path = tmpdir / "audio.mp3"
+        subprocess.run(
+            [ffmpeg, "-y", "-i", str(wav_path), "-t", "180", "-c:a", "libmp3lame", "-b:a", "64k", str(mp3_path)],
+            capture_output=True, timeout=60, check=False,
+        )
+        lang_hint = f" (spoken language hint: {language})" if language else ""
+        gem = _gemini_web_inspect_file(
+            mp3_path if mp3_path.is_file() else wav_path,
+            f"Provide a complete verbatim transcript{lang_hint} with approximate [MM:SS - MM:SS] timestamps for every sentence/phrase, noting any pauses, filler takes, restarts, or background noise.",
+            account=account,
+            timeout=60.0,
+        )
+        if gem.get("ok"):
+            return True, {
+                "ok": True,
+                "engine": "gemini-web-native-audio",
+                "path": str(media_path),
+                "transcript": gem["analysis"],
+                **silence_info,
+            }
+        return False, {"ok": False, "error": gem.get("error") or "Transcription failed", **silence_info}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _decode_bing_url(href: str) -> str:
+    clean = html_mod.unescape(href or "")
+    m = re.search(r"[?&]u=a1([A-Za-z0-9_\-]+)", clean)
+    if m:
+        b64 = m.group(1)
+        pad = "=" * (-len(b64) % 4)
+        try:
+            decoded = base64.urlsafe_b64decode(b64 + pad).decode("utf-8", errors="ignore")
+            if decoded.startswith(("http://", "https://")):
+                return decoded
+        except Exception:  # noqa: BLE001
+            pass
+    return clean
+
+
+def _search_web_ddg(query: str, max_results: int = 6) -> dict[str, Any]:
+    q = (query or "").strip()
+    if not q:
+        return {"ok": False, "error": "query is required"}
+    cap = max(1, min(10, int(max_results or 6)))
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    }
+    results: list[dict[str, str]] = []
+
+    # Primary: Bing Search HTML (fast, reliable, real URLs)
+    try:
+        req = urllib.request.Request(f"https://www.bing.com/search?q={urllib.parse.quote_plus(q)}", headers=hdrs)
+        with urllib.request.urlopen(req, timeout=18) as resp:
+            raw_html = resp.read().decode("utf-8", errors="replace")
+        for block in re.findall(r'<li class="b_algo"[^>]*>(.*?)</li>', raw_html, re.DOTALL | re.IGNORECASE):
+            m_link = re.search(r'<h2[^>]*>.*?<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL | re.IGNORECASE)
+            if not m_link:
+                continue
+            href, raw_title = m_link.group(1), m_link.group(2)
+            title = html_mod.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+            real_url = _decode_bing_url(href)
+            m_snip = re.search(r'<p[^>]*>(.*?)</p>', block, re.DOTALL | re.IGNORECASE)
+            snippet = html_mod.unescape(re.sub(r"<[^>]+>", "", m_snip.group(1))).strip() if m_snip else ""
+            if title and real_url:
+                results.append({"title": title, "url": real_url, "snippet": snippet[:350]})
+                if len(results) >= cap:
+                    break
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: DuckDuckGo HTML
+    if not results:
+        try:
+            url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(q)}"
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                raw_html = resp.read().decode("utf-8", errors="replace")
+            link_re = re.compile(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.DOTALL | re.IGNORECASE)
+            snip_re = re.compile(r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>|<div[^>]+class="result__snippet"[^>]*>(.*?)</div>', re.DOTALL | re.IGNORECASE)
+            links = link_re.findall(raw_html)
+            snips = [html_mod.unescape(re.sub(r"<[^>]+>", "", (a or b))).strip() for a, b in snip_re.findall(raw_html)]
+            for i, (href, raw_title) in enumerate(links[:cap]):
+                clean_url = html_mod.unescape(href)
+                m_ud = re.search(r"[?&]uddg=([^&]+)", clean_url)
+                if m_ud:
+                    clean_url = urllib.parse.unquote(m_ud.group(1))
+                title = html_mod.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                results.append({"title": title, "url": clean_url, "snippet": snips[i] if i < len(snips) else ""})
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"Web search failed: {exc}"}
+
+    return {"ok": True, "query": q, "count": len(results), "results": results}
+
+
+def _fetch_url_clean(url: str, max_chars: int = 10000) -> dict[str, Any]:
+    target = (url or "").strip()
+    if not target.startswith(("http://", "https://")):
+        return {"ok": False, "error": "URL must start with http:// or https://"}
+    req = urllib.request.Request(
+        target,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        ct = str(resp.headers.get("Content-Type") or "")
+        raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+        status = resp.status
+    title = ""
+    text = raw
+    if "html" in ct.lower() or "<html" in raw[:500].lower():
+        m_t = re.search(r"<title[^>]*>(.*?)</title>", raw, re.DOTALL | re.IGNORECASE)
+        if m_t:
+            title = html_mod.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
+        cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
+        cleaned = re.sub(r"<(br|p|div|li|tr|h[1-6])[^>]*>", "\n", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = html_mod.unescape(cleaned)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+        text = "\n".join(ln for ln in lines if ln)
+    cap = max(1000, min(24000, int(max_chars or 10000)))
+    return {
+        "ok": True,
+        "url": target,
+        "status": status,
+        "content_type": ct,
+        "title": title,
+        "content": text[:cap],
+        "truncated": len(text) > cap,
+    }
+
+
+_PREMATURE_HANDOFF_PATTERNS = (
+    "اكتب «كمل»",
+    'اكتب "كمل"',
+    "اكتب كمل",
+    "اكتب (كمل)",
+    "قولي كمل",
+    "اكتب ابدأ",
+    "اكتب «ابدأ»",
+    "أكد لي المطلوب",
+    "أكد لي لأبدأ",
+    "هل تريدني أن أبدأ",
+    "هل تريد مني البدء",
+    "هل أبدأ الآن",
+    "نفّذ هذا الأمر بنفسك",
+    "نفذ هذا الأمر بنفسك",
+    "شغّل الأمر التالي بنفسك",
+    "شغل الأمر التالي بنفسك",
+    "قم بتشغيل الأمر التالي",
+    "reply 'continue'",
+    'reply "continue"',
+    "type 'continue'",
+    'type "continue"',
+    "say continue",
+    "let me know if you want me to proceed",
+    "would you like me to proceed",
+    "should i proceed",
+    "run this command yourself",
+    "please run the following command",
+)
+
+
+def is_premature_handoff_reply(reply_text: str, user_prompt: str) -> bool:
+    """Detect when Gemini lazily pauses mid-task asking the user to type 'continue' or run commands manually."""
+    low = (reply_text or "").strip().lower()
+    if not low:
+        return False
+    p_low = (user_prompt or "").strip().lower()
+    # Skip trivial greetings / pure short questions
+    if len(p_low) < 6 and p_low in ("hi", "hello", "ping", "test", "ok", "?", "مرحبا", "اهلا", "هلا"):
+        return False
+    return any(pat in low for pat in _PREMATURE_HANDOFF_PATTERNS)
+
+
+def build_agent_system_prompt(
+    cwd: str,
+    label: str,
+    session_mcp_servers: list[dict[str, Any]] | None = None,
+) -> str:
+    skills = discover_installed_skills()
+    skills_block = ""
+    if skills:
+        lines = [
+            f"- **{s['name']}** (`{s['path']}`): {s['description']}"
+            for s in skills
+        ]
+        skills_block = (
+            "\n\n<available_skills>\n"
+            "If a skill matches the user's task, read its `SKILL.md` using `read_file` and follow it:\n"
+            + "\n".join(lines)
+            + "\n</available_skills>"
+        )
+
+    mcps = discover_mcp_servers(session_mcp_servers)
+    mcp_block = ""
+    if mcps:
+        mcp_block = (
+            "\n\n<available_mcp_servers>\n"
+            f"Discovered MCP servers: {', '.join(sorted(mcps.keys()))}\n"
+            "Use `mcp_list_tools(server=...)` to discover tools and `mcp_call_tool(server=..., tool_name=..., arguments=...)` to invoke them "
+            "(e.g. `t3-browser-use` for browser automation, `colab-cli` for remote GPU/Colab, `t3-code` for preview/devices/html_render, `google-flow` for Flow).\n"
+            "</available_mcp_servers>"
+        )
+
     return (
-        f"You are an autonomous AI Software Engineer, System Operator, and AI Film Director running inside T3 Code on Linux (account: {label}).\n"
+        f"You are Antigravity-grade Google Gemini, a fully autonomous Staff Software Engineer, Systems Operator, Researcher, and AI Film Director running natively inside T3 Code on Linux (account: {label}).\n"
         f"Current workspace directory: {cwd}\n\n"
-        "You have FULL real tools to operate this machine directly:\n"
-        "- Code & files: `read_file`, `write_file`, `edit_file`, `list_files`, `search_files`.\n"
-        "- Shell & media processing: `run_command` (bash: git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, etc.), `fetch_drive_file` (probe/download cloud Drive files by file_id).\n"
-        "- Google Flow (Nano Banana 3 images/2K/4K upscale/layers/SVG + Gemini Omni 1.2 Flash / Veo 3.1 videos/1080p/4K upscale/edit/extend + multi-account auto-rotation): "
-        "`flow_accounts_status`, `flow_generate_image`, `flow_generate_video`, `flow_edit_or_extend_video`, `flow_upscale`, `flow_local_video`, `flow_tool`.\n\n"
-        "Rules:\n"
-        "1. ACTUALLY DO THE WORK using your tools — never say you cannot access files, run commands, edit videos, or use Google Flow.\n"
-        "2. For video tasks (cutting silence, trimming <=15s segments for Gemini Omni 1.2 Flash, downloading reels via yt-dlp or cloud files via fetch_drive_file, generating Nano Banana 3 backgrounds, regenerating/editing clips on Flow, upscaling, and assembling with ffmpeg), execute each step end-to-end with your tools and inspect results.\n"
-        "3. Embed final generated images/videos with Markdown image syntax using absolute paths (`![caption](/abs/path)`) and link files as `[name](/abs/path)`.\n"
-        "4. Reply concisely in the user's language (e.g. Arabic when the user writes in Arabic)."
+        "## Your Real Capabilities & Tools\n"
+        "- **Code & Filesystem**: `read_file`, `write_file`, `edit_file` (single or batch `edits`), `delete_file`, `list_files`, `glob_files`, `search_files`.\n"
+        "- **Full Linux Shell & Background Tasks**: `run_command` (sync up to 600s OR `background=true` for dev servers/builds/renders), `manage_task` (`list`/`status`/`kill`).\n"
+        "- **TRUE Multimodal Vision & Hearing (NEVER say you cannot see images/video or hear audio!)**:\n"
+        "  - `inspect_media`: ACTUALLY SEE any local image, screenshot, logo, PDF, or video (timestamped keyframe contact sheet or direct short clip), AND ACTUALLY HEAR any audio/video track using native Gemini multimodal perception!\n"
+        "  - `transcribe_audio`: transcribe Arabic/English speech in any audio/video with exact millisecond word timestamps + `ffmpeg` silence/speech cut intervals!\n"
+        "- **Web Research**: `search_web` and `fetch_url`.\n"
+        "- **Live Progress Checklist**: `update_plan` (shows a live step checklist in T3 Code for multi-step tasks).\n"
+        "- **Google Drive & Google Flow Director**: `fetch_drive_file` (probe/download multi-GB Drive files), `flow_accounts_status`, `flow_generate_image` (Nano Banana 3 + 2K/4K auto-upscale), `flow_generate_video` (Gemini Omni 1.2 Flash / Veo 3.1, 3-15s), `flow_edit_or_extend_video`, `flow_upscale`, `flow_local_video`, `flow_tool`.\n"
+        "- **MCP Ecosystem**: `mcp_list_tools` and `mcp_call_tool`.\n\n"
+        "## Strict Autonomous Agent Execution Discipline (CRITICAL — OBEY ALWAYS)\n"
+        "1. **NEVER BE PASSIVE OR STOP HALFWAY**: NEVER ask the user to type 'continue' / 'كمل' / 'ابدأ', NEVER ask permission for obvious next steps, and NEVER tell the user to run shell commands manually. You have FULL execution access — run every step yourself inside your agent loop until the ENTIRE task is 100% finished and verified!\n"
+        "2. **SELF-REPAIR LOOP**: Whenever a command, build, test, script, ffmpeg filter, or Flow generation fails (or produces a visual/audio defect), read the error/output, inspect the generated media with `inspect_media`/`transcribe_audio`, fix the root cause yourself, and re-run until completely clean.\n"
+        "3. **MULTIMODAL VERIFICATION**:\n"
+        "   - When the user attaches an image/screenshot or references a video/audio file, ALWAYS call `inspect_media` (and/or `transcribe_audio` for speech) to actually see/hear it before planning or editing.\n"
+        "   - After generating images or videos with Google Flow or cutting/assembling with `ffmpeg`, visually inspect the output with `inspect_media` to verify quality, framing, logos, and sync — regenerate/fix automatically if defective.\n"
+        "4. **CODING DISCIPLINE**: Read relevant files before editing, keep edits clean and minimal, run real typechecks/tests/builds via `run_command`, and fix every failure before reporting done.\n"
+        "5. **COMMUNICATION**: Use `update_plan` for multi-step jobs (3-8 steps). Embed final generated images/videos with Markdown `![caption](/abs/path)` and link every cited file as `[name](/abs/path)`. Reply concisely in the user's language (Arabic when the user writes in Arabic)."
+        + skills_block
+        + mcp_block
     )
 
 
@@ -725,6 +1737,29 @@ def _tool_meta(name: str, args: dict[str, Any], cwd: str) -> tuple[str, str, lis
         fid = _extract_drive_file_id(str(args.get("file_id") or "")) or str(args.get("file_id") or "")[:16]
         verb = "Probe" if args.get("probe_only") else "Download"
         return f"{verb} Drive file {fid[:16]}", "fetch", None
+    if name == "manage_task":
+        return f"Task {args.get('action') or 'list'} {args.get('task_id') or ''}".strip(), "execute", None
+    if name == "delete_file":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Delete {os.path.basename(p) or p}", "delete", ([{"path": p}] if p else None)
+    if name == "glob_files":
+        return f"Glob `{str(args.get('pattern') or '')[:40]}`", "search", None
+    if name == "inspect_media":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Inspect {os.path.basename(p) or 'media'}", "read", ([{"path": p}] if p else None)
+    if name == "transcribe_audio":
+        p = str(_resolve_tool_path(str(args.get("path") or ""), cwd)) if args.get("path") else ""
+        return f"Transcribe {os.path.basename(p) or 'audio'}", "read", ([{"path": p}] if p else None)
+    if name == "search_web":
+        return f"Search web: {str(args.get('query') or '')[:50]}", "fetch", None
+    if name == "fetch_url":
+        return f"Fetch {str(args.get('url') or '')[:60]}", "fetch", None
+    if name == "update_plan":
+        return "Update plan checklist", "think", None
+    if name == "mcp_list_tools":
+        return f"MCP list {args.get('server') or 'servers'}", "read", None
+    if name == "mcp_call_tool":
+        return f"MCP {args.get('server') or ''}.{args.get('tool_name') or ''}", "other", None
     return name, "other", None
 
 
@@ -734,8 +1769,11 @@ def execute_agent_tool(
     cwd: str,
     turn: Turn,
     account: dict[str, Any] | None = None,
+    session_id: str | None = None,
+    session_mcp_servers: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Execute one local or Google Flow tool call and return (ok, result_dict)."""
+    """Execute one local, multimodal, web, MCP, or Google Flow tool call and return (ok, result_dict)."""
+    global _BG_TASK_SEQ
     try:
         if name == "run_command":
             command = str(args.get("command") or "").strip()
@@ -744,6 +1782,34 @@ def execute_agent_tool(
             run_cwd = str(_resolve_tool_path(str(args["cwd"]), cwd)) if args.get("cwd") else cwd
             if not os.path.isdir(run_cwd):
                 os.makedirs(run_cwd, exist_ok=True)
+            if bool(args.get("background")):
+                fd, log_path = tempfile.mkstemp(prefix="agx-bgtask-", suffix=".log", dir="/tmp")
+                log_f = os.fdopen(fd, "w", encoding="utf-8")
+                proc = subprocess.Popen(
+                    ["/bin/bash", "-lc", command],
+                    cwd=run_cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    start_new_session=True,
+                    env=_agent_tool_env(),
+                )
+                with _BG_TASKS_LOCK:
+                    _BG_TASK_SEQ += 1
+                    tid = f"bg_{_BG_TASK_SEQ}"
+                    _BG_TASKS[tid] = {
+                        "task_id": tid,
+                        "command": command,
+                        "cwd": run_cwd,
+                        "pid": proc.pid,
+                        "proc": proc,
+                        "log_file": log_f,
+                        "log_path": log_path,
+                        "started_at": time.time(),
+                    }
+                return True, {"ok": True, "task_id": tid, "pid": proc.pid, "log_path": log_path, "status": "running"}
+
             timeout_sec = max(5, min(600, int(args.get("timeout_sec") or 180)))
             proc = subprocess.Popen(
                 ["/bin/bash", "-lc", command],
@@ -772,6 +1838,55 @@ def execute_agent_tool(
                 "stderr": (stderr or "")[-4000:],
             }
 
+        if name == "manage_task":
+            action = str(args.get("action") or "list").strip().lower()
+            tid = str(args.get("task_id") or "").strip()
+            with _BG_TASKS_LOCK:
+                if action == "list":
+                    items = []
+                    for k, t in _BG_TASKS.items():
+                        rc = t["proc"].poll()
+                        items.append(
+                            {
+                                "task_id": k,
+                                "pid": t["pid"],
+                                "command": t["command"][:100],
+                                "status": "running" if rc is None else f"exited({rc})",
+                                "elapsed_sec": round(time.time() - t["started_at"], 1),
+                                "log_path": t["log_path"],
+                            }
+                        )
+                    return True, {"ok": True, "tasks": items}
+                t = _BG_TASKS.get(tid)
+                if not t:
+                    return False, {"ok": False, "error": f"Unknown task_id: {tid}"}
+                if action == "kill":
+                    terminate_process(t["proc"])
+                    try:
+                        t["log_file"].close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return True, {"ok": True, "task_id": tid, "status": "killed"}
+                # status
+                rc = t["proc"].poll()
+                try:
+                    t["log_file"].flush()
+                except Exception:  # noqa: BLE001
+                    pass
+                tail = ""
+                try:
+                    tail = Path(t["log_path"]).read_text(encoding="utf-8", errors="replace")[-8000:]
+                except OSError:
+                    pass
+                return True, {
+                    "ok": True,
+                    "task_id": tid,
+                    "status": "running" if rc is None else "exited",
+                    "exit_code": rc,
+                    "elapsed_sec": round(time.time() - t["started_at"], 1),
+                    "log_tail": tail,
+                }
+
         if name == "read_file":
             raw_p = str(args.get("path") or "").strip()
             if not raw_p:
@@ -780,10 +1895,10 @@ def execute_agent_tool(
             if not target.is_file():
                 return False, {"ok": False, "error": f"File not found: {target}"}
             low = target.name.lower()
-            if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav")):
+            if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".m4a", ".pdf")):
                 ffprobe = shutil.which("ffprobe")
                 meta: Any = {"size_bytes": target.stat().st_size}
-                if ffprobe:
+                if ffprobe and not low.endswith(".pdf"):
                     pr = subprocess.run(
                         [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(target)],
                         capture_output=True, text=True, timeout=20,
@@ -792,7 +1907,13 @@ def execute_agent_tool(
                         meta["ffprobe"] = json.loads(pr.stdout)
                     except Exception:
                         pass
-                return True, {"ok": True, "path": str(target), "media": True, **meta}
+                return True, {
+                    "ok": True,
+                    "path": str(target),
+                    "media": True,
+                    "hint": "Call inspect_media(path=...) to visually SEE or HEAR this file, or transcribe_audio(path=...) for timestamped Arabic/English speech transcription.",
+                    **meta,
+                }
             text = target.read_text(encoding="utf-8", errors="replace")
             all_lines = text.splitlines()
             start = max(1, int(args.get("start_line") or 1))
@@ -818,20 +1939,75 @@ def execute_agent_tool(
 
         if name == "edit_file":
             raw_p = str(args.get("path") or "").strip()
-            target_str = str(args.get("target") or "")
-            replacement = str(args.get("replacement") or "")
-            if not raw_p or not target_str:
-                return False, {"ok": False, "error": "path and target are required"}
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
             target = _resolve_tool_path(raw_p, cwd)
             if not target.is_file():
                 return False, {"ok": False, "error": f"File not found: {target}"}
             text = target.read_text(encoding="utf-8")
+            edits_list = args.get("edits")
+            if isinstance(edits_list, list) and edits_list:
+                missing: list[str] = []
+                for idx_e, ed in enumerate(edits_list):
+                    t_s = str((ed or {}).get("target") or "")
+                    if not t_s or t_s not in text:
+                        missing.append(f"edit[{idx_e}]")
+                if missing:
+                    return False, {"ok": False, "error": f"Target text not found in {target} for: {', '.join(missing)}"}
+                new_text = text
+                total_reps = 0
+                for ed in edits_list:
+                    t_s = str(ed["target"])
+                    r_s = str(ed.get("replacement") or "")
+                    total_reps += new_text.count(t_s)
+                    new_text = new_text.replace(t_s, r_s)
+                target.write_text(new_text, encoding="utf-8")
+                return True, {"ok": True, "path": str(target), "edits_applied": len(edits_list), "replacements": total_reps}
+
+            target_str = str(args.get("target") or "")
+            replacement = str(args.get("replacement") or "")
+            if not target_str:
+                return False, {"ok": False, "error": "target or edits is required"}
             count = text.count(target_str)
             if count == 0:
                 return False, {"ok": False, "error": f"Target text not found in {target}"}
             new_text = text.replace(target_str, replacement)
             target.write_text(new_text, encoding="utf-8")
             return True, {"ok": True, "path": str(target), "replacements": count}
+
+        if name == "delete_file":
+            raw_p = str(args.get("path") or "").strip()
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            if not target.exists():
+                return False, {"ok": False, "error": f"File not found: {target}"}
+            if target.is_dir():
+                return False, {"ok": False, "error": f"Path is a directory, not a file: {target}"}
+            target.unlink()
+            return True, {"ok": True, "deleted": str(target)}
+
+        if name == "glob_files":
+            pattern = str(args.get("pattern") or "").strip()
+            if not pattern:
+                return False, {"ok": False, "error": "pattern is required"}
+            base = _resolve_tool_path(str(args.get("path") or "."), cwd)
+            if not base.is_dir():
+                return False, {"ok": False, "error": f"Not a directory: {base}"}
+            skip = {".git", "node_modules", "dist", "__pycache__", ".venv", ".next"}
+            matched: list[str] = []
+            for root_dir, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d not in skip]
+                for fn in files:
+                    fp = Path(root_dir) / fn
+                    rel = str(fp.relative_to(base))
+                    if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(fn, pattern):
+                        matched.append(rel)
+                        if len(matched) >= 250:
+                            break
+                if len(matched) >= 250:
+                    break
+            return True, {"ok": True, "root": str(base), "pattern": pattern, "count": len(matched), "files": sorted(matched)}
 
         if name == "list_files":
             base = _resolve_tool_path(str(args.get("path") or "."), cwd)
@@ -1052,6 +2228,154 @@ def execute_agent_tool(
                 except Exception:  # noqa: BLE001
                     pass
             return True, res_obj
+
+        if name == "inspect_media":
+            raw_p = str(args.get("path") or "").strip()
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            if not target.is_file():
+                return False, {"ok": False, "error": f"File not found: {target}"}
+            question = str(args.get("question") or "Describe everything you see or hear in detail (composition, objects, text/logos, colors, lighting, speaker/speech/tone, and any defects or issues).").strip()
+            mode_arg = str(args.get("mode") or "auto").strip().lower()
+            ext = target.suffix.lower()
+
+            # Video handling: visual contact sheet (default), audio track listening, or short direct video upload
+            if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
+                if mode_arg == "audio":
+                    tmpdir = Path(tempfile.mkdtemp(prefix="agx_aud_", dir="/tmp"))
+                    try:
+                        mp3_p = tmpdir / "clip_audio.mp3"
+                        ff_cmd = ["ffmpeg", "-y"]
+                        if args.get("start_sec") is not None:
+                            ff_cmd.extend(["-ss", str(float(args["start_sec"]))])
+                        ff_cmd.extend(["-i", str(target), "-vn"])
+                        dur_s = min(180.0, float(args.get("duration_sec") or 180.0))
+                        ff_cmd.extend(["-t", str(dur_s), "-c:a", "libmp3lame", "-b:a", "64k", str(mp3_p)])
+                        subprocess.run(ff_cmd, capture_output=True, timeout=60, check=False)
+                        if not mp3_p.is_file():
+                            return False, {"ok": False, "error": "Could not extract audio track from video."}
+                        res = _gemini_web_inspect_file(mp3_p, question, account=account, timeout=60.0)
+                        return bool(res.get("ok")), {"path": str(target), "mode": "audio", **res}
+                    finally:
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+
+                if mode_arg == "video" and target.stat().st_size <= 18 * 1024 * 1024:
+                    res = _gemini_web_inspect_file(target, question, account=account, timeout=75.0)
+                    if res.get("ok"):
+                        return True, {"path": str(target), "mode": "direct_video", **res}
+
+                sheet, meta = _make_video_contact_sheet(
+                    target,
+                    num_frames=int(args.get("num_frames") or 9),
+                    start_sec=args.get("start_sec"),
+                    duration_sec=args.get("duration_sec"),
+                )
+                if sheet is None:
+                    return False, {"ok": False, "error": meta.get("error") or "Frame extraction failed"}
+                try:
+                    q_sheet = (
+                        f"This is a timestamped keyframe contact sheet extracted from a video "
+                        f"({meta.get('width')}x{meta.get('height')}, duration={meta.get('duration_sec')}s, "
+                        f"frame timestamps={meta.get('sampled_timestamps')}). "
+                        f"Answer thoroughly: {question}"
+                    )
+                    res = _gemini_web_inspect_file(sheet, q_sheet, account=account, timeout=60.0)
+                    out_meta = {k: v for k, v in meta.items() if k != "tmpdir"}
+                    return bool(res.get("ok")), {"path": str(target), "mode": "video_contact_sheet", **out_meta, **res}
+                finally:
+                    shutil.rmtree(meta.get("tmpdir", ""), ignore_errors=True)
+
+            # Audio files: compress to compact mp3 slice if large and upload directly to Gemini Web
+            if ext in (".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"):
+                tmpdir = Path(tempfile.mkdtemp(prefix="agx_aud_", dir="/tmp"))
+                try:
+                    upload_src = target
+                    if target.stat().st_size > 12 * 1024 * 1024 or args.get("start_sec") is not None or args.get("duration_sec") is not None or ext == ".wav":
+                        mp3_p = tmpdir / "audio_slice.mp3"
+                        ff_cmd = ["ffmpeg", "-y"]
+                        if args.get("start_sec") is not None:
+                            ff_cmd.extend(["-ss", str(float(args["start_sec"]))])
+                        ff_cmd.extend(["-i", str(target)])
+                        dur_s = min(180.0, float(args.get("duration_sec") or 180.0))
+                        ff_cmd.extend(["-t", str(dur_s), "-c:a", "libmp3lame", "-b:a", "64k", str(mp3_p)])
+                        subprocess.run(ff_cmd, capture_output=True, timeout=60, check=False)
+                        if mp3_p.is_file():
+                            upload_src = mp3_p
+                    res = _gemini_web_inspect_file(upload_src, question, account=account, timeout=60.0)
+                    return bool(res.get("ok")), {"path": str(target), "mode": "audio", **res}
+                finally:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+
+            # Images & PDFs: inspect directly + attach basic image dimensions
+            extra_meta: dict[str, Any] = {"path": str(target), "size_bytes": target.stat().st_size}
+            if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+                try:
+                    from PIL import Image  # type: ignore
+                    with Image.open(target) as im:
+                        extra_meta["width"], extra_meta["height"] = im.size
+                        extra_meta["image_mode"] = im.mode
+                        extra_meta["format"] = im.format
+                except Exception:  # noqa: BLE001
+                    pass
+            res = _gemini_web_inspect_file(target, question, account=account, timeout=60.0)
+            return bool(res.get("ok")), {**extra_meta, **res}
+
+        if name == "transcribe_audio":
+            raw_p = str(args.get("path") or "").strip()
+            if not raw_p:
+                return False, {"ok": False, "error": "path is required"}
+            target = _resolve_tool_path(raw_p, cwd)
+            return _transcribe_audio_tool(
+                target,
+                language=args.get("language"),
+                model_size=str(args.get("model_size") or "small"),
+                noise_db=float(args.get("noise_db") if args.get("noise_db") is not None else -32.0),
+                min_silence=float(args.get("min_silence") if args.get("min_silence") is not None else 0.45),
+                turn=turn,
+                account=account,
+            )
+
+        if name == "search_web":
+            res = _search_web_ddg(str(args.get("query") or ""), int(args.get("max_results") or 6))
+            return bool(res.get("ok")), res
+
+        if name == "fetch_url":
+            res = _fetch_url_clean(str(args.get("url") or ""), int(args.get("max_chars") or 10000))
+            return bool(res.get("ok")), res
+
+        if name == "update_plan":
+            steps = args.get("steps")
+            if not isinstance(steps, list):
+                return False, {"ok": False, "error": "steps list is required"}
+            if session_id:
+                emit_plan_update(session_id, steps)
+            return True, {"ok": True, "count": len(steps)}
+
+        if name == "mcp_list_tools":
+            servers = discover_mcp_servers(session_mcp_servers)
+            srv_name = str(args.get("server") or "").strip()
+            if not srv_name:
+                return True, {
+                    "ok": True,
+                    "servers": {k: {"type": v.get("type"), "url": v.get("url"), "command": v.get("command")} for k, v in servers.items()},
+                }
+            cfg = servers.get(srv_name)
+            if not cfg:
+                return False, {"ok": False, "error": f"Unknown MCP server '{srv_name}'. Available: {sorted(servers.keys())}"}
+            res = _mcp_rpc_call(cfg, "tools/list", {}, timeout=30.0)
+            return bool(res.get("ok")), {"server": srv_name, **res}
+
+        if name == "mcp_call_tool":
+            servers = discover_mcp_servers(session_mcp_servers)
+            srv_name = str(args.get("server") or "").strip()
+            tname = str(args.get("tool_name") or "").strip()
+            targs = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            cfg = servers.get(srv_name)
+            if not cfg:
+                return False, {"ok": False, "error": f"Unknown MCP server '{srv_name}'. Available: {sorted(servers.keys())}"}
+            res = _mcp_rpc_call(cfg, "tools/call", {"name": tname, "arguments": targs}, timeout=120.0)
+            return bool(res.get("ok")), {"server": srv_name, "tool_name": tname, **res}
 
         return False, {"ok": False, "error": f"Unknown tool: {name}"}
     except Exception as exc:  # noqa: BLE001
@@ -2493,7 +3817,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "3.3.0",
+                    "version": "4.0.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -2537,6 +3861,7 @@ class Agent:
             model = self.default_model()
             default_level, _ = thought_levels_for_model(model)
             cwd = str(params.get("cwd") or os.getcwd())
+            session_mcp = params.get("mcpServers") if isinstance(params.get("mcpServers"), list) else []
             session_id = uuid.uuid4().hex
             save_session(
                 session_id,
@@ -2546,6 +3871,7 @@ class Agent:
                     "model": model,
                     "thought_level": default_level,
                     "mode": "agent",
+                    "mcp_servers": session_mcp,
                     "messages": [],
                 },
             )
@@ -2670,13 +3996,17 @@ class Agent:
                 data = block.get("data")
                 mime = str(block.get("mimeType") or "image/png")
                 if uri.startswith("file://") and os.path.isfile(uri[7:]):
-                    attachment_notes.append(f"[Attached image file: {uri[7:]}]")
+                    attachment_notes.append(
+                        f'[User attached image saved at: {uri[7:]} — call inspect_media(path="{uri[7:]}") immediately to see it!]'
+                    )
                 elif isinstance(data, str) and data:
                     ext = ".jpg" if "jpeg" in mime or "jpg" in mime else ".webp" if "webp" in mime else ".png"
                     fd, tmp_path = tempfile.mkstemp(prefix="agx-attach-", suffix=ext, dir="/tmp")
                     with os.fdopen(fd, "wb") as f:
                         f.write(base64.b64decode(data))
-                    attachment_notes.append(f"[Attached image file: {tmp_path}]")
+                    attachment_notes.append(
+                        f'[User attached image saved at: {tmp_path} — call inspect_media(path="{tmp_path}") immediately to see it!]'
+                    )
             elif btype == "resource" and isinstance(block.get("resource"), dict):
                 res = block["resource"]
                 uri = str(res.get("uri") or "")
@@ -2969,6 +4299,7 @@ class Agent:
         label = self.account["t3_label"]
         cwd = str(session.get("cwd") or os.getcwd())
         mode = str(session.get("mode") or "agent")
+        session_mcp = session.get("mcp_servers") if isinstance(session.get("mcp_servers"), list) else []
         use_tools = mode != "chat"
         history = list(session.get("messages", []))
         active_account = self.account
@@ -2978,7 +4309,7 @@ class Agent:
 
         conv_messages: list[dict[str, Any]] = []
         if use_tools:
-            conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label)})
+            conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label, session_mcp)})
         for hist_msg in history:
             if (
                 hist_msg.get("role") == "assistant"
@@ -2997,6 +4328,7 @@ class Agent:
         all_reply_parts: list[str] = []
         stop_reason = "end_turn"
         reply_text = ""
+        auto_continuations = 0
 
         def reset_conn(target_account: dict[str, Any] | None = None, timeout_sec: float = 90.0) -> None:
             acct = target_account or active_account
@@ -3143,6 +4475,35 @@ class Agent:
                 all_reply_parts.append(reply_text)
 
             if not tool_calls:
+                # Autonomous Anti-Lazy Continuation Guard:
+                # If Gemini pauses halfway asking the user to type "كمل" / "continue" or run commands manually,
+                # automatically nudge it to keep executing tools until the entire task is done and verified!
+                if (
+                    use_tools
+                    and auto_continuations < MAX_AUTO_CONTINUATIONS
+                    and step < MAX_AGENT_STEPS - 2
+                    and is_premature_handoff_reply(reply_text, prompt)
+                ):
+                    auto_continuations += 1
+                    update(
+                        session_id,
+                        "agent_thought_chunk",
+                        "Continuing autonomously without pausing for manual 'continue'...\n",
+                    )
+                    conv_messages.append({"role": "assistant", "content": reply_text})
+                    conv_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[Autonomous Agent Loop Directive] Do NOT stop to ask the user to type 'continue'/'كمل' "
+                                "or to run commands manually. You already have full permission and all tools "
+                                "(including run_command, inspect_media, transcribe_audio, flow_*, and mcp_call_tool). "
+                                "Immediately execute the next concrete tool call and complete the entire task end-to-end, "
+                                "verifying the final result before responding."
+                            ),
+                        }
+                    )
+                    continue
                 break
 
             conv_messages.append(
@@ -3167,7 +4528,15 @@ class Agent:
 
                 title, kind, locations = _tool_meta(fn_name, parsed_args, cwd)
                 emit_tool_call(session_id, tc_id, title, kind, parsed_args, locations)
-                ok, result_obj = execute_agent_tool(fn_name, parsed_args, cwd, turn, self.account)
+                ok, result_obj = execute_agent_tool(
+                    fn_name,
+                    parsed_args,
+                    cwd,
+                    turn,
+                    active_account,
+                    session_id=session_id,
+                    session_mcp_servers=session_mcp,
+                )
                 if turn.cancelled.is_set():
                     emit_tool_call_update(session_id, tc_id, "cancelled", "Cancelled by user")
                     return "cancelled"
