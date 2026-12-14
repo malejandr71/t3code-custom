@@ -282,6 +282,51 @@ def resolve_connector_name(raw_name: str) -> tuple[str, str] | None:
     return None
 
 
+def unwrap_t3_user_prompt(raw: str) -> str:
+    """Extract the clean user message from T3 Code's system instruction XML wrapper."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"<user_request>\s*(.*?)\s*</user_request>", text, re.S)
+    if m:
+        extracted = m.group(1).strip()
+        if extracted:
+            return extracted
+    cleaned = re.sub(
+        r"<(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>.*?</(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>",
+        "",
+        text,
+        flags=re.S,
+    ).strip()
+    return cleaned or text
+
+
+def detect_connector_hint_from_prompt(prompt_text: str) -> tuple[str, str] | None:
+    """Infer a Google connector from explicit URLs or @mentions in the user's prompt."""
+    low = (prompt_text or "").lower()
+    if any(
+        tok in low
+        for tok in (
+            "drive.google.com",
+            "docs.google.com",
+            "sheets.google.com",
+            "slides.google.com",
+            "mail.google.com",
+            "calendar.google.com",
+            "@google-drive",
+            "@google-workspace",
+            "@gmail",
+            "@google-docs",
+        )
+    ):
+        return ("Google Workspace", "Google Drive / Workspace")
+    if any(tok in low for tok in ("photos.google.com", "@google-photos")):
+        return ("Google Photos", "Google Photos")
+    if any(tok in low for tok in ("youtube.com", "youtu.be", "@youtube")):
+        return ("YouTube", "YouTube")
+    return None
+
+
 def detect_gemini_app_permission(reply_text: str, prompt_text: str = "") -> tuple[str, str] | None:
     """Detect when Gemini Web asks for permission to turn on/connect an app or extension."""
     text = (reply_text or "").strip()
@@ -1703,7 +1748,7 @@ class Agent:
                     text_parts.append(f"[{uri}]\n{res['text']}")
             else:
                 raise RpcError(-32602, "The AGX Gemini Web provider currently accepts text prompts.")
-        prompt = "\n".join(text_parts)
+        prompt = unwrap_t3_user_prompt("\n".join(text_parts))
         if not prompt.strip():
             raise RpcError(-32602, "Enter a text prompt for Gemini Web.")
 
@@ -1894,8 +1939,17 @@ class Agent:
         if stop_reason == "cancelled" or turn.cancelled.is_set():
             return "cancelled"
 
-        # Detect if Gemini Web asked for permission to turn on an app/connector (e.g. Google Drive / Workspace).
+        # Detect if Gemini Web asked for permission to turn on an app/connector (e.g. Google Drive / Workspace),
+        # OR returned a generic error on a Google Drive/Workspace link while the connector is still off.
         perm_request = detect_gemini_app_permission(reply_text, prompt)
+        if perm_request is None and "encountering an error" in reply_text.lower():
+            hint = detect_connector_hint_from_prompt(prompt)
+            if hint is not None:
+                conn_info = list_gemini_connectors(self.account, turn.cancelled)
+                if conn_info.get("ok") and any(
+                    a.lower() == hint[0].lower() for a in (conn_info.get("available") or [])
+                ):
+                    perm_request = hint
         if perm_request is not None and self.client_supports_elicitation:
             connector_name, display_name = perm_request
             approved = self.request_app_permission_in_chat(session_id, connector_name, display_name, turn)

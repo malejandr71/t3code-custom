@@ -694,6 +694,18 @@ def extract_prompt_and_directives(prompt_blocks: Any) -> dict[str, Any]:
                             video_files.append(p)
 
     full_text = "\n".join(texts).strip()
+    # Unwrap T3 Code's <t3_code_instructions>...<user_request>...</user_request> envelope so
+    # Google Flow receives only the user's actual image/video prompt (not 8KB of T3 XML rules).
+    m_req = re.search(r"<user_request>\s*(.*?)\s*</user_request>", full_text, re.S)
+    if m_req and m_req.group(1).strip():
+        full_text = m_req.group(1).strip()
+    else:
+        full_text = re.sub(
+            r"<(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>.*?</(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>",
+            "",
+            full_text,
+            flags=re.S,
+        ).strip()
 
     def _pull_path_directive(prefix: str, text: str) -> tuple[list[str], str]:
         found: list[str] = []
