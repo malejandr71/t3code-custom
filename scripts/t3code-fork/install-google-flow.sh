@@ -30,6 +30,13 @@ fi
 
 "$GFLOW_BIN" telemetry off >/dev/null 2>&1 || true
 
+echo "==> Ensuring Playwright Chromium browser is installed for gflow-cli..."
+if command -v uv >/dev/null 2>&1; then
+  uv tool run --from gflow-cli playwright install chromium || true
+elif command -v playwright >/dev/null 2>&1; then
+  playwright install chromium || true
+fi
+
 PLUGIN_DIR="$T3_BASE/plugins/local/google-flow"
 SKILL_SRC="$PLUGIN_DIR/skills/google-flow-director"
 
@@ -64,5 +71,5 @@ echo "==> Configured Google Flow profiles:"
 "$GFLOW_BIN" auth list || true
 echo ""
 echo "To sign in a Google Flow account:"
-echo "  gflow auth login --profile <name> --browser chrome"
+echo "  gflow auth login --profile <name> --browser auto"
 echo "Or click Sign in directly inside T3 Code → Settings → Providers → Google Flow."

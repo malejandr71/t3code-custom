@@ -65,8 +65,8 @@ TOOLS: list[dict[str, Any]] = [
                 "account": {"type": "string", "description": "Optional Google email to assert during sign-in."},
                 "browser": {
                     "type": "string",
-                    "enum": ["chrome", "auto", "internal"],
-                    "description": "Browser strategy (default 'chrome').",
+                    "enum": ["auto", "chrome", "internal"],
+                    "description": "Browser strategy (default 'auto': uses Chrome if installed, otherwise Playwright Chromium).",
                 },
             },
             "required": ["profile"],
@@ -945,7 +945,7 @@ def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         profile = str(args.get("profile") or "").strip()
         if not profile:
             return {"ok": False, "error": "profile is required."}
-        browser = str(args.get("browser") or "chrome").strip()
+        browser = str(args.get("browser") or "auto").strip()
         cmd = [gflow_bin, "auth", "login", "--profile", profile, "--browser", browser]
         if args.get("account"):
             cmd.extend(["--account", str(args["account"]).strip()])

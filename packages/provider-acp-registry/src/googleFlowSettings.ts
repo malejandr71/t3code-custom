@@ -53,13 +53,13 @@ export const GoogleFlowSettings = makeProviderSettingsSchema(
       }),
     ),
     browser: TrimmedString.pipe(
-      Schema.withDecodingDefault(Effect.succeed("chrome")),
+      Schema.withDecodingDefault(Effect.succeed("auto")),
       Schema.annotateKey({
         title: "Sign-in browser strategy",
         description:
-          "Browser strategy for `gflow auth login`: chrome (recommended), auto, or internal.",
+          "Browser strategy for `gflow auth login`: auto (Chrome if installed, else Playwright Chromium), chrome, or internal.",
         providerSettingsForm: {
-          placeholder: "chrome",
+          placeholder: "auto",
           clearWhenEmpty: "omit",
         },
       }),

@@ -306,7 +306,7 @@ class GoogleFlowAgent:
         self.profile = sanitize_profile(raw_profile)
         self.account_email = os.environ.get("GFLOW_ACP_ACCOUNT", "").strip() or None
         self.label = os.environ.get("GFLOW_ACP_LABEL", "").strip() or f"Google Flow ({self.profile})"
-        self.browser = os.environ.get("GFLOW_ACP_BROWSER", "chrome").strip() or "chrome"
+        self.browser = os.environ.get("GFLOW_ACP_BROWSER", "auto").strip() or "auto"
         self.output_dir_override = os.environ.get("GFLOW_ACP_OUTPUT_DIR", "").strip() or None
         self.lock = threading.Lock()
         self.turns: dict[str, ActiveTurn] = {}
@@ -449,14 +449,14 @@ class GoogleFlowAgent:
                 "authMethods": [
                     {
                         "id": AUTH_METHOD_CHROME,
-                        "name": "Sign in to Google Flow (Chrome)",
-                        "description": f"Opens Chrome to sign in{acct_hint} for profile '{self.profile}' and save the Google Flow session.",
+                        "name": "Sign in to Google Flow (Browser)",
+                        "description": f"Opens a browser window ({self.browser}) to sign in{acct_hint} for profile '{self.profile}' and save the Google Flow session.",
                         "type": "agent",
                     },
                     {
                         "id": AUTH_METHOD_AUTO,
                         "name": "Sign in to Google Flow (Auto browser)",
-                        "description": f"Uses gflow's automatic browser selection to sign in{acct_hint} for profile '{self.profile}'.",
+                        "description": f"Uses gflow's automatic browser selection (Chrome if installed, otherwise Playwright Chromium) to sign in{acct_hint} for profile '{self.profile}'.",
                         "type": "agent",
                     },
                 ],

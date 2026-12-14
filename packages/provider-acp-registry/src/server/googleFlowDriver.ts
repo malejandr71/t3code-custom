@@ -68,7 +68,7 @@ export const GoogleFlowDriver: ProviderDriver<GoogleFlowSettings, GoogleFlowDriv
     const resolvedOutputDir = config.outputDir.trim()
       ? expandHomePath(config.outputDir.trim(), home)
       : "";
-    const resolvedBrowser = config.browser.trim() || "chrome";
+    const resolvedBrowser = config.browser.trim() || "auto";
     const effectiveDisplayName = displayName?.trim() || "Google Flow";
     const effectiveAccentColor = accentColor ?? "#1A73E8";
 
