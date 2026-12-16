@@ -9,7 +9,12 @@ import * as NodeURL from "node:url";
 
 import { describe, it } from "vite-plus/test";
 
-import { hasAuthenticatedStorageState, writeSessionState } from "./browserEngine.ts";
+import {
+  buildExtractLatestAssistantStateScript,
+  hasAuthenticatedStorageState,
+  seedLegacyStorageStateIfNeeded,
+  writeSessionState,
+} from "./browserEngine.ts";
 import { modelsForCapabilities, resolveChatGptWebModelTarget } from "./modelCatalog.ts";
 import {
   buildAgentSystemEnvelope,
@@ -113,6 +118,34 @@ describe("chatgptWeb.toolProtocol", () => {
     NodeAssert.deepEqual(parsed.toolCalls[1]?.arguments, { command: "ls -la" });
   });
 
+  it("parses fenced <t3_tool_call> blocks regardless of markdown fence language tag", () => {
+    const raw = [
+      "Running command now.",
+      "```html",
+      "<t3_tool_call>",
+      '{"name": "bash", "arguments": {"command": "echo hi"}}',
+      "</t3_tool_call>",
+      "```",
+      "```tool",
+      "<t3_tool_call>",
+      '{"name": "read_file", "arguments": {"path": "README.md"}}',
+      "</t3_tool_call>",
+      "```",
+    ].join("\n");
+
+    const parsed = parseAssistantTurnOutput(raw);
+    NodeAssert.equal(parsed.visibleText, "Running command now.");
+    NodeAssert.equal(parsed.toolCalls.length, 2);
+    NodeAssert.equal(parsed.toolCalls[0]?.name, "bash");
+    NodeAssert.equal(parsed.toolCalls[1]?.name, "read_file");
+
+    NodeAssert.equal(extractStreamableProse("Wait...\n```tool\n<t3_tool"), "Wait...\n");
+    NodeAssert.equal(
+      extractStreamableProse("Ok.\n```html\n<t3_tool_call>\n{}\n</t3_tool_call>\n```"),
+      "Ok.\n",
+    );
+  });
+
   it("withholds partial <t3_ prefixes while streaming prose cleanly", () => {
     NodeAssert.equal(extractStreamableProse("Hello world\n<t3_tool"), "Hello world\n");
     NodeAssert.equal(
@@ -151,9 +184,260 @@ describe("chatgptWeb.browserEngine", () => {
         }),
       );
       NodeAssert.equal(hasAuthenticatedStorageState(cookieDir, missingLegacy), true);
+
+      // Expired session_state.json (logged_in: false) overrides stale storage cookies.
+      writeSessionState(cookieDir, { logged_in: false, email: null });
+      NodeAssert.equal(hasAuthenticatedStorageState(cookieDir, missingLegacy), false);
+
+      // Omitting legacyStoragePath never seeds from external app paths.
+      const isolatedDir = NodePath.join(tmpRoot, "isolated");
+      NodeAssert.equal(seedLegacyStorageStateIfNeeded(isolatedDir), false);
     } finally {
       NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("extracts sibling markdown answers from grouped [data-turn-key] and legacy turns", () => {
+    class MiniNode {
+      readonly nodeType: number;
+      private readonly rawText: string | null;
+      parentElement: MiniElement | null = null;
+      constructor(nodeType: number, text: string | null) {
+        this.nodeType = nodeType;
+        this.rawText = text;
+      }
+      get textContent(): string | null {
+        return this.rawText;
+      }
+      compareDocumentPosition(other: MiniNode): number {
+        const order: MiniNode[] = [];
+        let root: MiniElement | null = this as unknown as MiniElement;
+        while (root.parentElement) root = root.parentElement;
+        const walk = (n: MiniNode) => {
+          order.push(n);
+          if (n instanceof MiniElement) {
+            for (const c of n.childNodes) walk(c);
+          }
+        };
+        walk(root);
+        const i1 = order.indexOf(this);
+        const i2 = order.indexOf(other);
+        if (i1 < 0 || i2 < 0 || i1 === i2) return 0;
+        return i1 < i2 ? 4 : 2;
+      }
+    }
+
+    class MiniElement extends MiniNode {
+      readonly tagName: string;
+      readonly attrs: Record<string, string>;
+      readonly childNodes: MiniNode[] = [];
+      readonly isConnected = true;
+      constructor(
+        tagName: string,
+        attrs: Record<string, string> = {},
+        children: Array<MiniNode | string> = [],
+      ) {
+        super(1, null);
+        this.tagName = tagName.toUpperCase();
+        this.attrs = { ...attrs };
+        for (const ch of children) {
+          const node = typeof ch === "string" ? new MiniNode(3, ch) : ch;
+          node.parentElement = this;
+          this.childNodes.push(node);
+        }
+      }
+      get children(): MiniElement[] {
+        return this.childNodes.filter((c): c is MiniElement => c instanceof MiniElement);
+      }
+      get className(): string {
+        return this.attrs.class ?? "";
+      }
+      override get textContent(): string {
+        return this.childNodes.map((c) => c.textContent ?? "").join("");
+      }
+      getAttribute(name: string): string | null {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name]! : null;
+      }
+      hasAttribute(name: string): boolean {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name);
+      }
+      matches(selector: string): boolean {
+        const parts: string[] = [];
+        let depthParen = 0;
+        let depthBracket = 0;
+        let start = 0;
+        for (let i = 0; i < selector.length; i++) {
+          const ch = selector[i];
+          if (ch === "(") depthParen++;
+          else if (ch === ")" && depthParen > 0) depthParen--;
+          else if (ch === "[") depthBracket++;
+          else if (ch === "]" && depthBracket > 0) depthBracket--;
+          else if (ch === "," && depthParen === 0 && depthBracket === 0) {
+            parts.push(selector.slice(start, i).trim());
+            start = i + 1;
+          }
+        }
+        parts.push(selector.slice(start).trim());
+        return parts.some((part) => matchCompound(this, part));
+      }
+      closest(selector: string): MiniElement | null {
+        for (let cur: MiniElement | null = this; cur; cur = cur.parentElement) {
+          if (cur.matches(selector)) return cur;
+        }
+        return null;
+      }
+      querySelectorAll(selector: string): MiniElement[] {
+        const out: MiniElement[] = [];
+        const visit = (el: MiniElement) => {
+          for (const ch of el.children) {
+            if (ch.matches(selector)) out.push(ch);
+            visit(ch);
+          }
+        };
+        visit(this);
+        return out;
+      }
+      querySelector(selector: string): MiniElement | null {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+    }
+
+    const matchSimple = (el: MiniElement, token: string): boolean => {
+      if (!token) return true;
+      if (token.startsWith(".")) {
+        const cls = token.slice(1);
+        return el.className.split(/\s+/).includes(cls);
+      }
+      if (token.startsWith("[")) {
+        const inner = token.slice(1, -1);
+        const eqIdx = inner.indexOf("=");
+        if (eqIdx < 0) return el.hasAttribute(inner);
+        const rawKey = inner.slice(0, eqIdx);
+        const val = inner.slice(eqIdx + 1).replace(/^["']|["']$/g, "");
+        if (rawKey.endsWith("^")) {
+          return (el.getAttribute(rawKey.slice(0, -1)) ?? "").startsWith(val);
+        }
+        if (rawKey.endsWith("*")) {
+          return (el.getAttribute(rawKey.slice(0, -1)) ?? "").includes(val);
+        }
+        return el.getAttribute(rawKey) === val;
+      }
+      return el.tagName.toLowerCase() === token.toLowerCase();
+    };
+
+    const matchCompound = (el: MiniElement, sel: string): boolean => {
+      const notIdx = sel.indexOf(":not(");
+      if (notIdx >= 0) {
+        const before = sel.slice(0, notIdx);
+        const closeIdx = sel.lastIndexOf(")");
+        const neg = sel.slice(notIdx + 5, closeIdx);
+        if (!matchCompound(el, before)) return false;
+        if (neg.endsWith(" *")) {
+          const ancSel = neg.slice(0, -2).trim();
+          if (el.parentElement?.closest(ancSel)) return false;
+        } else if (el.matches(neg)) {
+          return false;
+        }
+        return true;
+      }
+      const hasIdx = sel.indexOf(":has(");
+      if (hasIdx >= 0) {
+        const before = sel.slice(0, hasIdx);
+        const closeIdx = sel.lastIndexOf(")");
+        const inner = sel.slice(hasIdx + 5, closeIdx);
+        if (!matchCompound(el, before)) return false;
+        return el.querySelectorAll(inner).length > 0;
+      }
+      const spaceParts = sel.split(/\s+(?![^[]*\])/).filter(Boolean);
+      if (spaceParts.length > 1) {
+        const last = spaceParts[spaceParts.length - 1]!;
+        if (!matchCompound(el, last)) return false;
+        if (spaceParts[spaceParts.length - 2] === ">") {
+          const parentSel = spaceParts.slice(0, -2).join(" ");
+          return el.parentElement ? matchCompound(el.parentElement, parentSel) : false;
+        }
+        const ancSel = spaceParts.slice(0, -1).join(" ");
+        return Boolean(el.parentElement?.closest(ancSel));
+      }
+      const tokens = sel.match(/(\[[^\]]+\]|\.[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+)/g) ?? [];
+      return tokens.length > 0 && tokens.every((tok) => matchSimple(el, tok));
+    };
+
+    const runScript = (rootEl: MiniElement, prevCount: number) => {
+      const script = buildExtractLatestAssistantStateScript(prevCount);
+      const getStyle = (el: MiniElement) => ({
+        display: el.hasAttribute("data-hidden-style") ? "none" : "block",
+        visibility: "visible",
+        opacity: "1",
+      });
+      const fn = new Function("document", "getComputedStyle", `return ${script}`);
+      return fn(rootEl, getStyle) as {
+        hasAssistantTurn: boolean;
+        text: string;
+        statusText: string;
+        hasCompletionControl: boolean;
+      };
+    };
+
+    // 1. Live grouped [data-turn-key] turn where [data-conversation-role="assistant"] is an empty
+    // leaf sibling of the markdown container inside [data-content-search-unit-key].
+    const groupedDoc = new MiniElement("div", {}, [
+      new MiniElement("div", { "data-turn-key": "turn-1" }, [
+        new MiniElement("div", { "data-user-message-bubble": "true" }, [
+          new MiniElement("div", { "data-conversation-role": "user" }, ["ping"]),
+          new MiniElement("div", { "data-markdown-text-style": "user-message" }, ["ping"]),
+          new MiniElement("div", { class: "turn-action-controls" }, [
+            new MiniElement("button", { type: "button" }, ["Copy user"]),
+          ]),
+        ]),
+        new MiniElement("div", { "data-hidden-style": "true" }, [
+          new MiniElement("span", { "data-chatgpt-agent-turn-start": "true" }),
+          new MiniElement("div", { class: "markdown" }, ["Hidden activity"]),
+        ]),
+        new MiniElement("div", { "data-content-search-unit-key": "unit-1" }, [
+          new MiniElement("div", { "data-conversation-role": "assistant" }),
+          new MiniElement("div", {}, [
+            new MiniElement(
+              "div",
+              { class: "markdown", "data-markdown-text-style": "assistant-message" },
+              [
+                new MiniElement("p", {}, ["PONG"]),
+                new MiniElement("pre", {}, [
+                  new MiniElement("div", { class: "cm-content" }, [
+                    new MiniElement("div", { class: "cm-line" }, ["echo ok"]),
+                  ]),
+                ]),
+              ],
+            ),
+          ]),
+        ]),
+        new MiniElement("div", { class: "turn-action-controls" }, [
+          new MiniElement("button", { "data-testid": "copy-turn-action-button" }, ["Copy"]),
+        ]),
+      ]),
+    ]);
+
+    const groupedResult = runScript(groupedDoc, 0);
+    NodeAssert.equal(groupedResult.hasAssistantTurn, true);
+    NodeAssert.equal(groupedResult.hasCompletionControl, true);
+    NodeAssert.ok(groupedResult.text.includes("PONG"));
+    NodeAssert.ok(groupedResult.text.includes("echo ok"));
+    NodeAssert.ok(!groupedResult.text.includes("Hidden activity"));
+    NodeAssert.ok(!groupedResult.text.includes("ping"));
+
+    // 2. Legacy article turn fixture.
+    const legacyDoc = new MiniElement("div", {}, [
+      new MiniElement("article", { "data-testid": "conversation-turn-2" }, [
+        new MiniElement("div", { "data-message-author-role": "assistant" }, [
+          new MiniElement("div", { class: "markdown" }, [
+            new MiniElement("p", {}, ["Legacy reply"]),
+          ]),
+        ]),
+      ]),
+    ]);
+    const legacyResult = runScript(legacyDoc, 0);
+    NodeAssert.equal(legacyResult.hasAssistantTurn, true);
+    NodeAssert.equal(legacyResult.text, "Legacy reply");
   });
 });
 
@@ -278,6 +562,25 @@ describe("chatgptWeb.acpServer", () => {
         setEffort.result as { configOptions?: Array<{ id: string; currentValue: string }> }
       ).configOptions;
       NodeAssert.equal(setEffortOpts?.find((c) => c.id === "thought_level")?.currentValue, "xhigh");
+
+      const legacyInstant = await client.call("session/set_config_option", {
+        sessionId: sessResult.sessionId,
+        configId: "model",
+        value: "chatgpt-web/gpt-6.2-sol-instant",
+      });
+      const legacyInstantOpts = (
+        legacyInstant.result as { configOptions?: Array<{ id: string; currentValue: string }> }
+      ).configOptions;
+      NodeAssert.equal(
+        legacyInstantOpts?.find((c) => c.id === "model")?.currentValue,
+        "chatgpt-web/gpt-6.2-instant",
+      );
+
+      await client.call("session/set_config_option", {
+        sessionId: sessResult.sessionId,
+        configId: "model",
+        value: "chatgpt-web/gpt-6-sol",
+      });
 
       // Restart ACP worker and verify session/load + session/resume restore persisted settings
       // AND gracefully bind unknown/legacy thread IDs without failing session open.

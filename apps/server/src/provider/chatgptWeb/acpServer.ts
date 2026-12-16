@@ -6,13 +6,13 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
 import {
+  CHATGPT_ORIGIN,
   ChatGptAuthRequiredError,
   ChatGptTurnCancelledError,
   ChatGptWebBrowserEngine,
   expandHome,
   hasAuthenticatedStorageState,
   readSessionState,
-  seedLegacyStorageStateIfNeeded,
 } from "./browserEngine.ts";
 import {
   BUILTIN_CHATGPT_WEB_MODELS,
@@ -31,6 +31,17 @@ import {
 const AUTH_METHOD_SIGNIN = "chatgpt-browser-signin";
 const AUTH_METHOD_FRESH = "chatgpt-browser-fresh";
 const MAX_TOOL_ROUNDS = 25;
+
+const LEGACY_CHATGPT_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  "chatgpt-web/gpt-6.2-sol-instant": "chatgpt-web/gpt-6.2-instant",
+  "chatgpt-web/gpt-6-sol-instant": "chatgpt-web/gpt-6-instant",
+  "chatgpt-web/gpt-5.6-sol-instant": "chatgpt-web/gpt-5.6-instant",
+};
+
+export function normalizeChatGptModelSlug(raw: string): string {
+  const trimmed = raw.trim();
+  return LEGACY_CHATGPT_MODEL_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+}
 
 type AgentMode = "auto" | "ask" | "plan" | "chat";
 
@@ -379,7 +390,6 @@ export async function runChatGptWebAcpServer(): Promise<void> {
     }
 
     const ensureAuthenticated = (): void => {
-      seedLegacyStorageStateIfNeeded(profileDir);
       if (!hasAuthenticatedStorageState(profileDir)) {
         throw new RpcError(
           -32000,
@@ -478,9 +488,12 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       } else {
         const persisted = readPersistedSession(profileDir, sessionId);
         const resolvedCwd = requestedCwd ?? persisted?.cwd ?? NodeOS.homedir();
+        const normalizedPersistedModel = persisted
+          ? normalizeChatGptModelSlug(persisted.model)
+          : undefined;
         const resolvedModel =
-          persisted && models.some((m) => m.slug === persisted.model)
-            ? persisted.model
+          normalizedPersistedModel && models.some((m) => m.slug === normalizedPersistedModel)
+            ? normalizedPersistedModel
             : defaultModel;
         const resolvedThought =
           persisted && ["low", "medium", "high", "xhigh", "max"].includes(persisted.thoughtLevel)
@@ -491,8 +504,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
             ? persisted.mode
             : "auto";
         const persistedUrl =
-          persisted?.conversationUrl &&
-          persisted.conversationUrl.startsWith("https://chatgpt.com/c/")
+          persisted?.conversationUrl && persisted.conversationUrl.startsWith(`${CHATGPT_ORIGIN}/c/`)
             ? persisted.conversationUrl
             : undefined;
 
@@ -546,7 +558,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           "Wait for the current ChatGPT Web response before changing models.",
         );
       }
-      const modelId = String(params.modelId ?? params.model ?? "").trim();
+      const modelId = normalizeChatGptModelSlug(String(params.modelId ?? params.model ?? ""));
       const valid = availableModels().some((m) => m.slug === modelId);
       if (!valid) {
         throw new RpcError(-32602, `Unknown ChatGPT Web model '${modelId}'.`);
@@ -582,9 +594,10 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       const configId = String(params.configId ?? "");
       const value = String(params.value ?? "").trim();
       if (configId === "model") {
-        const valid = availableModels().some((m) => m.slug === value);
+        const normalizedValue = normalizeChatGptModelSlug(value);
+        const valid = availableModels().some((m) => m.slug === normalizedValue);
         if (!valid) throw new RpcError(-32602, `Unknown ChatGPT Web model '${value}'.`);
-        session.model = value;
+        session.model = normalizedValue;
       } else if (configId === "thought_level") {
         if (!["low", "medium", "high", "xhigh", "max"].includes(value)) {
           throw new RpcError(-32602, `Unknown reasoning effort '${value}'.`);
@@ -713,7 +726,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
 
         // Mark conversation established and persist conversation URL for seamless resume across restarts.
         session.hasStartedConversation = true;
-        if (result.conversationUrl.startsWith("https://chatgpt.com/c/")) {
+        if (result.conversationUrl.startsWith(`${CHATGPT_ORIGIN}/c/`)) {
           session.conversationUrl = result.conversationUrl;
         }
         writePersistedSession(profileDir, session);

@@ -16,11 +16,13 @@ const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
   requirePlaywright("playwright-core") as typeof import("playwright-core");
 
-export const CHATGPT_ORIGIN = "https://chatgpt.com";
+export const CHATGPT_ORIGIN =
+  process.env.CHATGPT_WEB_ORIGIN?.trim().replace(/\/+$/, "") || "https://chatgpt.com";
 const CHATGPT_HOME_URL = `${CHATGPT_ORIGIN}/`;
 const DEFAULT_IDLE_CLOSE_MS = 10 * 60 * 1_000;
 
 const COMPOSER_SELECTOR = [
+  'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]',
   '[data-testid="prompt-textarea"]',
   "#prompt-textarea",
   'form[data-chatgpt-composer] [contenteditable="true"]',
@@ -44,10 +46,39 @@ const EFFORT_MENU_SELECTOR = [
 ].join(", ");
 
 const SLIDER_SELECTOR = "[data-model-reasoning-effort-slider], [data-model-picker-power-slider]";
-const STOP_BUTTON_SELECTOR =
-  'button[data-testid="stop-button"], button[aria-label*="Stop generating" i], button[aria-label*="Stop streaming" i]';
-const SEND_BUTTON_SELECTOR =
-  'button[data-testid="send-button"], button[aria-label*="Send prompt" i]';
+const PRIMARY_STOP_ICON_PATH =
+  "M4.5 5.75C4.5 5.05964 5.05964 4.5 5.75 4.5H14.25C14.9404 4.5 15.5 5.05964 15.5 5.75V14.25C15.5 14.9404 14.9404 15.5 14.25 15.5H5.75C5.05964 15.5 4.5 14.9404 4.5 14.25V5.75Z";
+const STOP_BUTTON_SELECTOR = [
+  'button[data-testid="stop-button"]',
+  `form[data-chatgpt-composer] button[type="button"].size-token-button-composer:has(svg.icon-primary-action > path[d="${PRIMARY_STOP_ICON_PATH}"])`,
+  'button[aria-label*="Stop generating" i]',
+  'button[aria-label*="Stop streaming" i]',
+].join(", ");
+const SEND_BUTTON_SELECTOR = [
+  'form[data-chatgpt-composer] button[type="submit"]',
+  'button[type="submit"][data-testid="send-button"]',
+  'button[data-testid="send-button"]',
+  'button[aria-label*="Send prompt" i]',
+].join(", ");
+
+const ASSISTANT_TURN_SELECTOR = [
+  '[data-testid^="conversation-turn-"][data-turn="assistant"]:not([data-turn-key] *)',
+  '[data-testid^="conversation-turn-"][data-message-author-role="assistant"]:not([data-turn-key] *)',
+  '[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"]):not([data-turn-key] *)',
+  '[data-turn-key]:has([data-conversation-role="assistant"], [data-message-author-role="assistant"], [data-chatgpt-agent-turn-start])',
+].join(", ");
+
+const USER_TURN_SELECTOR = [
+  '[data-testid^="conversation-turn-"][data-turn="user"]:not([data-turn-key] *)',
+  '[data-testid^="conversation-turn-"][data-message-author-role="user"]:not([data-turn-key] *)',
+  '[data-testid^="conversation-turn-"]:has([data-message-author-role="user"]):not([data-turn-key] *)',
+  '[data-turn-key]:has([data-user-message-bubble], [data-conversation-role="user"], [data-message-author-role="user"])',
+].join(", ");
+
+const ANSWER_ROOT_SELECTOR =
+  '.markdown, [data-message-author-role="assistant"] .puik-root.not-markdown > [class*="_DilResponseRoot"], [data-markdown-text-style="assistant-message"]';
+const COMPLETION_CONTROL_SELECTOR =
+  'button[data-testid="copy-turn-action-button"], .turn-action-controls button';
 
 export class ChatGptAuthRequiredError extends Error {
   constructor(message: string) {
@@ -189,15 +220,13 @@ export function seedLegacyStorageStateIfNeeded(
   profileDir: string,
   legacyStoragePath?: string,
 ): boolean {
+  if (!legacyStoragePath) return false;
   const targetStorage = NodePath.join(profileDir, "storage-state.json");
   if (NodeFS.existsSync(targetStorage)) return false;
-  const legacyStorage =
-    legacyStoragePath ??
-    NodePath.join(NodeOS.homedir(), ".codex-chatgpt-web", "browser", "storage-state.json");
-  if (!NodeFS.existsSync(legacyStorage)) return false;
+  if (!NodeFS.existsSync(legacyStoragePath)) return false;
   try {
     NodeFS.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    const raw = NodeFS.readFileSync(legacyStorage, "utf8");
+    const raw = NodeFS.readFileSync(legacyStoragePath, "utf8");
     JSON.parse(raw);
     NodeFS.writeFileSync(targetStorage, raw, { mode: 0o600 });
     return true;
@@ -217,8 +246,12 @@ export function hasAuthenticatedStorageState(
   profileDir: string,
   legacyStoragePath?: string,
 ): boolean {
-  if (readSessionState(profileDir)?.logged_in === true) {
+  const sessionState = readSessionState(profileDir);
+  if (sessionState?.logged_in === true) {
     return true;
+  }
+  if (sessionState?.logged_in === false) {
+    return false;
   }
   seedLegacyStorageStateIfNeeded(profileDir, legacyStoragePath);
   const storagePath = NodePath.join(profileDir, "storage-state.json");
@@ -240,13 +273,20 @@ export function hasAuthenticatedStorageState(
   }
 }
 
-function browserLaunchArgs(): string[] {
-  return [
+function browserLaunchArgs(opts?: { readonly interactive?: boolean }): string[] {
+  const args = [
     "--disable-blink-features=AutomationControlled",
     "--no-default-browser-check",
     "--no-first-run",
     "--disable-features=TranslateUI",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
   ];
+  if (!opts?.interactive && process.env.CHATGPT_WEB_SHOW_WINDOW !== "1") {
+    args.push("--window-position=-32000,-32000");
+  }
+  return args;
 }
 
 function shouldUseHeadless(): boolean {
@@ -329,7 +369,9 @@ async function detectPageGate(page: Page): Promise<"ok" | "challenge" | "login" 
       const style = window.getComputedStyle(el);
       return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
     });
-    return hasVisibleComposer ? "ok" : "loading";
+    if (hasVisibleComposer) return "ok";
+    if (document.querySelector("#pending-home-input")) return "loading";
+    return "loading";
   })(${JSON.stringify(COMPOSER_SELECTOR)})`;
 
   const state = await (
@@ -340,7 +382,7 @@ async function detectPageGate(page: Page): Promise<"ok" | "challenge" | "login" 
 
 async function fetchAuthSessionFromPage(
   page: Page,
-): Promise<{ loggedIn: boolean; email?: string }> {
+): Promise<{ loggedIn: boolean; email?: string; expired?: boolean }> {
   return await page
     .evaluate(async () => {
       try {
@@ -350,9 +392,29 @@ async function fetchAuthSessionFromPage(
           user?: { email?: string };
           accessToken?: string;
         };
-        const email = typeof data?.user?.email === "string" ? data.user.email : undefined;
-        const loggedIn = Boolean(data?.accessToken || email);
-        return { loggedIn, ...(email ? { email } : {}) };
+        const sessionEmail = typeof data?.user?.email === "string" ? data.user.email : undefined;
+        const hasSessionCreds = Boolean(data?.accessToken || sessionEmail);
+        if (!hasSessionCreds) return { loggedIn: false };
+
+        try {
+          const meRes = await fetch("/backend-api/me", {
+            credentials: "include",
+            headers: data?.accessToken ? { authorization: `Bearer ${data.accessToken}` } : {},
+          });
+          if (meRes.status === 401 || meRes.status === 403) {
+            return { loggedIn: false, expired: true };
+          }
+          if (meRes.ok) {
+            const meJson = (await meRes.json().catch(() => null)) as { email?: string } | null;
+            const resolvedEmail =
+              typeof meJson?.email === "string" && meJson.email ? meJson.email : sessionEmail;
+            return { loggedIn: true, ...(resolvedEmail ? { email: resolvedEmail } : {}) };
+          }
+        } catch {
+          // Ignore transient network errors when verifying /backend-api/me.
+        }
+
+        return { loggedIn: true, ...(sessionEmail ? { email: sessionEmail } : {}) };
       } catch {
         return { loggedIn: false };
       }
@@ -371,6 +433,7 @@ export class ChatGptWebBrowserEngine {
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUrl: string | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
+  private hasConfirmedAuth = false;
 
   constructor(options: {
     readonly profileDir: string;
@@ -404,10 +467,13 @@ export class ChatGptWebBrowserEngine {
       this.idleTimer = undefined;
     }
     const ctx = this.context;
+    const persistStorage = this.hasConfirmedAuth;
     this.context = undefined;
     this.page = undefined;
     if (ctx) {
-      await ctx.storageState({ path: this.storageStatePath }).catch(() => {});
+      if (persistStorage) {
+        await ctx.storageState({ path: this.storageStatePath }).catch(() => {});
+      }
       await ctx.close().catch(() => {});
     }
   }
@@ -432,10 +498,19 @@ export class ChatGptWebBrowserEngine {
         ...(launchEnv ? { env: launchEnv } : {}),
         headless: shouldUseHeadless(),
         viewport: { width: 1120, height: 780 },
-        args: browserLaunchArgs(),
+        args: browserLaunchArgs({ interactive: false }),
       });
 
-      if ((!profileExisted || seededFromLegacy) && NodeFS.existsSync(this.storageStatePath)) {
+      const currentCookies = await this.context.cookies(CHATGPT_ORIGIN).catch(() => []);
+      const hasAuthCookie = currentCookies.some(
+        (cookie) =>
+          AUTH_COOKIE_NAMES.has(cookie.name) &&
+          (cookie.domain.includes("chatgpt.com") || cookie.domain.includes("openai.com")),
+      );
+      if (
+        (!profileExisted || seededFromLegacy || !hasAuthCookie) &&
+        NodeFS.existsSync(this.storageStatePath)
+      ) {
         await seedContextCookiesFromStorage(this.context, this.storageStatePath);
       }
 
@@ -486,8 +561,6 @@ export class ChatGptWebBrowserEngine {
     if (opts.fresh) {
       NodeFS.rmSync(this.chromeUserDataDir, { recursive: true, force: true });
       NodeFS.rmSync(this.storageStatePath, { force: true });
-    } else {
-      seedLegacyStorageStateIfNeeded(this.options.profileDir);
     }
 
     NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
@@ -500,7 +573,7 @@ export class ChatGptWebBrowserEngine {
       ...(launchEnv ? { env: launchEnv } : {}),
       headless: false,
       viewport: { width: 1120, height: 820 },
-      args: browserLaunchArgs(),
+      args: browserLaunchArgs({ interactive: true }),
     });
 
     try {
@@ -511,12 +584,15 @@ export class ChatGptWebBrowserEngine {
       await page.goto(CHATGPT_HOME_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
       opts.onProgress?.("Waiting for ChatGPT sign-in in the browser window…");
 
-      const deadline = Date.now() + 5 * 60_000;
+      const deadline = Date.now() + 285_000;
       let authenticatedSession: { loggedIn: boolean; email?: string } = { loggedIn: false };
 
       while (Date.now() < deadline) {
         if (opts.signal?.aborted) {
           throw new ChatGptTurnCancelledError("Sign-in cancelled.");
+        }
+        if (page.isClosed() || loginContext.pages().length === 0) {
+          throw new Error("Browser sign-in window was closed before completing ChatGPT login.");
         }
         const gate = await detectPageGate(page);
         if (gate === "ok") {
@@ -533,6 +609,7 @@ export class ChatGptWebBrowserEngine {
         throw new Error("Timed out waiting for ChatGPT Web sign-in in the browser window.");
       }
 
+      this.hasConfirmedAuth = true;
       await loginContext.storageState({ path: this.storageStatePath });
       const nextState: ChatGptSessionState = {
         logged_in: true,
@@ -593,26 +670,43 @@ export class ChatGptWebBrowserEngine {
     let sawConversationPost = false;
 
     const onRequest = (req: Request) => {
-      if (
-        req.method() === "POST" &&
-        req.url().startsWith(`${CHATGPT_ORIGIN}/backend-api/f/conversation`) &&
-        req.frame() === page.mainFrame()
-      ) {
+      const reqUrl = req.url();
+      const isConversationEndpoint =
+        (reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/f/conversation`) ||
+          reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/conversation`)) &&
+        !reqUrl.includes("/prepare") &&
+        !reqUrl.includes("/init") &&
+        !reqUrl.includes("/gen_title") &&
+        !reqUrl.includes("/textdocs");
+      if (req.method() === "POST" && isConversationEndpoint && req.frame() === page.mainFrame()) {
         sawConversationPost = true;
         activeStreams.add(req);
       }
     };
     const onResponse = (res: Response) => {
       const req = res.request();
-      if (!activeStreams.has(req)) return;
+      const resUrl = res.url();
       const status = res.status();
+      if (
+        (resUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/`) && status === 401) ||
+        (resUrl.startsWith(`${CHATGPT_ORIGIN}/api/auth/session`) &&
+          resUrl.includes("reason=expired_session_request_error"))
+      ) {
+        this.hasConfirmedAuth = false;
+        httpFailure = new ChatGptAuthRequiredError(
+          "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+        );
+        return;
+      }
+      if (!activeStreams.has(req)) return;
       if (status === 403 && res.headers()["cf-mitigated"]?.toLowerCase() === "challenge") {
         httpFailure = new ChatGptAuthRequiredError(
           "ChatGPT blocked the request with a browser verification check. Click Sign in under Settings -> Providers -> ChatGPT Web and complete the check.",
         );
       } else if (status === 401) {
+        this.hasConfirmedAuth = false;
         httpFailure = new ChatGptAuthRequiredError(
-          "ChatGPT session expired (HTTP 401). Click Sign in under Settings -> Providers -> ChatGPT Web.",
+          "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
         );
       } else if (status === 413) {
         httpFailure = new Error("Message exceeded ChatGPT Web input size limit (HTTP 413).");
@@ -631,10 +725,12 @@ export class ChatGptWebBrowserEngine {
 
     try {
       await waitForOperationalPage(page, turn.signal);
+      if (httpFailure) throw httpFailure;
 
       // Persist confirmed authenticated session state opportunistically.
       const session = await fetchAuthSessionFromPage(page);
       if (session.loggedIn) {
+        this.hasConfirmedAuth = true;
         writeSessionState(this.options.profileDir, {
           logged_in: true,
           email: session.email ?? readSessionState(this.options.profileDir)?.email ?? null,
@@ -642,8 +738,16 @@ export class ChatGptWebBrowserEngine {
           updatedAt: new Date().toISOString(),
         });
       } else {
+        this.hasConfirmedAuth = false;
+        writeSessionState(this.options.profileDir, {
+          logged_in: false,
+          email: null,
+          updatedAt: new Date().toISOString(),
+        });
         throw new ChatGptAuthRequiredError(
-          "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+          session.expired
+            ? "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in."
+            : "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
         );
       }
 
@@ -669,7 +773,7 @@ export class ChatGptWebBrowserEngine {
       await triggerSend(page);
 
       // Wait until turn starts generating or our request hits ChatGPT.
-      const startDeadline = Date.now() + 20_000;
+      const startDeadline = Date.now() + 25_000;
       while (Date.now() < startDeadline) {
         if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
         if (httpFailure) throw httpFailure;
@@ -694,7 +798,8 @@ export class ChatGptWebBrowserEngine {
       let lastEmittedText = "";
       let lastObservedText = "";
       let stableTicks = 0;
-      const streamDeadline = Date.now() + 10 * 60_000;
+      const turnStartedAt = Date.now();
+      const streamDeadline = turnStartedAt + 10 * 60_000;
 
       while (Date.now() < streamDeadline) {
         if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
@@ -727,10 +832,22 @@ export class ChatGptWebBrowserEngine {
           .catch(() => false);
         const streamBusy = activeStreams.size > 0;
 
+        if (
+          !sawConversationPost &&
+          !stopping &&
+          !streamBusy &&
+          !state.hasAssistantTurn &&
+          !state.text.trim() &&
+          Date.now() - turnStartedAt > 35_000
+        ) {
+          throw new Error("ChatGPT Web did not start a response after prompt submission.");
+        }
+
         if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
+          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 3;
           if (state.text === lastObservedText) {
             stableTicks += 1;
-            if (stableTicks >= 3) break;
+            if (stableTicks >= requiredTicks) break;
           } else {
             stableTicks = 0;
           }
@@ -749,12 +866,23 @@ export class ChatGptWebBrowserEngine {
         throw new Error("ChatGPT Web returned an empty response.");
       }
 
+      this.hasConfirmedAuth = true;
       await this.context?.storageState({ path: this.storageStatePath }).catch(() => {});
       this.lastUrl = page.url();
       return {
         text: finalText,
         conversationUrl: this.lastUrl,
       };
+    } catch (error) {
+      if (error instanceof ChatGptAuthRequiredError) {
+        this.hasConfirmedAuth = false;
+        writeSessionState(this.options.profileDir, {
+          logged_in: false,
+          email: null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      throw error;
     } finally {
       turn.signal?.removeEventListener("abort", onAbort);
       page.off("request", onRequest);
@@ -767,7 +895,7 @@ export class ChatGptWebBrowserEngine {
 }
 
 async function waitForOperationalPage(page: Page, signal?: AbortSignal): Promise<void> {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new ChatGptTurnCancelledError();
     const gate = await detectPageGate(page);
@@ -785,7 +913,7 @@ async function waitForOperationalPage(page: Page, signal?: AbortSignal): Promise
     await sleep(250);
   }
   throw new ChatGptAuthRequiredError(
-    "ChatGPT composer did not become available within 30s. Try clicking Sign in under Settings -> Providers -> ChatGPT Web.",
+    "ChatGPT composer did not become available within 60s. Try clicking Sign in under Settings -> Providers -> ChatGPT Web.",
   );
 }
 
@@ -803,7 +931,19 @@ async function selectModelAndEffort(
     .filter({ visible: true })
     .first()
     .locator("xpath=ancestor::form[1]");
-  const control = form.locator(EFFORT_CONTROL_SELECTOR).filter({ visible: true }).first();
+  const formControl = form.locator(EFFORT_CONTROL_SELECTOR).filter({ visible: true }).first();
+  const explicitPageControl = page
+    .locator(
+      [
+        'button[data-testid="model-switcher-dropdown-button"][aria-haspopup="menu"]',
+        'button[data-codex-intelligence-trigger="true"][data-composer-navigation-target="reasoning"][aria-haspopup="menu"]',
+        'button[data-composer-navigation-target="reasoning"][data-selected-reasoning-effort][aria-haspopup="menu"]',
+        'button[aria-label*="Select ChatGPT model" i][aria-haspopup="menu"]',
+      ].join(", "),
+    )
+    .filter({ visible: true })
+    .first();
+  const control = (await formControl.count()) > 0 ? formControl : explicitPageControl;
   if ((await control.count()) === 0) {
     return;
   }
@@ -897,7 +1037,10 @@ async function openMenuResilient(page: Page, control: Locator): Promise<void> {
 
 async function selectModelRowInMenu(menu: Locator, target: ChatGptWebModelTarget): Promise<void> {
   const powerToggle = menu
-    .locator('[data-model-picker-view="simple"] [data-model-picker-view-toggle="true"]')
+    .locator(
+      ':scope[data-model-picker-view="simple"] [data-model-picker-view-toggle="true"], [data-model-picker-view="simple"] [data-model-picker-view-toggle="true"]',
+    )
+    .filter({ visible: true })
     .first();
   if ((await powerToggle.count()) > 0 && (await powerToggle.isVisible().catch(() => false))) {
     await powerToggle
@@ -929,7 +1072,12 @@ async function selectModelRowInMenu(menu: Locator, target: ChatGptWebModelTarget
     }
   }
 
-  const olderToggle = menu.locator('[role="menuitem"][aria-expanded="false"]').first();
+  const olderToggle = menu
+    .locator(
+      '[role="menuitem"][aria-expanded="false"]:not([data-model-picker-view-toggle], [data-reasoning-slider])',
+    )
+    .filter({ visible: true })
+    .first();
   if ((await olderToggle.count()) > 0) {
     await olderToggle
       .evaluate((el) => (el as unknown as { click(): void }).click())
@@ -1031,7 +1179,7 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
   await composer.waitFor({ state: "visible", timeout: 10_000 });
   await composer.click({ force: true, timeout: 5_000 }).catch(() => {});
 
-  const pasteScript = `((args) => {
+  const insertScript = `((args) => {
     const candidates = Array.from(document.querySelectorAll(args.sel));
     const target = candidates.find((el) => {
       const rect = el.getBoundingClientRect();
@@ -1039,12 +1187,24 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
       return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
     });
     if (!target) return false;
-    target.focus();
+    if (document.activeElement !== target) target.focus();
     const selection = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(target);
-    selection?.removeAllRanges();
-    selection?.addRange(range);
+    if (selection) {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    const okExec = typeof document.execCommand === "function" && document.execCommand("insertText", false, args.text);
+    if (okExec && (target.textContent ?? "").trim().length > 0) {
+      return true;
+    }
+    if (selection) {
+      const range = document.createRange();
+      range.selectNodeContents(target);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
     const dt = new DataTransfer();
     dt.setData("text/plain", args.text);
     const evt = new ClipboardEvent("paste", {
@@ -1056,11 +1216,11 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
     return (target.textContent ?? "").trim().length > 0;
   })(${JSON.stringify({ sel: COMPOSER_SELECTOR, text: prompt })})`;
 
-  const insertedViaPaste = await (page.evaluate(pasteScript) as Promise<boolean>).catch(
+  const insertedViaScript = await (page.evaluate(insertScript) as Promise<boolean>).catch(
     () => false,
   );
 
-  if (!insertedViaPaste) {
+  if (!insertedViaScript) {
     await composer.fill(prompt).catch(async () => {
       await page.keyboard.insertText(prompt);
     });
@@ -1080,10 +1240,10 @@ async function triggerSend(page: Page): Promise<void> {
 }
 
 async function readTurnCounts(page: Page): Promise<{ user: number; assistant: number }> {
-  const script = `(() => ({
-    user: document.querySelectorAll('[data-message-author-role="user"], [data-conversation-role="user"]').length,
-    assistant: document.querySelectorAll('[data-message-author-role="assistant"], [data-conversation-role="assistant"]').length,
-  }))()`;
+  const script = `((selectors) => ({
+    user: document.querySelectorAll(selectors.user).length,
+    assistant: document.querySelectorAll(selectors.assistant).length,
+  }))(${JSON.stringify({ user: USER_TURN_SELECTOR, assistant: ASSISTANT_TURN_SELECTOR })})`;
   return await (page.evaluate(script) as Promise<{ user: number; assistant: number }>).catch(
     () => ({
       user: 0,
@@ -1130,38 +1290,129 @@ async function checkInlineAlertError(page: Page): Promise<void> {
   }
 }
 
-async function extractLatestAssistantState(
-  page: Page,
-  previousAssistantCount: number,
-): Promise<{ hasAssistantTurn: boolean; text: string; statusText: string }> {
-  const script = `((prevCount) => {
-    const nodes = Array.from(
-      document.querySelectorAll('[data-message-author-role="assistant"], [data-conversation-role="assistant"]')
-    );
-    if (nodes.length <= prevCount) {
-      return { hasAssistantTurn: false, text: "", statusText: "" };
+export function buildExtractLatestAssistantStateScript(previousAssistantCount: number): string {
+  const args = {
+    prevCount: previousAssistantCount,
+    turnSelector: ASSISTANT_TURN_SELECTOR,
+    answerRootSelector: ANSWER_ROOT_SELECTOR,
+    completionSelector: COMPLETION_CONTROL_SELECTOR,
+  };
+  return `((cfg) => {
+    const turns = Array.from(document.querySelectorAll(cfg.turnSelector));
+    if (turns.length <= cfg.prevCount) {
+      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false };
     }
-    const latest = nodes[nodes.length - 1];
-    const turnContainer = latest.closest('[data-testid^="conversation-turn-"]') ?? latest.parentElement ?? latest;
-    const statusNode = turnContainer.querySelector('[data-testid*="reasoning"], .result-thinking');
+    const root = turns[turns.length - 1];
+    const isRendered = (el) => {
+      if (!el || el.isConnected === false) return false;
+      for (let node = el; node; node = node.parentElement) {
+        if (typeof node.hasAttribute === "function" && node.hasAttribute("hidden")) return false;
+        if (typeof getComputedStyle === "function") {
+          const style = getComputedStyle(node);
+          if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
+    const activityContainers = Array.from(root.querySelectorAll("[data-chatgpt-agent-turn-start]"))
+      .map((marker) => marker.parentElement)
+      .filter(Boolean);
+
+    const streamingStatusContainers = Array.from(
+      root.querySelectorAll("[data-streaming-response-status]"),
+    ).filter(isRendered);
+    const firstStatusContainer = streamingStatusContainers[0];
+
+    const statusNode = root.querySelector('[data-testid*="reasoning"], .result-thinking, [data-streaming-response-status]');
     const statusText = (statusNode?.textContent ?? "").replace(/\\s+/g, " ").trim();
-    const mdRoot = latest.querySelector(".markdown") ?? latest;
+
+    const isGrouped = root.hasAttribute("data-turn-key");
+    const allRoots = Array.from(root.querySelectorAll(cfg.answerRootSelector)).filter((candidate) => {
+      if (candidate.parentElement?.closest?.(cfg.answerRootSelector)) return false;
+      if (!isRendered(candidate)) return false;
+      if (isGrouped || candidate.hasAttribute("data-markdown-text-style")) {
+        const unit = candidate.closest("[data-content-search-unit-key]");
+        if (unit) {
+          const hasAssistantChild = Array.from(unit.children).some(
+            (child) =>
+              child.getAttribute("data-conversation-role") === "assistant" ||
+              child.getAttribute("data-message-author-role") === "assistant",
+          );
+          if (!hasAssistantChild) return false;
+        } else {
+          if (activityContainers.some((container) => container.contains(candidate))) return false;
+          if (
+            candidate.closest(
+              '[data-user-message-bubble], [data-conversation-role="user"], [data-message-author-role="user"]',
+            )
+          ) {
+            return false;
+          }
+          const inAssistant =
+            candidate.getAttribute("data-markdown-text-style") === "assistant-message" ||
+            Boolean(
+              candidate.closest(
+                '[data-conversation-role="assistant"], [data-message-author-role="assistant"]',
+              ),
+            );
+          if (!inAssistant) return false;
+        }
+      } else if (
+        candidate.closest(
+          '[data-user-message-bubble], [data-conversation-role="user"], [data-message-author-role="user"]',
+        )
+      ) {
+        return false;
+      }
+
+      if (candidate.closest('[data-streaming-response-status], [data-testid^="cot-v5"]')) {
+        return false;
+      }
+      if (
+        firstStatusContainer &&
+        typeof candidate.compareDocumentPosition === "function" &&
+        Boolean(candidate.compareDocumentPosition(firstStatusContainer) & 4)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
     const serializeNode = (node) => {
-      if (node.nodeType === Node.TEXT_NODE) {
+      if (!node) return "";
+      if (node.nodeType === 3) {
         return node.textContent ?? "";
       }
-      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      if (node.nodeType !== 1) return "";
       const el = node;
-      const tag = el.tagName.toLowerCase();
-      if (tag === "button" || tag === "svg" || el.getAttribute("aria-hidden") === "true") {
+      const tag = (el.tagName || "").toLowerCase();
+      if (
+        tag === "button" ||
+        tag === "svg" ||
+        el.getAttribute("aria-hidden") === "true" ||
+        el.hasAttribute("hidden")
+      ) {
         return "";
       }
       if (tag === "pre") {
+        const cmContent = el.querySelector(".cm-content");
         const codeEl = el.querySelector("code");
-        const rawCode = codeEl ? codeEl.textContent ?? "" : el.textContent ?? "";
+        let rawCode = "";
+        if (cmContent) {
+          const lines = Array.from(cmContent.querySelectorAll(".cm-line"));
+          rawCode = lines.length > 0 ? lines.map((l) => l.textContent ?? "").join("\\n") : cmContent.textContent ?? "";
+        } else if (codeEl) {
+          rawCode = codeEl.textContent ?? "";
+        } else {
+          let buf = "";
+          for (const ch of el.childNodes) buf += serializeNode(ch);
+          rawCode = buf;
+        }
         const langMatch = codeEl?.className?.match(/language-([a-zA-Z0-9_+-]+)/);
-        const lang = langMatch?.[1] ?? "";
+        const lang = langMatch?.[1] ?? el.getAttribute("data-language") ?? "";
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (tag === "code") {
@@ -1172,27 +1423,65 @@ async function extractLatestAssistantState(
       for (const child of el.childNodes) {
         inner += serializeNode(child);
       }
-      if (tag === "p" || tag === "div" || tag === "li" || /^h[1-6]$/.test(tag)) {
+      if (tag === "p" || tag === "div" || tag === "li" || tag === "blockquote" || tag === "tr" || /^h[1-6]$/.test(tag)) {
         return inner + "\\n";
       }
       return inner;
     };
 
-    const raw = serializeNode(mdRoot).replace(/\\n{3,}/g, "\\n\\n").trim();
+    const parts = allRoots
+      .map((mdRoot) => serializeNode(mdRoot).replace(/\\n{3,}/g, "\\n\\n").trim())
+      .filter(Boolean);
+    const raw = parts.join("\\n\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+
+    const lastAnswerRoot = allRoots[allRoots.length - 1];
+    const hasCompletionControl = Array.from(root.querySelectorAll(cfg.completionSelector)).some((btn) => {
+      if (!isRendered(btn)) return false;
+      if (
+        btn.closest(
+          '[data-user-message-bubble], [data-conversation-role="user"], [data-message-author-role="user"]',
+        )
+      ) {
+        return false;
+      }
+      if (lastAnswerRoot && typeof lastAnswerRoot.compareDocumentPosition === "function") {
+        return Boolean(lastAnswerRoot.compareDocumentPosition(btn) & 4);
+      }
+      return true;
+    });
+
     return {
       hasAssistantTurn: true,
       text: raw,
       statusText,
+      hasCompletionControl,
     };
-  })(${JSON.stringify(previousAssistantCount)})`;
+  })(${JSON.stringify(args)})`;
+}
 
+async function extractLatestAssistantState(
+  page: Page,
+  previousAssistantCount: number,
+): Promise<{
+  hasAssistantTurn: boolean;
+  text: string;
+  statusText: string;
+  hasCompletionControl: boolean;
+}> {
+  const script = buildExtractLatestAssistantStateScript(previousAssistantCount);
   return await (
     page.evaluate(script) as Promise<{
       hasAssistantTurn: boolean;
       text: string;
       statusText: string;
+      hasCompletionControl: boolean;
     }>
-  ).catch(() => ({ hasAssistantTurn: false, text: "", statusText: "" }));
+  ).catch(() => ({
+    hasAssistantTurn: false,
+    text: "",
+    statusText: "",
+    hasCompletionControl: false,
+  }));
 }
 
 function sleep(ms: number): Promise<void> {

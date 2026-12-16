@@ -179,66 +179,82 @@ export const ChatGptWebDriver: ProviderDriver<ChatGptWebSettings, ChatGptWebDriv
     );
 
     const stateFilePath = path.join(resolvedProfileDir, "session_state.json");
-    const readSignedInEmail = fs.readFileString(stateFilePath).pipe(
-      Effect.map((content) => {
-        const parsed = decodeSessionStateEmail(content);
-        if (parsed._tag !== "Some" || !parsed.value.logged_in) return undefined;
-        const email = parsed.value.email?.trim();
-        return email && email.length > 0 ? email : undefined;
-      }),
+    const readSessionMeta = fs.readFileString(stateFilePath).pipe(
+      Effect.map(
+        (content): { readonly loggedIn?: boolean; readonly email?: string } | undefined => {
+          const parsed = decodeSessionStateEmail(content);
+          if (parsed._tag !== "Some") return undefined;
+          const email = parsed.value.email?.trim();
+          return {
+            ...(typeof parsed.value.logged_in === "boolean"
+              ? { loggedIn: parsed.value.logged_in }
+              : {}),
+            ...(parsed.value.logged_in && email && email.length > 0 ? { email } : {}),
+          };
+        },
+      ),
       Effect.orElseSucceed(() => undefined),
     );
 
     const stampSnapshot = (
       provider: ServerProvider,
-      email: string | undefined,
-    ): ServerProvider => ({
-      ...provider,
-      driver: CHATGPT_WEB_DRIVER_KIND,
-      displayName: effectiveDisplayName,
-      accentColor: effectiveAccentColor,
-      continuation: {
-        ...provider.continuation,
-        groupKey: continuationIdentity.continuationKey,
-      },
-      auth: {
-        ...provider.auth,
-        ...(provider.auth.status === "authenticated" ||
-        ((provider.status === "ready" || email !== undefined) &&
-          provider.auth.status !== "unauthenticated")
+      sessionMeta: { readonly loggedIn?: boolean; readonly email?: string } | undefined,
+    ): ServerProvider => {
+      const email = sessionMeta?.email;
+      const markAuthenticated =
+        provider.auth.status === "authenticated" ||
+        (sessionMeta?.loggedIn !== false &&
+          (provider.status === "ready" || sessionMeta?.loggedIn === true) &&
+          provider.auth.status !== "unauthenticated");
+      return {
+        ...provider,
+        driver: CHATGPT_WEB_DRIVER_KIND,
+        displayName: effectiveDisplayName,
+        accentColor: effectiveAccentColor,
+        continuation: {
+          ...provider.continuation,
+          groupKey: continuationIdentity.continuationKey,
+        },
+        auth: {
+          ...provider.auth,
+          ...(markAuthenticated
+            ? {
+                status: "authenticated" as const,
+                ...(email ? { email } : {}),
+                label: "ChatGPT Web",
+              }
+            : {}),
+        },
+        ...(provider.setup
           ? {
-              status: "authenticated" as const,
-              ...(email ? { email } : {}),
-              label: "ChatGPT Web",
+              setup: {
+                ...provider.setup,
+                documentationUrl: "https://chatgpt.com",
+              },
             }
           : {}),
-      },
-      ...(provider.setup
-        ? {
-            setup: {
-              ...provider.setup,
-              documentationUrl: "https://chatgpt.com",
-            },
-          }
-        : {}),
-    });
+      };
+    };
 
     const snapshot = {
       ...inner.snapshot,
       getSnapshot: Effect.gen(function* () {
-        const [provider, email] = yield* Effect.all([
+        const [provider, sessionMeta] = yield* Effect.all([
           inner.snapshot.getSnapshot,
-          readSignedInEmail,
+          readSessionMeta,
         ]);
-        return stampSnapshot(provider, email);
+        return stampSnapshot(provider, sessionMeta);
       }),
       refresh: Effect.gen(function* () {
-        const [provider, email] = yield* Effect.all([inner.snapshot.refresh, readSignedInEmail]);
-        return stampSnapshot(provider, email);
+        const [provider, sessionMeta] = yield* Effect.all([
+          inner.snapshot.refresh,
+          readSessionMeta,
+        ]);
+        return stampSnapshot(provider, sessionMeta);
       }),
       streamChanges: inner.snapshot.streamChanges.pipe(
         Stream.mapEffect((provider) =>
-          readSignedInEmail.pipe(Effect.map((email) => stampSnapshot(provider, email))),
+          readSessionMeta.pipe(Effect.map((sessionMeta) => stampSnapshot(provider, sessionMeta))),
         ),
       ),
     };
