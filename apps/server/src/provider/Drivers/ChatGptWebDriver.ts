@@ -1,7 +1,10 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- spawns detached launcher daemon when configured and stopped.
 import * as NodeChildProcess from "node:child_process";
 
-import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
+import {
+  resolveProviderProbeTimeoutMs,
+  spawnAndCollect,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import {
   ChatGptWebSettings,
   CodexSettings,
@@ -15,10 +18,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientResponse } from "effect/http";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import type * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
@@ -27,7 +29,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { createCodexAdapter } from "../../orchestration-v2/Adapters/CodexAdapter.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import {
-  checkCodexProviderStatus,
+  codexPlanLabel,
   makeCodexSkillsProbe,
   makePendingCodexProvider,
 } from "../CodexProvider.ts";
@@ -86,6 +88,167 @@ const BridgeHealthzResponse = Schema.Struct({
   accepting_turns: Schema.optional(Schema.Boolean),
 });
 const decodeBridgeHealthz = Schema.decodeUnknownOption(BridgeHealthzResponse);
+
+const BridgeOpenAiModelEntry = Schema.Struct({
+  id: Schema.String,
+  display_name: Schema.optional(Schema.String),
+  default_reasoning_level: Schema.optional(Schema.String),
+  supported_reasoning_levels: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        effort: Schema.String,
+        description: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
+});
+
+const BridgeModelsResponse = Schema.Struct({
+  data: Schema.optional(Schema.Array(BridgeOpenAiModelEntry)),
+  models: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        slug: Schema.String,
+        display_name: Schema.optional(Schema.String),
+        visibility: Schema.optional(Schema.String),
+        supported_in_api: Schema.optional(Schema.Boolean),
+        default_reasoning_level: Schema.optional(Schema.String),
+        supported_reasoning_levels: Schema.optional(
+          Schema.Array(
+            Schema.Struct({
+              effort: Schema.String,
+              description: Schema.optional(Schema.String),
+            }),
+          ),
+        ),
+      }),
+    ),
+  ),
+});
+const decodeBridgeModelsResponse = Schema.decodeUnknownOption(BridgeModelsResponse);
+
+export interface ParsedChatGptWebAuth {
+  readonly authenticated: boolean;
+  readonly authType?: string | undefined;
+  readonly email?: string | undefined;
+  readonly planLabel?: string | undefined;
+}
+
+function decodeJwtPayloadObject(token: string): Record<string, unknown> | undefined {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  try {
+    const normalized = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=");
+    const parsed: unknown = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseChatGptWebAuthJson(raw: string): ParsedChatGptWebAuth {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { authenticated: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { authenticated: false };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const apiKey = typeof obj.OPENAI_API_KEY === "string" ? obj.OPENAI_API_KEY.trim() : "";
+  if (apiKey.length > 0) {
+    return { authenticated: true, authType: "apiKey", planLabel: "API Key" };
+  }
+  const tokens =
+    obj.tokens && typeof obj.tokens === "object" && !Array.isArray(obj.tokens)
+      ? (obj.tokens as Record<string, unknown>)
+      : undefined;
+  const idToken = typeof tokens?.id_token === "string" ? tokens.id_token.trim() : "";
+  const accessToken = typeof tokens?.access_token === "string" ? tokens.access_token.trim() : "";
+  if (!idToken && !accessToken) {
+    return { authenticated: false };
+  }
+  const claims =
+    (idToken ? decodeJwtPayloadObject(idToken) : undefined) ??
+    (accessToken ? decodeJwtPayloadObject(accessToken) : undefined);
+  const email =
+    typeof claims?.email === "string" && claims.email.trim().length > 0
+      ? claims.email.trim()
+      : undefined;
+  const openAiAuth =
+    claims?.["https://api.openai.com/auth"] &&
+    typeof claims["https://api.openai.com/auth"] === "object" &&
+    !Array.isArray(claims["https://api.openai.com/auth"])
+      ? (claims["https://api.openai.com/auth"] as Record<string, unknown>)
+      : undefined;
+  const rawPlanType =
+    typeof openAiAuth?.chatgpt_plan_type === "string"
+      ? openAiAuth.chatgpt_plan_type
+      : typeof claims?.chatgpt_plan_type === "string"
+        ? claims.chatgpt_plan_type
+        : undefined;
+  return {
+    authenticated: true,
+    authType: typeof obj.auth_mode === "string" && obj.auth_mode.trim() ? obj.auth_mode.trim() : "chatgpt",
+    email,
+    planLabel: codexPlanLabel(rawPlanType) ?? "ChatGPT Web",
+  };
+}
+
+export function parseBridgeModelsPayload(payload: unknown): ReadonlyArray<ServerProviderModel> {
+  const decoded = decodeBridgeModelsResponse(payload);
+  if (Option.isNone(decoded)) return [];
+  const rawEntries =
+    decoded.value.models && decoded.value.models.length > 0
+      ? decoded.value.models
+          .filter(
+            (entry) =>
+              entry.slug.startsWith(WEB_MODEL_PREFIX) &&
+              entry.visibility !== "hide" &&
+              entry.supported_in_api !== false,
+          )
+          .map((entry) => ({
+            slug: entry.slug,
+            displayName: entry.display_name,
+            efforts: (entry.supported_reasoning_levels ?? []).map((level) => level.effort),
+            defaultEffort: entry.default_reasoning_level,
+          }))
+      : (decoded.value.data ?? [])
+          .filter((entry) => entry.id.startsWith(WEB_MODEL_PREFIX))
+          .map((entry) => ({
+            slug: entry.id,
+            displayName: entry.display_name,
+            efforts: (entry.supported_reasoning_levels ?? []).map((level) => level.effort),
+            defaultEffort: entry.default_reasoning_level,
+          }));
+  if (rawEntries.length === 0) return [];
+  const hasPreferredDefault = rawEntries.some((entry) => entry.slug === DEFAULT_WEB_MODEL_SLUG);
+  return rawEntries.map((entry, index): ServerProviderModel => {
+    const isDefault = hasPreferredDefault
+      ? entry.slug === DEFAULT_WEB_MODEL_SLUG
+      : index === 0;
+    const fallbackMatch = FALLBACK_CHATGPT_WEB_MODELS.find((model) => model.slug === entry.slug);
+    return {
+      slug: entry.slug,
+      name:
+        entry.displayName?.trim() ||
+        fallbackMatch?.name ||
+        entry.slug.slice(WEB_MODEL_PREFIX.length),
+      isCustom: false,
+      ...(isDefault ? { isDefault: true } : {}),
+      capabilities:
+        entry.efforts.length > 0
+          ? makeReasoningCapabilities(entry.efforts, entry.defaultEffort)
+          : (fallbackMatch?.capabilities ??
+            makeReasoningCapabilities(["low", "medium", "high", "xhigh"], "high")),
+    };
+  });
+}
 
 const CachedModelEntry = Schema.Struct({
   slug: Schema.String,
@@ -262,6 +425,81 @@ function readCachedWebModels(
     Effect.map(parseCachedWebModels),
     Effect.orElseSucceed((): ReadonlyArray<ServerProviderModel> => []),
   );
+}
+
+function readChatGptWebAuth(
+  fileSystem: FileSystem.FileSystem,
+  pathService: Path.Path,
+  homePath: string,
+): Effect.Effect<ParsedChatGptWebAuth> {
+  return fileSystem.readFileString(pathService.join(homePath, "auth.json")).pipe(
+    Effect.map(parseChatGptWebAuthJson),
+    Effect.orElseSucceed((): ParsedChatGptWebAuth => ({ authenticated: false })),
+  );
+}
+
+function fetchBridgeWebModels(
+  httpClient: HttpClient.HttpClient,
+  bridgePort: number,
+): Effect.Effect<ReadonlyArray<ServerProviderModel>> {
+  return httpClient.get(`http://127.0.0.1:${bridgePort}/v1/models`).pipe(
+    Effect.flatMap(HttpClientResponse.filterStatusOk),
+    Effect.flatMap((res) => res.json),
+    Effect.scoped,
+    Effect.timeoutOption("2.5 seconds"),
+    Effect.map((opt) => (Option.isSome(opt) ? parseBridgeModelsPayload(opt.value) : [])),
+    Effect.orElseSucceed((): ReadonlyArray<ServerProviderModel> => []),
+  );
+}
+
+function extractVersionFromCodexOutput(text: string): string | undefined {
+  const match = text.match(/(\d+\.\d+\.\d+(?:[-+][^\s]+)?)/);
+  return match?.[1];
+}
+
+function probeCodexBinaryFast(input: {
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly binaryPath: string;
+  readonly environment: Record<string, string | undefined>;
+}): Effect.Effect<{ readonly installed: boolean; readonly version: string | undefined }> {
+  return Effect.gen(function* () {
+    const pathVersionMatch = input.binaryPath.match(/tools\/codex\/(\d+\.\d+\.\d+[^/\\]*)/);
+    const pathVersion = pathVersionMatch?.[1];
+    const hasSeparator = input.binaryPath.includes("/") || input.binaryPath.includes("\\");
+    if (hasSeparator) {
+      const exists = yield* input.fileSystem
+        .exists(input.binaryPath)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (!exists) {
+        return { installed: false, version: undefined };
+      }
+      if (pathVersion) {
+        return { installed: true, version: pathVersion };
+      }
+    }
+    const result = yield* spawnAndCollect(
+      input.binaryPath,
+      ChildProcess.make(input.binaryPath, ["--version"], {
+        env: input.environment,
+        stdin: "ignore",
+      }),
+    ).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, input.spawner),
+      Effect.timeoutOption(Duration.seconds(3)),
+      Effect.option,
+    );
+    if (Option.isSome(result) && Option.isSome(result.value) && result.value.value.code === 0) {
+      return {
+        installed: true,
+        version:
+          extractVersionFromCodexOutput(result.value.value.stdout) ??
+          extractVersionFromCodexOutput(result.value.value.stderr) ??
+          pathVersion,
+      };
+    }
+    return { installed: hasSeparator, version: pathVersion };
+  });
 }
 
 interface BridgeProbeResult {
@@ -507,7 +745,6 @@ export const ChatGptWebDriver: ProviderDriver<
       return requestedBinary;
     });
 
-    const providerScope = yield* Effect.scope;
     const bridgePort = Number.parseInt(config.bridgePort.trim(), 10) || DEFAULT_BRIDGE_PORT;
     const effectiveConfig: CodexSettings = decodeCodexSettings({
       enabled,
@@ -561,6 +798,9 @@ export const ChatGptWebDriver: ProviderDriver<
 
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
+    // Never invoke Codex app-server `account/read` for ChatGPT Web status checks: the local
+    // bridge + local auth.json + models_cache.json give instant ground truth and avoid 15s
+    // `workspace routing discovery timed out` failures against remote chatgpt.com.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
       Effect.andThen(
         Effect.gen(function* () {
@@ -579,58 +819,90 @@ export const ChatGptWebDriver: ProviderDriver<
             }
           }
 
-          const [draft, catalog, cachedModels] = yield* Effect.all(
-            [
-              checkCodexProviderStatus(effectiveConfig, undefined, processEnv).pipe(
-                Effect.provideService(Scope.Scope, providerScope),
-              ),
-              currentCatalog,
-              readCachedWebModels(fileSystem, pathService, homePath),
-            ],
-            { concurrency: "unbounded" },
-          );
+          const effectiveHomePath = effectiveConfig.homePath || homePath;
+          const [baseDraft, catalog, cachedModels, bridgeModels, localAuth, binaryProbe] =
+            yield* Effect.all(
+              [
+                makePendingCodexProvider(effectiveConfig),
+                currentCatalog,
+                readCachedWebModels(fileSystem, pathService, effectiveHomePath),
+                bridge.bridgeReachable
+                  ? fetchBridgeWebModels(httpClient, bridgePort)
+                  : Effect.succeed([] as ReadonlyArray<ServerProviderModel>),
+                readChatGptWebAuth(fileSystem, pathService, effectiveHomePath),
+                probeCodexBinaryFast({
+                  spawner,
+                  fileSystem,
+                  binaryPath: effectiveConfig.binaryPath,
+                  environment: processEnv,
+                }),
+              ],
+              { concurrency: "unbounded" },
+            );
 
-          const cataloged = applyCodexModelCatalog(draft, catalog);
-          let models = cataloged.models.filter(
+          const customModels = baseDraft.models.filter((model) => model.isCustom);
+          const discoveredWebModels =
+            bridgeModels.length > 0
+              ? bridgeModels
+              : cachedModels.length > 0
+                ? cachedModels
+                : FALLBACK_CHATGPT_WEB_MODELS;
+          const cataloged = applyCodexModelCatalog(
+            {
+              ...baseDraft,
+              installed: binaryProbe.installed,
+              ...(binaryProbe.version ? { version: binaryProbe.version } : {}),
+              models: [...discoveredWebModels, ...customModels],
+              auth: localAuth.authenticated
+                ? {
+                    status: "authenticated" as const,
+                    type: localAuth.authType ?? "chatgpt",
+                    label: localAuth.planLabel ?? "ChatGPT Web",
+                    ...(localAuth.email ? { email: localAuth.email } : {}),
+                  }
+                : binaryProbe.installed
+                  ? { status: "unauthenticated" as const, label: "ChatGPT Web" }
+                  : { status: "unknown" as const },
+            },
+            catalog,
+          );
+          const models = cataloged.models.filter(
             (model) => model.isCustom || model.slug.startsWith(WEB_MODEL_PREFIX),
           );
-          const hasLiveWebModels = models.some((model) => !model.isCustom);
-          if (!hasLiveWebModels) {
-            const customModels = models.filter((model) => model.isCustom);
-            const seedModels =
-              cachedModels.length > 0 ? cachedModels : FALLBACK_CHATGPT_WEB_MODELS;
-            const seeded = applyCodexModelCatalog({ ...draft, models: seedModels }, catalog);
-            models = [
-              ...seeded.models.filter((model) => model.slug.startsWith(WEB_MODEL_PREFIX)),
-              ...customModels,
-            ];
-          }
 
-          const warningMessage = !bridge.bridgeReachable
-            ? `ChatGPT Web bridge is not reachable on 127.0.0.1:${bridgePort}. ` +
-              "Start Codex Web GPT launcher (codex-web-gpt-t3), then refresh."
-            : !bridge.launcherHostAlive
-              ? "ChatGPT Web launcher browser host is not running. " +
+          const warningMessage = !binaryProbe.installed
+            ? undefined
+            : !bridge.bridgeReachable
+              ? `ChatGPT Web bridge is not reachable on 127.0.0.1:${bridgePort}. ` +
                 "Start Codex Web GPT launcher (codex-web-gpt-t3), then refresh."
-              : !bridge.acceptingTurns
-                ? "ChatGPT Web bridge is currently drained and not accepting turns."
-                : models.every((model) => model.isCustom)
-                  ? "No ChatGPT Web models were reported. Run `codex-chatgpt-web setup --full` " +
-                    `for CODEX_HOME ${homePath}, restart the launcher, then refresh.`
-                  : undefined;
+              : !bridge.launcherHostAlive
+                ? "ChatGPT Web launcher browser host is not running. " +
+                  "Start Codex Web GPT launcher (codex-web-gpt-t3), then refresh."
+                : !bridge.acceptingTurns
+                  ? "ChatGPT Web bridge is currently drained and not accepting turns."
+                  : !localAuth.authenticated
+                    ? "ChatGPT Web session is not authenticated. Run `codex-chatgpt-web setup --full` " +
+                      `for CODEX_HOME ${effectiveHomePath}, then refresh.`
+                    : models.every((model) => model.isCustom)
+                      ? "No ChatGPT Web models were reported. Run `codex-chatgpt-web setup --full` " +
+                        `for CODEX_HOME ${effectiveHomePath}, restart the launcher, then refresh.`
+                      : undefined;
 
-          const nextStatus = warningMessage
-            ? ("warning" as const)
-            : draft.installed && draft.auth.status === "authenticated"
-              ? ("ready" as const)
-              : cataloged.status;
+          const nextStatus = !binaryProbe.installed
+            ? ("error" as const)
+            : warningMessage
+              ? ("warning" as const)
+              : ("ready" as const);
+          const statusMessage = !binaryProbe.installed
+            ? `Codex CLI binary for ChatGPT Web was not found at '${effectiveConfig.binaryPath}'.`
+            : warningMessage;
 
           const filtered = {
             ...cataloged,
             displayName: effectiveDisplayName,
             models,
             status: nextStatus,
-            ...(warningMessage ? { message: warningMessage } : {}),
+            ...(statusMessage ? { message: statusMessage } : {}),
           };
           return stampIdentity(filtered);
         }),
@@ -716,9 +988,14 @@ export const ChatGptWebDriver: ProviderDriver<
               launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               cwd,
               environment: processEnv,
-            }).pipe(Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv))),
+            }).pipe(
+              Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
+              Effect.orElseSucceed(() => undefined),
+            ),
           ]).pipe(
-            Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
+            Effect.map(([machineSnapshot, skills]) =>
+              skills === undefined ? machineSnapshot : { ...machineSnapshot, skills },
+            ),
             Effect.mapError(
               (cause) =>
                 new ProviderDriverError({
