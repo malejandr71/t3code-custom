@@ -149,7 +149,7 @@ export function parseAssistantTurnOutput(rawText: string): {
 
   // Strip optional markdown fence wrapping <t3_tool_call>...</t3_tool_call>.
   const cleanedForScan = text.replace(
-    /```(?:xml|json|text)?\s*(<t3_tool_call>[\s\S]*?<\/t3_tool_call>)\s*```/g,
+    /```[a-zA-Z0-9_+-]*\s*(<t3_tool_call>[\s\S]*?<\/t3_tool_call>)\s*```/g,
     "$1",
   );
 
@@ -223,16 +223,20 @@ function tryParseToolJson(
 export function extractStreamableProse(fullRawText: string): string {
   const withoutCompleteBlocks = fullRawText
     .replace(/<think>[\s\S]*?<\/think>/g, "")
-    .replace(/```(?:xml|json|text)?\s*<t3_tool_call>[\s\S]*?<\/t3_tool_call>\s*```/g, "")
+    .replace(/```[a-zA-Z0-9_+-]*\s*<t3_tool_call>[\s\S]*?<\/t3_tool_call>\s*```/g, "")
     .replace(/<t3_tool_call>[\s\S]*?<\/t3_tool_call>/g, "");
 
-  const partialMarkers = ["<t3_tool_call", "<t3_", "<think", "```xml\n<t3_", "```json\n<t3_"];
+  const partialMarkers = ["<t3_tool_call", "<t3_", "<think"];
   let cutAt = withoutCompleteBlocks.length;
   for (const marker of partialMarkers) {
     const idx = withoutCompleteBlocks.indexOf(marker);
     if (idx >= 0 && idx < cutAt) {
       cutAt = idx;
     }
+  }
+  const fencedToolPrefix = withoutCompleteBlocks.search(/```[a-zA-Z0-9_+-]*\s*<t3_/);
+  if (fencedToolPrefix >= 0 && fencedToolPrefix < cutAt) {
+    cutAt = fencedToolPrefix;
   }
   return withoutCompleteBlocks.slice(0, cutAt);
 }
