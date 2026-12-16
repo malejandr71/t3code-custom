@@ -41,8 +41,8 @@ const ZCODE_DRIVER_KIND = ProviderDriverKind.make("zcode");
 const decodeZCodeSettings = Schema.decodeSync(ZCodeSettings);
 const decodeAcpRegistrySettings = Schema.decodeSync(AcpRegistrySettings);
 const DEFAULT_ZCODE_BUILTIN_TABLE =
-  "/home/okaab/.local/opt/zcode-runtime/node_modules/zcode-app-cli/vendor/provider/zcode-builtin.json";
-const ZCODE_QUOTA_HELPER_BIN = "/home/okaab/.local/bin/t3-zcode-quota";
+  "~/.local/opt/zcode-runtime/node_modules/zcode-app-cli/vendor/provider/zcode-builtin.json";
+const ZCODE_QUOTA_HELPER_BIN = "~/.local/bin/t3-zcode-quota";
 const SESSION_MINS = 5 * 60;
 const WEEK_MINS = 7 * 24 * 60;
 
@@ -173,6 +173,8 @@ export const ZCodeDriver: ProviderDriver<ZCodeSettings, ZCodeDriverEnv> = {
       config.zcodeBinaryPath.trim() || DEFAULT_ZCODE_CLI_BIN,
       home,
     );
+    const resolvedBuiltinTable = expandHomePath(DEFAULT_ZCODE_BUILTIN_TABLE, home);
+    const resolvedQuotaHelperBin = expandHomePath(ZCODE_QUOTA_HELPER_BIN, home);
 
     const existingNames = new Set((environment ?? []).map((entry) => entry.name));
     const augmentedEnvironment = [
@@ -184,7 +186,7 @@ export const ZCodeDriver: ProviderDriver<ZCodeSettings, ZCodeDriverEnv> = {
         ? [
             {
               name: "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
-              value: DEFAULT_ZCODE_BUILTIN_TABLE,
+              value: resolvedBuiltinTable,
               sensitive: false,
             },
           ]
@@ -271,8 +273,8 @@ export const ZCodeDriver: ProviderDriver<ZCodeSettings, ZCodeDriverEnv> = {
       const checkedAt = DateTime.formatIso(now);
       const nowMs = DateTime.toEpochMillis(now);
       const result = yield* spawnAndCollect(
-        ZCODE_QUOTA_HELPER_BIN,
-        ChildProcess.make(ZCODE_QUOTA_HELPER_BIN, [], {
+        resolvedQuotaHelperBin,
+        ChildProcess.make(resolvedQuotaHelperBin, [], {
           env: processEnvironment,
         }),
       ).pipe(

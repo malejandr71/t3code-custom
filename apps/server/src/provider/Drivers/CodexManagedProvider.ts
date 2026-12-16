@@ -5,6 +5,7 @@ import {
   type CodexSettings,
   type ProviderInstallState,
   type ServerProvider,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
 import {
   createProviderVersionAdvisory,
@@ -47,6 +48,59 @@ import { codexContinuationIdentity } from "./CodexHomeLayout.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { HttpClient } from "effect/http";
 const DRIVER = ProviderDriverKind.make("codex");
+
+export interface CachedChatGptModelCatalog {
+  readonly revision: string;
+  readonly models: ReadonlyArray<ServerProviderModel>;
+}
+
+/**
+ * Resolve ChatGPT-entitled models without wiping the provider's model list or
+ * interrupting sibling rate-limit probes when api.openai.com/v1/models suffers a
+ * transient transport or timeout error.
+ */
+export function resolveManagedChatGptModels<E, R>(input: {
+  readonly fetchModels: Effect.Effect<ReadonlyArray<ServerProviderModel>, E, R>;
+  readonly revision: string;
+  readonly nativeModels: ReadonlyArray<ServerProviderModel>;
+  readonly getCache: () => CachedChatGptModelCatalog | undefined;
+  readonly setCache: (next: CachedChatGptModelCatalog | undefined) => void;
+}): Effect.Effect<ReadonlyArray<ServerProviderModel>, E, R> {
+  return input.fetchModels.pipe(
+    Effect.tap((models) =>
+      Effect.sync(() => {
+        if (models.length > 0) {
+          input.setCache({ revision: input.revision, models });
+        }
+      }),
+    ),
+    Effect.catch((error) =>
+      Effect.gen(function* () {
+        const cached = input.getCache();
+        if (cached && cached.revision === input.revision && cached.models.length > 0) {
+          const nativeBySlug = new Map(input.nativeModels.map((model) => [model.slug, model]));
+          const merged = cached.models.map((model) => {
+            const native = nativeBySlug.get(model.slug);
+            return native?.capabilities ? { ...model, capabilities: native.capabilities } : model;
+          });
+          yield* Effect.logWarning(
+            "ChatGPT model catalog fetch failed; reusing cached models for active session.",
+            { error },
+          );
+          return merged;
+        }
+        if (input.nativeModels.length > 0) {
+          yield* Effect.logWarning(
+            "ChatGPT model catalog fetch failed; falling back to native Codex models.",
+            { error },
+          );
+          return input.nativeModels;
+        }
+        return yield* Effect.fail(error);
+      }),
+    ),
+  );
+}
 const INSTALLING_PHASES: ReadonlySet<ProviderInstallState["phase"]> = new Set([
   "downloading",
   "extracting",
@@ -159,6 +213,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       }),
     ),
   );
+  let cachedChatGptModels: CachedChatGptModelCatalog | undefined;
   const check = Effect.gen(function* () {
     const base = yield* pending;
     if (!enabled) return base;
@@ -175,7 +230,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
       yield* Effect.forkIn(installation.checkForUpdate, providerScope);
     const advise = withVersionAdvisory(executable.value);
     const saved = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct"))
+    if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct")) {
+      cachedChatGptModels = undefined;
       return yield* advise({
         ...base,
         installed: true,
@@ -189,7 +245,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           ...(saved.value.email?.trim() ? { email: saved.value.email.trim() } : {}),
         },
       });
-    if (Option.isNone(saved))
+    }
+    if (Option.isNone(saved)) {
+      cachedChatGptModels = undefined;
       return yield* advise({
         ...base,
         installed: true,
@@ -198,6 +256,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         message: "Sign in with ChatGPT to use Codex.",
         auth: { status: "unauthenticated" as const },
       });
+    }
     const usageLimits = {
       checkedAt: base.checkedAt,
       windows: [],
@@ -231,17 +290,27 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           if (
             (yield* runtime.auth.profileKey(credentials)) !== effective.revision ||
             (yield* runtime.auth.profileKey(saved.value)) !== effective.revision
-          )
+          ) {
+            cachedChatGptModels = undefined;
             return yield* new ProviderSetupError({
               instanceId,
               operation: "models",
               detail: "The ChatGPT connection changed while checking Codex. Retry.",
             });
+          }
           const [models, liveLimits] = yield* Effect.all(
             [
-              chatGptModels(credentials.accessToken, draft.models).pipe(
-                Effect.provideService(HttpClient.HttpClient, http),
-              ),
+              resolveManagedChatGptModels({
+                fetchModels: chatGptModels(credentials.accessToken, draft.models).pipe(
+                  Effect.provideService(HttpClient.HttpClient, http),
+                ),
+                revision: effective.revision,
+                nativeModels: draft.models,
+                getCache: () => cachedChatGptModels,
+                setCache: (next) => {
+                  cachedChatGptModels = next;
+                },
+              }),
               draft.usageLimits && draft.usageLimits.windows.length > 0
                 ? Effect.succeed(draft.usageLimits)
                 : probeCodexRateLimitsForHome({

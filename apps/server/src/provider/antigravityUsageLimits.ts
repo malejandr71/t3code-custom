@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -33,6 +34,9 @@ import {
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
 
 /** The first release with `agy usage`. */
+// Serialize `agy usage` subprocess probes across accounts so concurrent ~1GB CLI unpacks
+// do not spike CPU/RAM or starve each other into timeout failures.
+const antigravityUsageProbeSemaphore = Semaphore.makeUnsafe(1);
 const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
 
 const PROBE_TIMEOUT_MS = 30_000;
@@ -294,20 +298,25 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   });
 
   return {
-    probe: read.pipe(
-      Effect.scoped,
-      Effect.retry({ times: 1, while: (error) => error === "credentialChanged" }),
-      Effect.timeout(PROBE_TIMEOUT_MS),
-      Effect.catch(() =>
-        Effect.map(DateTime.now, (now) =>
-          makeUnavailableUsageLimits({
-            checkedAt: DateTime.formatIso(now),
-            reason: "probeFailed",
-            message: FAILED_MESSAGE,
-          }),
+    probe: antigravityUsageProbeSemaphore
+      .withPermit(
+        read.pipe(
+          Effect.scoped,
+          Effect.retry({ times: 1, while: (error) => error === "credentialChanged" }),
+          Effect.timeout(PROBE_TIMEOUT_MS),
+        ),
+      )
+      .pipe(
+        Effect.catch(() =>
+          Effect.map(DateTime.now, (now) =>
+            makeUnavailableUsageLimits({
+              checkedAt: DateTime.formatIso(now),
+              reason: "probeFailed",
+              message: FAILED_MESSAGE,
+            }),
+          ),
         ),
       ),
-    ),
     // A health check can detect a profile switch before the next quota read.
     accountEmail: Effect.gen(function* () {
       if (input.authMethod !== "oauth-personal" && input.authMethod !== "oauth-business")
