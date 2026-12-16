@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically refresh AGX Google Gemini Web session tokens before expiry
+
+[Timer]
+OnBootSec=20m
+OnUnitActiveSec=3h
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

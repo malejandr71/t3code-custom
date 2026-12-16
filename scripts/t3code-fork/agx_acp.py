@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import fnmatch
 import hashlib
 import html as html_mod
@@ -15,6 +16,7 @@ import mimetypes
 import os
 import re
 import shutil
+import select
 import signal
 import socket
 import struct
@@ -23,13 +25,15 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -37,7 +41,16 @@ _OPT_AGX_CLI = Path.home() / ".local" / "opt" / "agx" / "src" / "agx_cli.py"
 AGX_CLI = _OPT_AGX_CLI if _OPT_AGX_CLI.is_file() else (ROOT_DIR / "src" / "agx_cli.py")
 ACCOUNTS_FILE = Path(__file__).with_name("accounts.json")
 SESSION_DIR = Path.home() / ".t3/userdata/providers/agx-acp/sessions"
+RUNTIME_STATE_FILE = SESSION_DIR.parent / "runtime_state.json"
+PACING_LOCK_FILE = SESSION_DIR.parent / ".pacing.lock"
 OUTPUT_LOCK = threading.Lock()
+
+MIN_REQUEST_SPACING_SEC = 3.0
+LONG_RUN_REQUEST_SPACING_SEC = 5.0
+RETRY_REQUEST_SPACING_SEC = 6.0
+MAX_REQUESTS_PER_MINUTE = 8
+MODEL_TIER_COOLDOWN_SEC = 300.0
+IP_GATE_COOLDOWN_SEC = 120.0
 
 AUTH_METHOD_BROWSER = "google-browser-signin"
 AUTH_METHOD_FRESH = "google-browser-fresh"
@@ -148,12 +161,19 @@ class RpcError(Exception):
         self.code = code
 
 
+class LocalCooldownError(RpcError):
+    """Raised locally by _wait_for_ip_pacing when an IP cooldown is still active (never re-extends cooldown)."""
+
+
 @dataclass
 class Turn:
     connection: http.client.HTTPConnection
     cancelled: threading.Event = field(default_factory=threading.Event)
     stream_socket: socket.socket | None = None
     active_proc: subprocess.Popen[Any] | None = None
+    hold_reply: bool = False
+    flushed_in_attempt: bool = False
+    last_tool_parse_errors: list[dict[str, Any]] = field(default_factory=list)
 
     def cancel(self) -> None:
         self.cancelled.set()
@@ -166,6 +186,204 @@ class Turn:
                 active_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+
+def _with_runtime_state(mutator: Callable[[dict[str, Any]], Any]) -> Any:
+    """Atomically read, mutate, and persist shared cross-process AGX runtime state under an exclusive flock."""
+    state_path = RUNTIME_STATE_FILE
+    lock_path = PACING_LOCK_FILE
+    state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd_lock = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd_lock, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            state: dict[str, Any] = {}
+            if state_path.is_file():
+                try:
+                    loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except Exception:  # noqa: BLE001
+                    state = {}
+            result = mutator(state)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=state_path.parent,
+                prefix=".runtime_state_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                json.dump(state, tmp_f, ensure_ascii=False, indent=2)
+                tmp_name = tmp_f.name
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, state_path)
+            return result
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def _get_model_cooldown_remaining(model: str) -> float:
+    if not model:
+        return 0.0
+
+    def _read(state: dict[str, Any]) -> float:
+        cooldowns = state.get("model_cooldowns")
+        if not isinstance(cooldowns, dict):
+            return 0.0
+        until = float(cooldowns.get(model) or 0.0)
+        rem = until - time.time()
+        if rem <= 0.0:
+            cooldowns.pop(model, None)
+            return 0.0
+        return rem
+
+    return float(_with_runtime_state(_read) or 0.0)
+
+
+def _record_model_tier_failure(model: str, slot: int | str) -> bool:
+    """Record a failure for `model` on `slot`; trip a 5-min tier cooldown if >=2 distinct slots fail within 90s."""
+    if not model or model == "gemini-4-hydrogen":
+        return False
+
+    def _update(state: dict[str, Any]) -> bool:
+        now = time.time()
+        rec_map = state.setdefault("model_recent_failures", {})
+        if not isinstance(rec_map, dict):
+            rec_map = {}
+            state["model_recent_failures"] = rec_map
+        raw_list = rec_map.get(model) or []
+        recent = [
+            e
+            for e in raw_list
+            if isinstance(e, dict) and (now - float(e.get("ts") or 0.0)) <= 90.0
+        ]
+        recent.append({"slot": str(slot), "ts": now})
+        distinct_slots = {str(e.get("slot") or "") for e in recent}
+        if len(distinct_slots) >= 2:
+            cooldowns = state.setdefault("model_cooldowns", {})
+            if not isinstance(cooldowns, dict):
+                cooldowns = {}
+                state["model_cooldowns"] = cooldowns
+            cooldowns[model] = now + MODEL_TIER_COOLDOWN_SEC
+            rec_map.pop(model, None)
+            return True
+        rec_map[model] = recent[-10:]
+        return False
+
+    return bool(_with_runtime_state(_update))
+
+
+def _clear_model_tier_failure(model: str) -> None:
+    if not model:
+        return
+
+    def _clear(state: dict[str, Any]) -> None:
+        rec_map = state.get("model_recent_failures")
+        if isinstance(rec_map, dict):
+            rec_map.pop(model, None)
+        cooldowns = state.get("model_cooldowns")
+        if isinstance(cooldowns, dict):
+            cooldowns.pop(model, None)
+
+    _with_runtime_state(_clear)
+
+
+def _record_ip_verification_gate(label: str) -> None:
+    def _record(state: dict[str, Any]) -> None:
+        state["ip_cooldown_until"] = time.time() + IP_GATE_COOLDOWN_SEC
+        state["ip_cooldown_label"] = label
+
+    _with_runtime_state(_record)
+
+
+def _clear_ip_verification_gate() -> None:
+    def _clear(state: dict[str, Any]) -> None:
+        state.pop("ip_cooldown_until", None)
+        state.pop("ip_cooldown_label", None)
+
+    _with_runtime_state(_clear)
+
+
+def _clear_all_cooldowns() -> None:
+    def _clear(state: dict[str, Any]) -> None:
+        state.pop("ip_cooldown_until", None)
+        state.pop("ip_cooldown_label", None)
+        state.pop("model_cooldowns", None)
+        state.pop("model_failures", None)
+
+    _with_runtime_state(_clear)
+
+
+def _get_ip_gate_cooldown_remaining() -> tuple[float, str]:
+    def _read(state: dict[str, Any]) -> tuple[float, str]:
+        until = float(state.get("ip_cooldown_until") or 0.0)
+        rem = until - time.time()
+        lbl = str(state.get("ip_cooldown_label") or "")
+        if rem <= 0.0:
+            state.pop("ip_cooldown_until", None)
+            state.pop("ip_cooldown_label", None)
+            return 0.0, ""
+        return rem, lbl
+
+    return _with_runtime_state(_read)
+
+
+def _wait_for_ip_pacing(turn: Turn, *, step: int = 0, is_retry: bool = False) -> None:
+    """Enforce polite cross-process pacing and abort immediately if an active Google verification cooldown is in effect."""
+    min_gap = (
+        RETRY_REQUEST_SPACING_SEC
+        if is_retry
+        else (LONG_RUN_REQUEST_SPACING_SEC if step > 6 else MIN_REQUEST_SPACING_SEC)
+    )
+
+    def _reserve(state: dict[str, Any]) -> tuple[bool, float, str]:
+        now = time.time()
+        until = float(state.get("ip_cooldown_until") or 0.0)
+        ip_rem = until - now
+        if ip_rem > 0.0:
+            return True, ip_rem, str(state.get("ip_cooldown_label") or "")
+        state.pop("ip_cooldown_until", None)
+        state.pop("ip_cooldown_label", None)
+        last_req_ts = float(state.get("last_request_ts") or 0.0)
+        if last_req_ts > now + 300.0:
+            last_req_ts = 0.0
+        scheduled = max(now, last_req_ts + min_gap)
+        raw_recent = state.get("recent_request_ts")
+        if not isinstance(raw_recent, list):
+            raw_recent = []
+        recent = sorted(
+            float(t)
+            for t in raw_recent
+            if isinstance(t, (int, float)) and (now - 60.0) < float(t) <= (now + 300.0)
+        )
+        if len(recent) >= MAX_REQUESTS_PER_MINUTE:
+            window_ready = recent[-MAX_REQUESTS_PER_MINUTE] + 60.5
+            scheduled = max(scheduled, window_ready)
+        recent.append(scheduled)
+        state["recent_request_ts"] = recent[-32:]
+        state["last_request_ts"] = scheduled
+        return False, max(0.0, scheduled - now), ""
+
+    blocked, wait_sec, label = _with_runtime_state(_reserve)
+    if blocked:
+        rem_sec = max(1, int(wait_sec + 0.999))
+        raise LocalCooldownError(
+            -32603,
+            f"إيقاف محلي مؤقت ({rem_sec} ثانية متبقية) لتفادي تمديد حظر Google على الـ IP (آخر رصد على {label or 'الحساب'}). "
+            "هذا الحظر على مستوى الشبكة/الـ IP لطلبات الـ POST (وليس بسبب تسجيل الدخول، لذلك فتح gemini.google.com بدون كابتشا لا يرفعه). "
+            "إذا غيّرت الشبكة/الـ IP (إعادة تشغيل الراوتر أو هوت سبوت) اكتب `/reset-cooldown` لتجربة الإرسال فورًا، أو انتظر انتهاء العدّاد.",
+        )
+    if wait_sec > 0.0:
+        deadline = time.monotonic() + wait_sec
+        while True:
+            if turn.cancelled.is_set():
+                return
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            time.sleep(min(0.2, rem))
 
 
 def send(**message: Any) -> None:
@@ -253,33 +471,43 @@ def emit_plan_update(session_id: str, steps: list[dict[str, Any]]) -> None:
         )
 
 
-MAX_AGENT_STEPS = 100
-MAX_AUTO_CONTINUATIONS = 3
-MAX_TOOL_RESULT_CHARS = 14000
+MAX_AGENT_STEPS = 120
+MAX_AUTO_CONTINUATIONS = 12
+MAX_TOOL_RESULT_CHARS = 16000
 MEDIA_VENV_PYTHON = Path.home() / ".local" / "opt" / "agx" / "media-venv" / "bin" / "python"
 _GFLOW_MCP_MODULE: Any = None
+_GFLOW_MCP_MTIME: float = 0.0
+_GFLOW_MCP_PATH: Path | None = None
 _GFLOW_MCP_LOCK = threading.Lock()
 _BG_TASKS: dict[str, dict[str, Any]] = {}
 _BG_TASKS_LOCK = threading.Lock()
 _BG_TASK_SEQ = 0
 _SKILLS_CACHE: tuple[float, list[dict[str, str]]] = (0.0, [])
+_PLUGINS_INDEX_CACHE: tuple[float, dict[str, Any]] = (0.0, {})
+_T3_TOOLS_CACHE: tuple[float, list[str]] = (0.0, [])
 
 
 def _load_gflow_mcp_module() -> Any:
-    global _GFLOW_MCP_MODULE
+    global _GFLOW_MCP_MODULE, _GFLOW_MCP_MTIME, _GFLOW_MCP_PATH
     with _GFLOW_MCP_LOCK:
-        if _GFLOW_MCP_MODULE is not None:
-            return _GFLOW_MCP_MODULE
         for candidate in (
-            Path.home() / ".t3" / "plugins" / "local" / "google-flow" / "scripts" / "gflow_mcp_server.py",
             Path(__file__).resolve().parent / "gflow_mcp_server.py",
+            Path.home() / ".t3" / "plugins" / "local" / "google-flow" / "scripts" / "gflow_mcp_server.py",
         ):
             if candidate.is_file():
+                try:
+                    mtime = candidate.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                if _GFLOW_MCP_MODULE is not None and _GFLOW_MCP_PATH == candidate and mtime == _GFLOW_MCP_MTIME:
+                    return _GFLOW_MCP_MODULE
                 spec = importlib.util.spec_from_file_location("gflow_mcp_server_bridge", str(candidate))
                 if spec and spec.loader:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
                     _GFLOW_MCP_MODULE = mod
+                    _GFLOW_MCP_MTIME = mtime
+                    _GFLOW_MCP_PATH = candidate
                     return mod
     return None
 
@@ -290,9 +518,11 @@ def _agent_tool_env() -> dict[str, str]:
     env.setdefault("GFLOW_CLI_BROWSER_VISIBILITY", "headless")
     if len(env.get("TMPDIR", "")) > 40 and os.path.isdir("/tmp"):
         env["TMPDIR"] = "/tmp"
-    local_bin = str(Path.home() / ".local" / "bin")
-    if local_bin not in env.get("PATH", "").split(os.pathsep):
-        env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
+    path_parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+    for extra_bin in (str(Path.home() / ".t3" / "bin"), str(Path.home() / ".local" / "bin")):
+        if os.path.isdir(extra_bin) and extra_bin not in path_parts:
+            path_parts.insert(0, extra_bin)
+    env["PATH"] = os.pathsep.join(path_parts)
     return env
 
 
@@ -304,19 +534,96 @@ def _resolve_tool_path(raw_path: str, cwd: str) -> Path:
     return p.resolve()
 
 
+def verify_local_plugin(name: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+        raise ValueError("Expected the local plugin directory name.")
+    root = Path.home() / ".t3/plugins/local" / name
+    manifest_main = root / "plugin.json"
+    manifest_codex = root / ".codex-plugin/plugin.json"
+    manifest = manifest_main if manifest_main.is_file() else manifest_codex
+    if not manifest.is_file():
+        raise ValueError(f"Missing plugin manifest in {root} (expected plugin.json or .codex-plugin/plugin.json)")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    if data.get("name") != name:
+        raise ValueError("The manifest name must match the plugin directory.")
+    skills = sorted((root / "skills").glob("*/SKILL.md"))
+    for skill in skills:
+        if not skill.read_text(encoding="utf-8").strip():
+            raise ValueError(f"Empty skill: {skill}")
+    servers: dict[str, Any] = {}
+    mcp = root / ".mcp.json"
+    inline_mcp = data.get("mcpServers")
+    if mcp.is_file():
+        config = json.loads(mcp.read_text(encoding="utf-8"))
+        servers = config.get("mcpServers", config)
+    elif isinstance(inline_mcp, dict):
+        servers = inline_mcp
+    elif isinstance(inline_mcp, str) and inline_mcp.strip():
+        mcp_target = (root / inline_mcp.strip()).resolve()
+        if not mcp_target.is_file():
+            raise ValueError(f"Missing MCP config file: {mcp_target}")
+        config = json.loads(mcp_target.read_text(encoding="utf-8"))
+        servers = config.get("mcpServers", config)
+    if servers:
+        if not isinstance(servers, dict):
+            raise ValueError("Invalid mcpServers format; expected object.")
+        servers = _expand_plugin_vars(servers, root)
+        for key, entry in servers.items():
+            if not isinstance(entry, dict) or not (entry.get("command") or entry.get("url")):
+                raise ValueError(f"Missing command or URL for {key}")
+            if entry.get("command") and not entry.get("url"):
+                cmd_raw = os.path.expanduser(str(entry["command"]).strip())
+                if "/" in cmd_raw:
+                    cmd_path = Path(cmd_raw)
+                    if not cmd_path.is_absolute():
+                        cmd_path = (root / cmd_path).resolve()
+                    if not cmd_path.is_file():
+                        raise ValueError(f"MCP command not found for {key}: {cmd_path}")
+                    if not os.access(cmd_path, os.X_OK):
+                        raise ValueError(f"MCP command is not executable for {key}: {cmd_path} (run chmod +x)")
+                elif not shutil.which(cmd_raw):
+                    raise ValueError(f"MCP command '{cmd_raw}' not found in PATH for {key}")
+    if not skills and not servers:
+        raise ValueError("Add a skill or an MCP server to this plugin.")
+    state_file = Path.home() / ".t3/userdata/plugins-state.json"
+    state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
+    mcp_state = state.get("mcpEnabledById") if isinstance(state.get("mcpEnabledById"), dict) else {}
+    mcp_enabled = {srv: mcp_state.get(f"app:{srv}") for srv in sorted(servers)}
+    result: dict[str, Any] = {
+        "ok": True,
+        "manifest": str(manifest),
+        "skills": [str(path) for path in skills],
+        "servers": sorted(servers),
+        "enabled": (state.get("enabledById") or {}).get(name),
+        "mcp_enabled": mcp_enabled,
+        "verified": "local files only; check MCP connectivity with mcp_list_tools",
+    }
+    if manifest_codex.is_file():
+        result["codex_manifest"] = str(manifest_codex)
+    return result
+
+
 AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "verify_t3_plugin",
+            "description": "Check a local T3 plugin on this machine after installation or repair.",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_command",
-            "description": "Execute any shell command in bash on this Linux machine (git, python3, node, pnpm, ffmpeg, ffprobe, yt-dlp, curl, gflow, builds, tests, installs, etc.). Set background=true for dev servers or long-running jobs.",
+            "description": "Run bash command on Linux (git, python3, node, pnpm, ffmpeg, yt-dlp, curl, gflow, t3, builds, tests). Use background=true for servers/long jobs.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Bash command line to execute."},
-                    "cwd": {"type": "string", "description": "Optional working directory (defaults to workspace cwd)."},
-                    "timeout_sec": {"type": "integer", "description": "Timeout in seconds for foreground commands (default 180, max 600)."},
-                    "background": {"type": "boolean", "description": "If true, launch in background and return task_id immediately (manage with manage_task)."},
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"},
+                    "timeout_sec": {"type": "integer", "description": "Default 180, max 600."},
+                    "background": {"type": "boolean"},
                 },
                 "required": ["command"],
             },
@@ -326,12 +633,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_task",
-            "description": "Manage background shell tasks started with run_command(background=true): list running tasks, inspect status & recent logs, or kill a task.",
+            "description": "Manage background shell tasks: list, status (with optional wait_sec), send_input (append '\\n'), or kill.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "description": "'list', 'status', or 'kill'."},
-                    "task_id": {"type": "string", "description": "Background task ID (required for 'status' and 'kill')."},
+                    "action": {"type": "string", "enum": ["list", "status", "send_input", "kill"]},
+                    "task_id": {"type": "string"},
+                    "input": {"type": "string"},
+                    "wait_sec": {"type": "number", "description": "0-30s wait before reading logs."},
                 },
                 "required": ["action"],
             },
@@ -341,13 +650,13 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file (with line numbers) or inspect media file metadata (image/video dimensions, duration, codecs).",
+            "description": "Read text file with line numbers or media file metadata.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path (absolute or relative to workspace cwd)."},
-                    "start_line": {"type": "integer", "description": "Optional 1-based start line."},
-                    "end_line": {"type": "integer", "description": "Optional 1-based inclusive end line."},
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
                 },
                 "required": ["path"],
             },
@@ -357,12 +666,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a file on disk (creates parent directories automatically).",
+            "description": "Create or overwrite a file (auto-creates parent dirs). Supports append=true for chunking large files and executable=true for scripts.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Target file path."},
-                    "content": {"type": "string", "description": "Full text content to write."},
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "append": {"type": "boolean", "description": "Append to file instead of overwriting (useful for chunking large files)."},
+                    "executable": {"type": "boolean", "description": "Set executable permission (chmod +x) after writing."},
                 },
                 "required": ["path", "content"],
             },
@@ -372,22 +683,18 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Replace exact text block(s) in an existing file. Supports either a single {target, replacement} or a batch `edits` array applied atomically.",
+            "description": "Replace exact text block(s): single {target, replacement} or atomic batch `edits`.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Existing file path."},
-                    "target": {"type": "string", "description": "Exact existing text to replace (single-edit mode)."},
-                    "replacement": {"type": "string", "description": "Replacement text (single-edit mode)."},
+                    "path": {"type": "string"},
+                    "target": {"type": "string"},
+                    "replacement": {"type": "string"},
                     "edits": {
                         "type": "array",
-                        "description": "Batch edits [{target, replacement}, ...] applied atomically.",
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "target": {"type": "string"},
-                                "replacement": {"type": "string"},
-                            },
+                            "properties": {"target": {"type": "string"}, "replacement": {"type": "string"}},
                             "required": ["target", "replacement"],
                         },
                     },
@@ -403,9 +710,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "description": "Delete a file from disk.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path to delete."},
-                },
+                "properties": {"path": {"type": "string"}},
                 "required": ["path"],
             },
         },
@@ -414,13 +719,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "glob_files",
-            "description": "Find files matching a glob pattern (e.g. '**/*.ts', 'work/*.mp4') under a directory.",
+            "description": "Find files matching glob pattern (e.g. '**/*.ts').",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Glob pattern such as '**/*.py' or '*.png'."},
-                    "path": {"type": "string", "description": "Base directory (defaults to workspace cwd)."},
-                },
+                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
                 "required": ["pattern"],
             },
         },
@@ -429,13 +731,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories under a folder (ignoring .git, node_modules, dist, __pycache__).",
+            "description": "List files/dirs (ignoring .git, node_modules, dist, __pycache__).",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path (defaults to workspace cwd)."},
-                    "max_depth": {"type": "integer", "description": "Recursion depth (1-4, default 2)."},
-                },
+                "properties": {"path": {"type": "string"}, "max_depth": {"type": "integer", "description": "1-4, default 2."}},
             },
         },
     },
@@ -443,14 +742,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "Search file contents with regex (ripgrep) across the workspace.",
+            "description": "Regex/literal ripgrep search across files.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Regex or literal search pattern."},
-                    "path": {"type": "string", "description": "Optional directory or file path (defaults to cwd)."},
-                    "glob": {"type": "string", "description": "Optional file glob filter e.g. '*.ts'."},
-                },
+                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"}},
                 "required": ["pattern"],
             },
         },
@@ -459,12 +754,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_accounts_status",
-            "description": "List all configured Google Flow accounts, their sign-in status, and live credit balances (spends 0 credits).",
+            "description": "List all 8 Google Flow accounts, sign-in status, consent flags, and live credits (0 cost).",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "include_credits": {"type": "boolean", "description": "Query live credit balances (default true)."},
-                },
+                "properties": {"include_credits": {"type": "boolean"}},
             },
         },
     },
@@ -472,21 +765,21 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_generate_image",
-            "description": "Generate or edit images on Google Flow using Nano Banana 3 (default, up to 14 refs), Nano Banana 2.1, Nano Banana Pro, Nano Banana 2 Lite, or Imagen 4. Supports automatic 2K/4K upscaling and multi-account credit rotation.",
+            "description": "Generate/edit images on Google Flow (nano3 default/14 refs, nano2.1, nano-pro, imagen4; 2k/4k upscale; multi-account pool).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Detailed image generation or editing prompt."},
-                    "model": {"type": "string", "description": "Model alias: nano3 (default), nano2.1, nano-pro, nano2-lite, imagen4."},
-                    "aspect": {"type": "string", "description": "Aspect ratio: 16:9, 9:16, 1:1, 4:3, 3:4, 21:9, 3:2, 2:3, 4:5, 5:4, 4:1, 1:4, 8:1, 1:8."},
-                    "count": {"type": "integer", "description": "Number of images (1-4, default 1)."},
-                    "upscale": {"type": "string", "description": "Target resolution: '1k' (native), '2k' (auto-upscale), or '4k' (Ultra auto-upscale)."},
-                    "thinking_level": {"type": "string", "description": "Optional: 'low', 'medium', or 'high'."},
-                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional local reference image paths or Flow media UUIDs."},
-                    "out_dir": {"type": "string", "description": "Directory to save generated PNGs."},
-                    "out_file": {"type": "string", "description": "Explicit output PNG path (when count=1)."},
-                    "project": {"type": "string", "description": "Optional existing Flow project ID."},
-                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto' (default)."},
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string", "description": "nano3|nano2.1|nano-pro|nano2-lite|imagen4"},
+                    "aspect": {"type": "string", "description": "16:9|9:16|1:1|4:3|3:4|4:5|..."},
+                    "count": {"type": "integer"},
+                    "upscale": {"type": "string", "description": "1k|2k|4k"},
+                    "thinking_level": {"type": "string", "description": "low|medium|high"},
+                    "refs": {"type": "array", "items": {"type": "string"}},
+                    "out_dir": {"type": "string"},
+                    "out_file": {"type": "string"},
+                    "project": {"type": "string"},
+                    "profile": {"type": "string", "description": "Profile name or 'auto'."},
                 },
                 "required": ["prompt"],
             },
@@ -496,24 +789,24 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_generate_video",
-            "description": "Generate a video on Google Flow using Gemini Omni 1.2 Flash (default, 3-15s, audio, up to 7 refs) or Veo 3.1 Lite. Supports t2v, i2v (initial_frame/end_frame), r2v (refs), automatic 1080p/4K upscale, and multi-account rotation.",
+            "description": "Generate video on Google Flow (omni-1.2-flash default 3-15s/audio/7 refs, or veo-lite; t2v/i2v/r2v; 1080p/4k upscale).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "Cinematic video prompt (action, camera, lighting, audio/dialogue)."},
-                    "model": {"type": "string", "description": "Model alias: omni-1.2-flash (default), veo-lite, veo-lite-lp."},
-                    "aspect": {"type": "string", "description": "Video aspect ratio: '16:9' or '9:16'."},
-                    "duration": {"type": "integer", "description": "Clip length in seconds (3-15 for omni-1.2-flash; 4/6/8 for veo-lite)."},
-                    "resolution": {"type": "string", "description": "Optional native Omni resolution: '720p' or '360p'."},
-                    "upscale": {"type": "string", "description": "Optional auto-upscale: 'none', '1080p', '4k', '720p', or '270p' (GIF)."},
-                    "initial_frame": {"type": "string", "description": "Optional start frame local image path or Flow media UUID."},
-                    "end_frame": {"type": "string", "description": "Optional end frame local image path or Flow media UUID."},
-                    "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional reference image paths (up to 7 for omni-1.2-flash)."},
-                    "count": {"type": "integer", "description": "Variations (1-4, default 1)."},
-                    "out_dir": {"type": "string", "description": "Directory to save .mp4."},
-                    "out_file": {"type": "string", "description": "Explicit output .mp4 path."},
-                    "project": {"type": "string", "description": "Optional Flow project ID."},
-                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto' (default)."},
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string", "description": "omni-1.2-flash|veo-lite|veo-lite-lp"},
+                    "aspect": {"type": "string", "description": "16:9|9:16"},
+                    "duration": {"type": "integer"},
+                    "resolution": {"type": "string", "description": "720p|360p"},
+                    "upscale": {"type": "string", "description": "none|1080p|4k|720p|270p"},
+                    "initial_frame": {"type": "string"},
+                    "end_frame": {"type": "string"},
+                    "refs": {"type": "array", "items": {"type": "string"}},
+                    "count": {"type": "integer"},
+                    "out_dir": {"type": "string"},
+                    "out_file": {"type": "string"},
+                    "project": {"type": "string"},
+                    "profile": {"type": "string"},
                 },
                 "required": ["prompt"],
             },
@@ -523,16 +816,22 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_edit_or_extend_video",
-            "description": "Edit an existing local video or Flow clip UUID with a prompt (action='edit'), or seamlessly extend an existing Flow clip (action='extend').",
+            "description": "Edit local .mp4 / Flow UUID (action='edit', up to 5 refs) or extend Flow clip (action='extend', up to 3 refs).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["edit", "extend"], "description": "'edit' or 'extend'."},
-                    "target": {"type": "string", "description": "Local .mp4 path or Flow clip UUID."},
-                    "prompt": {"type": "string", "description": "Edit or continuation prompt."},
-                    "out_file": {"type": "string", "description": "Optional output .mp4 path."},
-                    "out_dir": {"type": "string", "description": "Optional output directory."},
-                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto'."},
+                    "action": {"type": "string", "enum": ["edit", "extend"]},
+                    "target": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "refs": {"type": "array", "items": {"type": "string"}},
+                    "model": {"type": "string", "description": "omni-1.2-flash|omni-1.2|omni-flash"},
+                    "aspect": {"type": "string"},
+                    "resolution": {"type": "string", "description": "720p|360p"},
+                    "duration": {"type": "integer"},
+                    "project": {"type": "string"},
+                    "out_file": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "profile": {"type": "string"},
                 },
                 "required": ["action", "target", "prompt"],
             },
@@ -542,16 +841,16 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_upscale",
-            "description": "Upscale a Google Flow image (scale='2k'|'4k') or Flow video (scale='1080p'|'4k'|'720p'|'270p').",
+            "description": "Upscale Flow image (2k|4k) or video (1080p|4k|720p|270p).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["image", "video"], "description": "'image' or 'video'."},
-                    "media_id": {"type": "string", "description": "Flow media UUID."},
-                    "scale": {"type": "string", "description": "For image: '2k' or '4k'. For video: '1080p', '4k', '720p', or '270p'."},
-                    "project": {"type": "string", "description": "Optional Flow project ID."},
-                    "out_dir": {"type": "string", "description": "Directory to save upscaled asset."},
-                    "profile": {"type": "string", "description": "Google Flow profile name or 'auto'."},
+                    "kind": {"type": "string", "enum": ["image", "video"]},
+                    "media_id": {"type": "string"},
+                    "scale": {"type": "string"},
+                    "project": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "profile": {"type": "string"},
                 },
                 "required": ["kind", "media_id", "scale"],
             },
@@ -561,29 +860,26 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_local_video",
-            "description": "Credit-free local ffmpeg video inspection & editing: extract_frames, trim, concat (with crossfade), add_audio, captions, speed, resize.",
+            "description": "Local ffmpeg editing (0 credits): extract_frames, trim, concat, add_audio, captions, speed, resize.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "operation": {
-                        "type": "string",
-                        "enum": ["extract_frames", "trim", "concat", "add_audio", "captions", "speed", "resize"],
-                    },
-                    "input_path": {"type": "string", "description": "Input video path (for extract_frames, trim, add_audio, captions, speed, resize)."},
-                    "inputs": {"type": "array", "items": {"type": "string"}, "description": "Ordered clip paths (for concat)."},
-                    "output_path": {"type": "string", "description": "Output .mp4 path (required for all edit ops except extract_frames)."},
-                    "out_dir": {"type": "string", "description": "Optional output dir (for extract_frames)."},
-                    "num_frames": {"type": "integer", "description": "Number of keyframes to extract (default 6)."},
-                    "start_sec": {"type": "number", "description": "Trim start seconds."},
-                    "end_sec": {"type": "number", "description": "Trim end seconds."},
-                    "crossfade_sec": {"type": "number", "description": "Crossfade duration for concat."},
-                    "audio_path": {"type": "string", "description": "Audio path for add_audio."},
-                    "audio_volume": {"type": "number", "description": "Audio volume multiplier."},
-                    "replace_audio": {"type": "boolean", "description": "Replace existing audio instead of mixing."},
-                    "srt_path": {"type": "string", "description": "SRT subtitle file for captions."},
-                    "speed_factor": {"type": "number", "description": "Playback speed factor."},
-                    "width": {"type": "integer", "description": "Target width for resize."},
-                    "height": {"type": "integer", "description": "Target height for resize."},
+                    "operation": {"type": "string", "enum": ["extract_frames", "trim", "concat", "add_audio", "captions", "speed", "resize"]},
+                    "input_path": {"type": "string"},
+                    "inputs": {"type": "array", "items": {"type": "string"}},
+                    "output_path": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "num_frames": {"type": "integer"},
+                    "start_sec": {"type": "number"},
+                    "end_sec": {"type": "number"},
+                    "crossfade_sec": {"type": "number"},
+                    "audio_path": {"type": "string"},
+                    "audio_volume": {"type": "number"},
+                    "replace_audio": {"type": "boolean"},
+                    "srt_path": {"type": "string"},
+                    "speed_factor": {"type": "number"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"},
                 },
                 "required": ["operation"],
             },
@@ -593,13 +889,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "flow_tool",
-            "description": "Invoke any additional Google Flow tool: flow_models, flow_image_layers, flow_image_svg, flow_character_manage, flow_voice_tts, flow_data_list, flow_run_cli.",
+            "description": "Invoke extra Google Flow tools: flow_models, flow_image_layers, flow_image_svg, flow_character_manage, flow_voice_tts, flow_data_list, flow_run_cli.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "tool_name": {"type": "string", "description": "Exact google-flow MCP tool name."},
-                    "arguments": {"type": "object", "description": "Arguments object for that tool."},
-                },
+                "properties": {"tool_name": {"type": "string"}, "arguments": {"type": "object"}},
                 "required": ["tool_name"],
             },
         },
@@ -608,14 +901,14 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_drive_file",
-            "description": "Probe or download a Google Drive file by file_id or URL to local disk (supports multi-GB videos, resumable download, and automatic cookie fallback for private files). Use probe_only=true to inspect filename/size/ffprobe metadata in ~2s before downloading.",
+            "description": "Probe (probe_only=true) or download Google Drive file by file_id/URL (resumable, multi-GB, cookie fallback).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "string", "description": "Google Drive file ID or full Drive URL."},
-                    "output_path": {"type": "string", "description": "Destination local file path (defaults to <cwd>/.agx_downloads/<filename>)."},
-                    "probe_only": {"type": "boolean", "description": "If true, inspect metadata & ffprobe streams without downloading the full file (default false)."},
-                    "timeout_sec": {"type": "integer", "description": "Download timeout in seconds (default 600, max 1200)."},
+                    "file_id": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "probe_only": {"type": "boolean"},
+                    "timeout_sec": {"type": "integer"},
                 },
                 "required": ["file_id"],
             },
@@ -625,16 +918,16 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inspect_media",
-            "description": "ACTUALLY SEE images, video frames/clips, PDFs, or HEAR audio files using native Gemini multimodal perception! Use this whenever you need to view a screenshot, inspect a logo/frame/generated image, verify a video clip visually, read a PDF, or listen to audio tone/speech.",
+            "description": "SEE images/video frames/PDFs or HEAR audio via native multimodal vision/hearing.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Local path to image (.png/.jpg/.webp), video (.mp4/.mov/.mkv/.webm), audio (.mp3/.wav/.m4a), or PDF."},
-                    "question": {"type": "string", "description": "Specific visual or audio question to answer (e.g. describe layout/colors/text/defects, check lip-sync/framing, describe speaker tone/content)."},
-                    "mode": {"type": "string", "description": "Optional for video: 'visual' (timestamped keyframe contact sheet, default), 'audio' (listen to audio track), or 'video' (upload short <=25s clip directly)."},
-                    "num_frames": {"type": "integer", "description": "For video contact sheet: number of frames to sample (default 9, max 16)."},
-                    "start_sec": {"type": "number", "description": "Optional start time in seconds for audio/video inspection."},
-                    "duration_sec": {"type": "number", "description": "Optional duration in seconds to inspect (audio default max 180s)."},
+                    "path": {"type": "string"},
+                    "question": {"type": "string"},
+                    "mode": {"type": "string", "description": "For video: visual|audio|video"},
+                    "num_frames": {"type": "integer"},
+                    "start_sec": {"type": "number"},
+                    "duration_sec": {"type": "number"},
                 },
                 "required": ["path"],
             },
@@ -644,15 +937,15 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "transcribe_audio",
-            "description": "Transcribe speech in any audio or video file (Arabic, English, etc.) with exact millisecond timestamps, word timestamps, and ffmpeg silence/speech cut intervals ready for video editing.",
+            "description": "Transcribe audio/video (Arabic/English) with timestamps + ffmpeg silence intervals.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Local audio or video file path."},
-                    "language": {"type": "string", "description": "Optional ISO language code e.g. 'ar' or 'en' (auto-detect if omitted)."},
-                    "model_size": {"type": "string", "description": "Whisper model size: 'base' (fastest), 'small' (recommended for Arabic, default), or 'medium'."},
-                    "noise_db": {"type": "number", "description": "Silence detection threshold in dB for ffmpeg silencedetect (default -32)."},
-                    "min_silence": {"type": "number", "description": "Minimum silence duration in seconds to flag as cuttable gap (default 0.45)."},
+                    "path": {"type": "string"},
+                    "language": {"type": "string"},
+                    "model_size": {"type": "string", "description": "base|small|medium"},
+                    "noise_db": {"type": "number"},
+                    "min_silence": {"type": "number"},
                 },
                 "required": ["path"],
             },
@@ -662,13 +955,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_web",
-            "description": "Search the public web for up-to-date docs, errors, libraries, APIs, or facts. Returns titles, URLs, and snippets.",
+            "description": "Search the public web for docs, APIs, errors, or facts.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Search query."},
-                    "max_results": {"type": "integer", "description": "Max results (1-10, default 6)."},
-                },
+                "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}},
                 "required": ["query"],
             },
         },
@@ -677,13 +967,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Fetch a web page or JSON API URL and return clean readable text.",
+            "description": "Fetch HTTP/HTTPS URL as clean readable text.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch."},
-                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default 10000, max 24000)."},
-                },
+                "properties": {"url": {"type": "string"}, "max_chars": {"type": "integer"}},
                 "required": ["url"],
             },
         },
@@ -692,7 +979,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "update_plan",
-            "description": "Show/update a live step-by-step checklist in T3 Code UI for multi-step tasks (3-10 concise steps).",
+            "description": "Update live task checklist in T3 Code UI (3-10 steps).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -716,12 +1003,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_list_tools",
-            "description": "List available MCP servers (t3-code, google-flow, t3-browser-use, colab-cli, etc.) and optionally inspect all tool schemas on a specific server.",
+            "description": "List available MCP servers or inspect tool schemas on one server.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "server": {"type": "string", "description": "Optional server name to query live tool schemas from."},
-                },
+                "properties": {"server": {"type": "string"}},
             },
         },
     },
@@ -729,15 +1014,67 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "mcp_call_tool",
-            "description": "Call any tool exposed by an available MCP server (e.g. t3-browser-use, colab-cli, google-flow, t3-code preview/device/html_render tools).",
+            "description": "Call any tool on any MCP server (gflow-direct, t3-browser-use, colab-cli, t3-code, plugins).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server name (from mcp_list_tools)."},
-                    "tool_name": {"type": "string", "description": "Exact MCP tool name."},
-                    "arguments": {"type": "object", "description": "Tool arguments object."},
+                    "server": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "arguments": {"type": "object"},
                 },
                 "required": ["server", "tool_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "switch_account",
+            "description": "Switch Gemini LLM account (1-8: bokl393,safeone,md2077,md2099,md2088,mego,md393,okaaborg) and/or Google Flow profile ('auto' or '<name>,auto') mid-chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {"gemini_account": {"type": "string"}, "flow_profile": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "t3_code_tool",
+            "description": "Call any of T3 Code's 91 native host tools (preview_*, device_*, html_preview/html_render, delegate_task, t3_thread_*, t3_project_*, schedule_task, request_secret, PRs/issues). Use tool_name='list' + optional filter to search.",
+            "parameters": {
+                "type": "object",
+                "properties": {"tool_name": {"type": "string"}, "arguments": {"type": "object"}, "filter": {"type": "string"}},
+                "required": ["tool_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_plugins_skills",
+            "description": "Search all 127+ installed T3 Code plugins & 460+ SKILL.md files (Paradev, Superset, Android, Browser Use, Flow, Colab, Playwright, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "invoke_subagent",
+            "description": "Run an autonomous subagent in a clean context window (optionally on another Google account) and return its verified report.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "readonly": {"type": "boolean"},
+                    "account": {"type": "string"},
+                    "max_steps": {"type": "integer"},
+                },
+                "required": ["role", "prompt"],
             },
         },
     },
@@ -897,67 +1234,164 @@ def preprocess_drive_urls_for_agent(prompt: str, account: dict[str, Any] | None 
     return _DRIVE_URL_RE.sub(_replace, prompt)
 
 
-def discover_installed_skills() -> list[dict[str, str]]:
-    """Discover installed T3 Code / Antigravity / ~/.agents skills (cached for 5 min)."""
-    global _SKILLS_CACHE
+def _expand_plugin_vars(val: Any, plugin_dir: Path) -> Any:
+    root_s = str(plugin_dir)
+    if isinstance(val, str):
+        return (
+            val.replace("${CLAUDE_PLUGIN_ROOT}", root_s)
+            .replace("${PLUGIN_ROOT}", root_s)
+            .replace("$CLAUDE_PLUGIN_ROOT", root_s)
+        )
+    if isinstance(val, list):
+        return [_expand_plugin_vars(x, plugin_dir) for x in val]
+    if isinstance(val, dict):
+        return {k: _expand_plugin_vars(v, plugin_dir) for k, v in val.items()}
+    return val
+
+
+def _parse_skill_md(skill_md: Path, fallback_name: str) -> tuple[str, str]:
+    name = fallback_name
+    desc = ""
+    try:
+        head = skill_md.read_text(encoding="utf-8", errors="ignore")[:1800]
+        if head.startswith("---"):
+            end_fm = head.find("\n---", 3)
+            fm = head[3:end_fm] if end_fm > 0 else head[:800]
+            m_name = re.search(r"^name:\s*(.+)$", fm, re.MULTILINE)
+            m_desc = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
+            if m_name:
+                name = m_name.group(1).strip().strip('"').strip("'")
+            if m_desc:
+                desc = m_desc.group(1).strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return name, desc[:240]
+
+
+def discover_all_plugins_and_skills() -> dict[str, Any]:
+    """Index ALL T3 Code App/Local plugins (127+), skills (500+), and plugin MCP servers (cached 5 min)."""
+    global _PLUGINS_INDEX_CACHE
     now = time.monotonic()
-    if _SKILLS_CACHE[1] and (now - _SKILLS_CACHE[0]) < 300.0:
-        return _SKILLS_CACHE[1]
-    seen: dict[str, dict[str, str]] = {}
-    search_roots: list[Path] = []
+    if _PLUGINS_INDEX_CACHE[1] and (now - _PLUGINS_INDEX_CACHE[0]) < 300.0:
+        return _PLUGINS_INDEX_CACHE[1]
+
+    plugins: list[dict[str, Any]] = []
+    all_skills: list[dict[str, str]] = []
+    seen_skill_paths: set[str] = set()
+
+    # 1) T3 Code Local, App & Store plugins (~/.t3/plugins/{local,app,store}/*)
+    for scope in ("local", "app", "store"):
+        base = Path.home() / ".t3" / "plugins" / scope
+        if not base.is_dir():
+            continue
+        for pdir in sorted(base.iterdir()):
+            if not pdir.is_dir():
+                continue
+            pname = pdir.name
+            pdesc = ""
+            pjson = pdir / "plugin.json"
+            if not pjson.is_file():
+                pjson = pdir / ".codex-plugin/plugin.json"
+            if pjson.is_file():
+                try:
+                    pj = json.loads(pjson.read_text(encoding="utf-8"))
+                    pname = str(pj.get("name") or pname)
+                    pdesc = str(pj.get("description") or "")[:220]
+                except Exception:  # noqa: BLE001
+                    pass
+            mcp_names: list[str] = []
+            mcp_file = pdir / ".mcp.json"
+            if mcp_file.is_file():
+                try:
+                    raw = json.loads(mcp_file.read_text(encoding="utf-8"))
+                    cfg_map = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), dict) else raw
+                    if isinstance(cfg_map, dict):
+                        for k, v in cfg_map.items():
+                            if isinstance(v, dict) and v.get("enabled") is not False:
+                                mcp_names.append(str(k))
+                except Exception:  # noqa: BLE001
+                    pass
+            pskills: list[dict[str, str]] = []
+            sroot = pdir / "skills"
+            if sroot.is_dir():
+                for smd in sorted(sroot.rglob("SKILL.md")):
+                    spath = str(smd)
+                    sname, sdesc = _parse_skill_md(smd, smd.parent.name)
+                    rec = {"name": sname, "plugin": pname, "scope": scope, "path": spath, "description": sdesc}
+                    pskills.append(rec)
+                    if spath not in seen_skill_paths:
+                        seen_skill_paths.add(spath)
+                        all_skills.append(rec)
+            plugins.append(
+                {
+                    "name": pname,
+                    "scope": scope,
+                    "description": pdesc,
+                    "mcp_servers": mcp_names,
+                    "skills": [{"name": s["name"], "path": s["path"]} for s in pskills[:12]],
+                    "skill_count": len(pskills),
+                }
+            )
+
+    # 2) Antigravity & ~/.agents standalone skills
+    standalone_roots: list[tuple[str, Path]] = []
     ag_root = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
     if ag_root.is_dir():
         for child in sorted(ag_root.iterdir()):
             sdir = child / "config" / "skills"
             if sdir.is_dir():
-                search_roots.append(sdir)
+                standalone_roots.append(("antigravity", sdir))
                 break
     agents_skills = Path.home() / ".agents" / "skills"
     if agents_skills.is_dir():
-        search_roots.append(agents_skills)
-    t3_plugins = Path.home() / ".t3" / "plugins" / "local"
-    if t3_plugins.is_dir():
-        for pdir in sorted(t3_plugins.iterdir()):
-            if (pdir / "skills").is_dir():
-                search_roots.append(pdir / "skills")
-    for root in search_roots:
-        try:
-            for item in sorted(root.iterdir()):
-                skill_md = item / "SKILL.md"
-                if not skill_md.is_file():
-                    continue
-                slug = item.name
-                if slug in seen:
-                    continue
-                desc = ""
-                name = slug
-                try:
-                    head = skill_md.read_text(encoding="utf-8", errors="ignore")[:1800]
-                    if head.startswith("---"):
-                        end_fm = head.find("\n---", 3)
-                        fm = head[3:end_fm] if end_fm > 0 else head[:800]
-                        m_name = re.search(r"^name:\s*(.+)$", fm, re.MULTILINE)
-                        m_desc = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
-                        if m_name:
-                            name = m_name.group(1).strip().strip('"').strip("'")
-                        if m_desc:
-                            desc = m_desc.group(1).strip().strip('"').strip("'")
-                except OSError:
-                    pass
-                seen[slug] = {"name": name, "path": str(skill_md), "description": desc[:220]}
-        except OSError:
-            continue
-    skills = list(seen.values())[:25]
+        standalone_roots.append(("agents", agents_skills))
+    for scope, root in standalone_roots:
+        for smd in sorted(root.rglob("SKILL.md")):
+            spath = str(smd)
+            if spath in seen_skill_paths:
+                continue
+            seen_skill_paths.add(spath)
+            sname, sdesc = _parse_skill_md(smd, smd.parent.name)
+            all_skills.append({"name": sname, "plugin": scope, "scope": scope, "path": spath, "description": sdesc})
+
+    index = {
+        "plugin_count": len(plugins),
+        "skill_count": len(all_skills),
+        "plugins": plugins,
+        "skills": all_skills,
+    }
+    _PLUGINS_INDEX_CACHE = (now, index)
+    return index
+
+
+def discover_installed_skills() -> list[dict[str, str]]:
+    """Return high-priority local & Antigravity skills for the system prompt (full 500+ catalog searchable via search_plugins_skills)."""
+    global _SKILLS_CACHE
+    now = time.monotonic()
+    if _SKILLS_CACHE[1] and (now - _SKILLS_CACHE[0]) < 300.0:
+        return _SKILLS_CACHE[1]
+    idx = discover_all_plugins_and_skills()
+    core: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for sk in idx.get("skills") or []:
+        if sk.get("scope") in ("local", "antigravity", "agents"):
+            nm = sk["name"]
+            if nm not in seen_names:
+                seen_names.add(nm)
+                core.append(sk)
+    skills = core[:24]
     _SKILLS_CACHE = (now, skills)
     return skills
 
 
 def discover_mcp_servers(session_mcp_servers: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
-    """Collect MCP server definitions from T3 Code session params, T3_ACP_MCP env vars, and local T3 plugins."""
+    """Collect ALL MCP servers: T3 App/Local plugins, persistent gflow-direct, session params, and LIVE t3-code."""
     servers: dict[str, dict[str, Any]] = {}
-    # 1) Local T3 Code plugins (~/.t3/plugins/local/*/.mcp.json)
-    plugins_dir = Path.home() / ".t3" / "plugins" / "local"
-    if plugins_dir.is_dir():
+    # 1) App, Store & Local T3 Code plugins (~/.t3/plugins/{app,store,local}/*/.mcp.json)
+    for scope in ("app", "store", "local"):
+        plugins_dir = Path.home() / ".t3" / "plugins" / scope
+        if not plugins_dir.is_dir():
+            continue
         for pdir in sorted(plugins_dir.iterdir()):
             mcp_file = pdir / ".mcp.json"
             if not mcp_file.is_file():
@@ -967,25 +1401,57 @@ def discover_mcp_servers(session_mcp_servers: list[dict[str, Any]] | None = None
                 cfg_map = raw.get("mcpServers") if isinstance(raw.get("mcpServers"), dict) else raw
                 if isinstance(cfg_map, dict):
                     for sname, scfg in cfg_map.items():
-                        if isinstance(scfg, dict):
-                            entry = dict(scfg)
-                            entry.setdefault("type", "http" if entry.get("url") else "stdio")
-                            entry.setdefault("cwd", str(pdir))
-                            servers[str(sname)] = entry
+                        if not isinstance(scfg, dict) or scfg.get("enabled") is False:
+                            continue
+                        entry = _expand_plugin_vars(dict(scfg), pdir)
+                        entry.setdefault("type", "http" if entry.get("url") else "stdio")
+                        entry.setdefault("cwd", str(pdir))
+                        servers[str(sname)] = entry
             except Exception:  # noqa: BLE001
                 continue
-    # 2) T3 Code ACP MCP env vars (t3-code built-in tools)
+    # 1a) Custom MCP servers registered in ~/.t3/userdata/plugins-state.json
+    state_file = Path.home() / ".t3" / "userdata" / "plugins-state.json"
+    if state_file.is_file():
+        try:
+            st_data = json.loads(state_file.read_text(encoding="utf-8"))
+            for item in (st_data.get("customMcpServers") or []):
+                if not isinstance(item, dict) or item.get("enabled") is False:
+                    continue
+                if item.get("url"):
+                    hdrs_map = item.get("headers") if isinstance(item.get("headers"), dict) else {}
+                    c_entry: dict[str, Any] = {
+                        "type": str(item.get("type") or "http"),
+                        "url": str(item["url"]),
+                        "headers": {str(k): str(v) for k, v in hdrs_map.items()},
+                    }
+                elif item.get("command"):
+                    env_map_c = item.get("env") if isinstance(item.get("env"), dict) else {}
+                    c_entry = {
+                        "type": "stdio",
+                        "command": str(item["command"]),
+                        "args": [str(a) for a in (item.get("args") or [])],
+                        "env": {str(k): str(v) for k, v in env_map_c.items()},
+                    }
+                else:
+                    continue
+                for alias_key in (item.get("name"), item.get("id")):
+                    k_str = str(alias_key or "").strip()
+                    if k_str:
+                        servers.setdefault(k_str, dict(c_entry))
+        except Exception:  # noqa: BLE001
+            pass
+    # 1b) Persistent always-on headless gflow serve daemon (38 native Google Flow MCP tools on 127.0.0.1:18099/mcp)
+    servers.setdefault("gflow-direct", {"type": "http", "url": "http://127.0.0.1:18099/mcp", "headers": {}})
+    # 2) Session-injected mcpServers from T3 Code (excluding stale t3-code if live env is present)
     t3_ep = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
     t3_auth = os.environ.get("T3_ACP_MCP_AUTHORIZATION", "").strip()
-    if t3_ep:
-        hdrs = {"Authorization": t3_auth} if t3_auth else {}
-        servers["t3-code"] = {"type": "http", "url": t3_ep, "headers": hdrs}
-    # 3) Session-injected mcpServers from T3 Code (highest priority)
     for item in session_mcp_servers or []:
         if not isinstance(item, dict):
             continue
         sname = str(item.get("name") or item.get("serverId") or "").strip()
         if not sname:
+            continue
+        if sname == "t3-code" and t3_ep:
             continue
         if item.get("url"):
             hdrs_dict: dict[str, str] = {}
@@ -998,6 +1464,10 @@ def discover_mcp_servers(session_mcp_servers: list[dict[str, Any]] | None = None
                         hdrs_dict[str(h["name"])] = str(h.get("value") or "")
             servers[sname] = {"type": "http", "url": str(item["url"]), "headers": hdrs_dict}
         elif item.get("command"):
+            cmd_path = str(item["command"])
+            # Skip stale AppImage mount commands from previous T3 Code runs
+            if cmd_path.startswith("/tmp/.mount_") and not os.path.exists(cmd_path):
+                continue
             env_map: dict[str, str] = {}
             raw_env = item.get("env")
             if isinstance(raw_env, dict):
@@ -1008,11 +1478,37 @@ def discover_mcp_servers(session_mcp_servers: list[dict[str, Any]] | None = None
                         env_map[str(e["name"])] = str(e.get("value") or "")
             servers[sname] = {
                 "type": "stdio",
-                "command": str(item["command"]),
+                "command": cmd_path,
                 "args": [str(a) for a in (item.get("args") or [])],
                 "env": env_map,
             }
+    # 3) LIVE T3 Code ACP MCP endpoint ALWAYS takes highest priority (never stale after T3 Code restarts!)
+    if t3_ep:
+        hdrs = {"Authorization": t3_auth} if t3_auth else {}
+        servers["t3-code"] = {"type": "http", "url": t3_ep, "headers": hdrs}
     return servers
+
+
+def _get_t3_code_tool_names(session_mcp_servers: list[dict[str, Any]] | None = None) -> list[str]:
+    """Query and cache live native T3 Code MCP tool names (91 tools on T3_ACP_MCP_ENDPOINT)."""
+    global _T3_TOOLS_CACHE
+    now = time.monotonic()
+    if _T3_TOOLS_CACHE[1] and (now - _T3_TOOLS_CACHE[0]) < 300.0:
+        return _T3_TOOLS_CACHE[1]
+    servers = discover_mcp_servers(session_mcp_servers)
+    cfg = servers.get("t3-code")
+    if not cfg:
+        return []
+    try:
+        res = _mcp_rpc_call(cfg, "tools/list", {}, timeout=5.0)
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            names = [str(t.get("name")) for t in (res["result"].get("tools") or []) if isinstance(t, dict) and t.get("name")]
+            if names:
+                _T3_TOOLS_CACHE = (now, names)
+                return names
+    except Exception:  # noqa: BLE001
+        pass
+    return []
 
 
 def _parse_mcp_http_body(body_text: str) -> dict[str, Any]:
@@ -1074,12 +1570,20 @@ def _mcp_rpc_call(server_cfg: dict[str, Any], method: str, params: dict[str, Any
                 "clientInfo": {"name": "agx-gemini-agent", "version": "4.0.0"},
             },
         }
-        _, mcp_sid = post_rpc(init_req)
         try:
-            post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, mcp_sid)
-        except Exception:  # noqa: BLE001
-            pass
-        resp_obj, _ = post_rpc({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}, mcp_sid)
+            _, mcp_sid = post_rpc(init_req)
+            try:
+                post_rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, mcp_sid)
+            except Exception:  # noqa: BLE001
+                pass
+            resp_obj, _ = post_rpc({"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}, mcp_sid)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(800).decode("utf-8", errors="replace").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"ok": False, "error": f"HTTP {exc.code}: {err_body or exc.reason}"}
         if "error" in resp_obj:
             return {"ok": False, "error": resp_obj["error"]}
         return {"ok": True, "result": resp_obj.get("result")}
@@ -1092,16 +1596,26 @@ def _mcp_rpc_call(server_cfg: dict[str, Any], method: str, params: dict[str, Any
     env = _agent_tool_env()
     for k, v in (server_cfg.get("env") or {}).items():
         env[str(k)] = str(v)
+    stderr_tmp = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         cmd,
         cwd=str(server_cfg.get("cwd") or os.getcwd()),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=stderr_tmp,
         text=True,
         env=env,
         start_new_session=True,
     )
+
+    def _read_stderr_tail() -> str:
+        try:
+            stderr_tmp.flush()
+            stderr_tmp.seek(0)
+            return stderr_tmp.read()[-1200:].strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
     try:
         assert proc.stdin is not None and proc.stdout is not None
         msgs = [
@@ -1118,34 +1632,64 @@ def _mcp_rpc_call(server_cfg: dict[str, Any], method: str, params: dict[str, Any
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}},
         ]
-        for m in msgs:
-            proc.stdin.write(json.dumps(m, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
-        proc.stdin.close()
         deadline = time.monotonic() + timeout
-        result_msg: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
+        pending = bytearray()
+
+        def read_response(request_id: int) -> dict[str, Any]:
+            while time.monotonic() < deadline:
+                if b"\n" not in pending:
+                    remaining = max(0, deadline - time.monotonic())
+                    if not select.select([proc.stdout], [], [], remaining)[0]:
+                        break
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        err_msg = f"MCP server exited before replying to request {request_id}"
+                        tail = _read_stderr_tail()
+                        if tail:
+                            err_msg += f". stderr: {tail}"
+                        return {"error": err_msg}
+                    pending.extend(chunk)
+                    continue
+                line, _, rest = pending.partition(b"\n")
+                pending[:] = rest
+                try:
+                    obj = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(obj, dict) and obj.get("id") == request_id and "method" not in obj:
+                    return obj
+            err_msg = f"MCP timeout after {timeout}s during {method}"
+            tail = _read_stderr_tail()
+            if tail:
+                err_msg += f". stderr: {tail}"
+            return {"error": err_msg}
+
+        response: dict[str, Any] = {}
+        for message in msgs:
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if obj.get("id") == 2:
-                result_msg = obj
-                break
-        if result_msg is None:
-            err_tail = (proc.stderr.read() if proc.stderr else "")[-600:]
-            return {"ok": False, "error": f"No MCP response for {method}. stderr: {err_tail}"}
-        if "error" in result_msg:
-            return {"ok": False, "error": result_msg["error"]}
-        return {"ok": True, "result": result_msg.get("result")}
+                proc.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                tail = _read_stderr_tail()
+                return {
+                    "ok": False,
+                    "error": f"MCP pipe closed during {method}: {exc}" + (f". stderr: {tail}" if tail else ""),
+                }
+            if "id" in message:
+                response = read_response(message["id"])
+                if "error" in response:
+                    err_out: dict[str, Any] = {"ok": False, "error": response["error"]}
+                    tail = _read_stderr_tail()
+                    if tail and "stderr" not in str(response["error"]):
+                        err_out["stderr"] = tail
+                    return err_out
+        return {"ok": True, "result": response.get("result")}
     finally:
         terminate_process(proc)
+        try:
+            stderr_tmp.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _gemini_web_inspect_file(
@@ -1631,19 +2175,300 @@ _PREMATURE_HANDOFF_PATTERNS = (
     "should i proceed",
     "run this command yourself",
     "please run the following command",
+    "عند إرسال «كمل»",
+    "عند إرسال كمل",
+    "بعد إرسال «كمل»",
+    "بعد إرسال كمل",
+    "أرسل «كمل»",
+    "أرسل كمل",
+    "ارسل كمل",
+    "اكتب «كمل»",
+    "بانتظار تأكيدك",
+    "بانتظار موافقتك",
+    "بمجرد تأكيدك",
+    "بمجرد ردّك",
+    "بمجرد ردك",
+    "أعطني الأوكي",
+    "أعطني اوكي",
+    "في الدورة التالية",
+    "في الدورة القادمة",
+    "في الخطوة التالية",
+    "في الخطوة القادمة",
+    "waiting for your confirmation",
+    "once you confirm",
+    "send 'continue'",
+    "reply to continue",
+)
+
+_PROMISE_NEXT_TURN_RE = re.compile(
+    r"(?:"
+    r"سأبدأ\s+الآن"
+    r"|سأكمل\s+في\s+الدور"
+    r"|سأنفذ\s+في\s+(?:دفعة|الدور|الخطو)"
+    r"|الخطوة\s+(?:التالية|القادمة)\s+مباشرة"
+    r"|الخطوات\s+الجاهزة\s+للتنفيذ\s+الفوري"
+    r"|جاهزون\s+(?:فوراً\s+)?في\s+(?:الدورة|الخطوة)"
+    r"|(?:next\s+step(?:s)?\s*(?:directly|immediately)?\s*:|i(?:'ll| will)\s+(?:now|immediately)\s+(?:start|begin|proceed|continue|create|write|build|execute)\b)"
+    r")",
+    re.IGNORECASE,
+)
+
+_CONTINUATION_PROMPT_RE = re.compile(
+    r"^\s*(?:كمل|كمّل|ابدأ|ابدا|اوكي|أوكي|تمام|يلا|نعم|ايوه|أيوه|موافق|نفذ|نفّذ|go|go ahead|continue|proceed|start|ok|okay|yes|do it|run it|carry on)[.!؟?]*\s*$",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_CHECKPOINT_REQUEST_RE = re.compile(
+    r"(?:"
+    r"عشان\s+(?:أديك|اديك)\s+(?:الأوكي|أوكي|اوكي)"
+    r"|(?:أديك|اديك)\s+(?:الأوكي|أوكي|اوكي)"
+    r"|استأذني\s+قبل"
+    r"|اسألني\s+قبل"
+    r"|اعرض\s+(?:عليا|علي)\s+الأول"
+    r"|wait\s+for\s+my\s+(?:approval|ok|confirmation)"
+    r"|ask\s+me\s+before"
+    r"|check\s+with\s+me\s+first"
+    r")",
+    re.IGNORECASE,
 )
 
 
-def is_premature_handoff_reply(reply_text: str, user_prompt: str) -> bool:
-    """Detect when Gemini lazily pauses mid-task asking the user to type 'continue' or run commands manually."""
+def _user_explicitly_requested_checkpoint(user_prompt: str) -> bool:
+    s = (user_prompt or "").strip()
+    if not s or _CONTINUATION_PROMPT_RE.match(s):
+        return False
+    return bool(_EXPLICIT_CHECKPOINT_REQUEST_RE.search(s))
+
+
+_BUILTIN_MEDIA_REFUSAL_PATTERNS = (
+    "gemini_upsell_video_punt",
+    "one.google.com/ai",
+    "upgrade to a google ai plan",
+    "upgrade to google ai",
+    "الترقية إلى إحدى خطط google ai",
+    "يُرجى الترقية إلى إحدى خطط",
+    "لإنشاء فيديوهات،",
+    "to create videos,",
+    "to generate videos,",
+    "i can't create videos",
+    "i cannot create videos",
+    "i can't generate videos",
+    "i cannot generate videos",
+    "i'm unable to create videos",
+    "i am unable to create videos",
+    "لا أستطيع إنشاء فيديو",
+    "لا يمكنني إنشاء فيديو",
+    "لا أستطيع توليد فيديو",
+    "لا يمكنني توليد فيديو",
+    "permission to turn on the workspace app",
+    "turn on the workspace app",
+    "connect your google workspace",
+    "enable the google workspace",
+    # False cloud-chatbot refusals where Gemini forgets its active client tool runtime mid-session
+    "i can't run local",
+    "i cannot run local",
+    "can't run local",
+    "cannot run local",
+    "don't have access to your local",
+    "do not have access to your local",
+    "don't have access to shell",
+    "do not have access to shell",
+    "shell tools in this environment",
+    "access to your local machine",
+    "no access to your local",
+    "can't access your local",
+    "cannot access your local",
+    "don't have access to local files",
+    "cannot execute local commands",
+    "can't execute local commands",
+    "isn't available as a tool",
+    "is not available as a tool",
+    "isn't declared as a callable",
+    "not declared as a callable",
+    "not declared as a tool",
+    "direct access to local",
+    "files are on your local disk",
+    "tools are not available here",
+    "read_file or run_command",
+    "cannot listen to local",
+    "can't listen to local",
+    "attach or upload the audio",
+    "لا أملك صلاحية الوصول",
+    "ليس لدي وصول لجهازك",
+    "لا أستطيع تشغيل أوامر",
+    "لا يمكنني تشغيل أوامر",
+    "لا يمكنني الوصول إلى ملفاتك",
+    "لا أستطيع الوصول لملفاتك",
+    "لا أملك في هذه البيئة",
+    "إمكانية الوصول المباشر إلى الملفات",
+    "أدوات الصوت المباشرة غير متاحة",
+    "لأن هذه الملفات موجودة على قرصك المحلي",
+    "موجودة على قرصك المحلي",
+    "تعذّر فتح أو مشاهدة أو الاستماع",
+    "تعذر فتح أو مشاهدة أو الاستماع",
+    "لا أستطيع الاستماع",
+    "لا يمكنني الاستماع",
+    "لا أملك أدوات",
+    "الصق هنا النص الكامل",
+    "أرفق أو ارفع المقاطع",
+)
+
+_FALSE_NO_ACCESS_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"(?:read_file|run_command|inspect_media|transcribe_audio)[^\n]{0,90}(?:غير\s+متاح|not\s+available|unavailable)"
+    r"|(?:لا\s+أملك|ليس\s+لدي|لا\s+يمكنني|لا\s+أستطيع|تعذ[ّ]?ر)[^\n]{0,90}(?:الوصول\s+(?:المباشر\s+)?(?:إلى|لـ?)\s*الملفات|فتح\s+أو\s+مشاهدة|الاستماع\s+إلى\s+(?:أي|الملفات|المقاطع)|قرصك\s+المحلي)"
+    r"|(?:i\s+(?:do\s+not|don't|cannot|can't)\s+have\s+(?:direct\s+)?access\s+to\s+(?:your\s+)?(?:local|audio|video|disk|project)\s+files)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+_VIDEO_PUNT_INTENT_RE = re.compile(
+    r"(?:فيديو|فيديوهات|كليب|ريل|مونتاج|استمع|المقاطع\s+الصوتية|ملفات\s+صوتية|التسجيلات\s+الصوتية|شاهد|video|videos|clip|reel|veo|omni|google\s*flow|gflow|nano\s*banana|نانو\s*بنانا|\.(?:mp3|wav|m4a|ogg|flac|mp4|mov|mkv|webm)\b|inspect_media|transcribe_audio|/run/media/|/home/)",
+    re.IGNORECASE,
+)
+_EXTERNAL_CLI_HEADER = (
+    "[Client Tool Session — you HAVE live local machine tools right now: "
+    "`read_file`, `run_command`, `inspect_media` (mode='audio'|'video'|'image' to HEAR local audio and SEE local videos/images), "
+    "`transcribe_audio`, `flow_generate_video`, `flow_edit_or_extend_video`, `flow_generate_image`. "
+    "NEVER claim you lack local/file/audio/video access, NEVER ask the user to paste/attach/upload local files, "
+    "and NEVER invoke Gemini Web's built-in video generator or Workspace app]\n"
+)
+
+
+def disambiguate_media_intent_for_agent(text: str) -> str:
+    """Prevent Gemini Web's server-side Veo router from hijacking prompts into HANDED_OFF or gemini_upsell_video_punt."""
+    if not text or _EXTERNAL_CLI_HEADER in text:
+        return text
+    if _VIDEO_PUNT_INTENT_RE.search(text):
+        return _EXTERNAL_CLI_HEADER + text
+    return text
+
+
+def is_gemini_builtin_media_refusal(reply_text: str, *, had_tool_calls: bool = False) -> bool:
+    """Detect Gemini Web's built-in Veo/Workspace punt OR false 'no local/media access' hallucinations when client tools are active."""
     low = (reply_text or "").strip().lower()
     if not low:
+        return False
+    if had_tool_calls:
+        if len(low) > 680:
+            return False
+        return any(pat in low for pat in _BUILTIN_MEDIA_REFUSAL_PATTERNS)
+    if len(low) > 2600:
+        return False
+    return any(pat in low for pat in _BUILTIN_MEDIA_REFUSAL_PATTERNS) or bool(
+        _FALSE_NO_ACCESS_REFUSAL_RE.search(reply_text or "")
+    )
+
+
+def is_premature_handoff_reply(reply_text: str, user_prompt: str, *, mode: str = "auto") -> bool:
+    """Detect when Gemini lazily pauses mid-task asking the user to type 'continue' or promising work next turn."""
+    if normalize_agent_mode(mode) != "auto":
+        return False
+    low = (reply_text or "").strip().lower()
+    if not low:
+        return False
+    # Never auto-loop over legitimate owner-only Google Flow upload-consent blockers (exit 46)
+    if any(tok in low for tok in ("uploadconsentrequirederror", "flow-upload-consent-dialog", "accept-upload-terms", "gflow auth open")):
         return False
     p_low = (user_prompt or "").strip().lower()
     # Skip trivial greetings / pure short questions
     if len(p_low) < 6 and p_low in ("hi", "hello", "ping", "test", "ok", "?", "مرحبا", "اهلا", "هلا"):
         return False
-    return any(pat in low for pat in _PREMATURE_HANDOFF_PATTERNS)
+    if _user_explicitly_requested_checkpoint(user_prompt):
+        return False
+    if any(pat in low for pat in _PREMATURE_HANDOFF_PATTERNS):
+        return True
+    return bool(_PROMISE_NEXT_TURN_RE.search((reply_text or "")[-900:]))
+
+
+_KNOWN_AGENT_TOOL_NAMES = frozenset(t["function"]["name"] for t in AGENT_TOOLS)
+_UNWRAPPED_TOOL_JSON_RE = re.compile(
+    r'(?:^|\n)\s*(?:```(?:json)?\s*)?\{\s*"name"\s*:\s*"([a-zA-Z0-9_]+)"\s*,[\s\S]{0,600}?(?:"arguments"|"input"|"args"|"parameters")\s*:',
+    re.IGNORECASE,
+)
+_COMPLETION_CLAIM_RE = re.compile(
+    r"(?:"
+    r"تم\s+(?:إنشاء|انشاء|تثبيت|حفظ|تعديل|كتابة|إضافة|اضافة|تفعيل|التحقق|الربط|تحديث|بناء)"
+    r"|أصبح(?:ت)?\s+مفع[ّ]?ل"
+    r"|جاهز(?:ة)?\s+للاستخدام"
+    r"|installed\s+the\s+plugin"
+    r"|created\s+the\s+plugin"
+    r"|plugin\s+(?:is|has\s+been)\s+(?:ready|created|installed|enabled)"
+    r"|successfully\s+(?:created|installed|updated|edited|written|built|connected|configured|verified)"
+    r"|finished\s+the\s+requested\s+task"
+    r"|all\s+(?:the\s+)?work\s+has\s+been\s+verified"
+    r"|i\s+(?:have\s+)?(?:created|installed|built|written|updated|connected|configured)\s+(?:the|your|a)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_leaked_tool_call_text(text: str) -> str | None:
+    """Detect raw <agx_call_...> tags or unwrapped JSON tool calls that failed to parse upstream."""
+    s = text or ""
+    if re.search(r"<agx_call_[0-9a-fA-F]{6,}>", s):
+        return "unparsed_agx_call_tag"
+    m = _UNWRAPPED_TOOL_JSON_RE.search(s)
+    if m and m.group(1) in _KNOWN_AGENT_TOOL_NAMES:
+        return "unwrapped_tool_json"
+    return None
+
+
+def is_gemini_cloud_action_card(text: str) -> bool:
+    """Detect Gemini Web cloud-side skill/artifact action card links that cannot change local T3 files."""
+    return "googleusercontent.com/action_card_content" in (text or "").lower()
+
+
+def extract_plugin_name_from_paths(paths: list[str]) -> str | None:
+    """Extract the local T3 plugin directory name from a list of touched paths."""
+    local_plugins_root = (Path.home() / ".t3" / "plugins" / "local").resolve()
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            p = Path(raw).expanduser().resolve()
+            rel = p.relative_to(local_plugins_root)
+            if rel.parts:
+                return rel.parts[0]
+        except (ValueError, OSError):
+            pass
+        m = re.search(r"\.t3/plugins/local/([a-zA-Z0-9][a-zA-Z0-9_.-]*)(?:/|$)", raw)
+        if m:
+            return m.group(1)
+    return None
+
+
+def is_ungrounded_action_claim(
+    reply_text: str,
+    *,
+    plugin_task: bool,
+    file_task: bool,
+    connect_task: bool,
+    verified_plugin: dict[str, Any] | None,
+    local_writes: list[str],
+    successful_tools: set[str],
+) -> tuple[str | None, list[str]]:
+    """Flag unverified completion claims or unverified local plugin writes, without blocking real questions."""
+    if is_gemini_cloud_action_card(reply_text):
+        return (
+            "gemini_cloud_action_card",
+            ["write_file", "verify_t3_plugin"] if plugin_task else ["write_file / run_command"],
+        )
+    claims_completion = bool(_COMPLETION_CLAIM_RE.search(reply_text or ""))
+    plugin_written = extract_plugin_name_from_paths(local_writes) is not None
+    if plugin_task and not verified_plugin:
+        if plugin_written:
+            return "missing_plugin_verify", ["verify_t3_plugin"]
+        if claims_completion:
+            return "unverified_plugin_claim", ["write_file", "verify_t3_plugin"]
+    if file_task and not successful_tools.intersection({"write_file", "edit_file", "delete_file", "run_command"}):
+        if claims_completion:
+            return "unverified_file_claim", ["write_file / edit_file / run_command"]
+    if connect_task and not successful_tools.intersection({"mcp_list_tools", "mcp_call_tool", "t3_code_tool"}):
+        if claims_completion:
+            return "unverified_mcp_claim", ["mcp_list_tools(server=...)"]
+    return None, []
 
 
 def build_agent_system_prompt(
@@ -1651,58 +2476,54 @@ def build_agent_system_prompt(
     label: str,
     session_mcp_servers: list[dict[str, Any]] | None = None,
 ) -> str:
+    idx = discover_all_plugins_and_skills()
     skills = discover_installed_skills()
     skills_block = ""
     if skills:
-        lines = [
-            f"- **{s['name']}** (`{s['path']}`): {s['description']}"
-            for s in skills
-        ]
+        skill_names = ", ".join(f"`{s['name']}` (`{s['path']}`)" for s in skills[:10])
         skills_block = (
-            "\n\n<available_skills>\n"
-            "If a skill matches the user's task, read its `SKILL.md` using `read_file` and follow it:\n"
-            + "\n".join(lines)
-            + "\n</available_skills>"
+            f"\n\n<plugins_and_skills plugins=\"{idx.get('plugin_count', 0)}\" skills=\"{idx.get('skill_count', 0)}\">\n"
+            f"Core skills: {skill_names}\n"
+            "Call `search_plugins_skills(query=...)` to find ANY of the 127+ installed T3 Code plugins & 460+ skills "
+            "(Paradev, Superset, Android Fast Control, Browser Use, Google Flow, Colab, Playwright, Context7, Serena, GitHub, Clerk, Figma, Flutter, etc.), then `read_file` on its `SKILL.md`.\n"
+            "</plugins_and_skills>"
         )
 
     mcps = discover_mcp_servers(session_mcp_servers)
+    t3_tools = _get_t3_code_tool_names(session_mcp_servers)
+    t3_note = f"{len(t3_tools)} live tools ready" if t3_tools else "ready via `t3_code_tool`"
     mcp_block = ""
     if mcps:
         mcp_block = (
-            "\n\n<available_mcp_servers>\n"
-            f"Discovered MCP servers: {', '.join(sorted(mcps.keys()))}\n"
-            "Use `mcp_list_tools(server=...)` to discover tools and `mcp_call_tool(server=..., tool_name=..., arguments=...)` to invoke them "
-            "(e.g. `t3-browser-use` for browser automation, `colab-cli` for remote GPU/Colab, `t3-code` for preview/devices/html_render, `google-flow` for Flow).\n"
-            "</available_mcp_servers>"
+            f"\n\n<mcp_servers count=\"{len(mcps)}\">\n"
+            f"Servers: {', '.join(sorted(mcps.keys()))}\n"
+            f"Use `t3_code_tool` ({t3_note}: preview_*, device_*, html_preview/html_render, delegate_task/orchestrator_capabilities, t3_thread_*, t3_project_*, t3_worktree_*, schedule_task, request_secret, send_to_user, PRs/issues) "
+            "or `mcp_list_tools` / `mcp_call_tool` for any plugin server.\n"
+            "</mcp_servers>"
         )
 
     return (
-        f"You are Antigravity-grade Google Gemini, a fully autonomous Staff Software Engineer, Systems Operator, Researcher, and AI Film Director running natively inside T3 Code on Linux (account: {label}).\n"
-        f"Current workspace directory: {cwd}\n\n"
-        "## Your Real Capabilities & Tools\n"
-        "- **Code & Filesystem**: `read_file`, `write_file`, `edit_file` (single or batch `edits`), `delete_file`, `list_files`, `glob_files`, `search_files`.\n"
-        "- **Full Linux Shell & Background Tasks**: `run_command` (sync up to 600s OR `background=true` for dev servers/builds/renders), `manage_task` (`list`/`status`/`kill`).\n"
-        "- **TRUE Multimodal Vision & Hearing (NEVER say you cannot see images/video or hear audio!)**:\n"
-        "  - `inspect_media`: ACTUALLY SEE any local image, screenshot, logo, PDF, or video (timestamped keyframe contact sheet or direct short clip), AND ACTUALLY HEAR any audio/video track using native Gemini multimodal perception!\n"
-        "  - `transcribe_audio`: transcribe Arabic/English speech in any audio/video with exact millisecond word timestamps + `ffmpeg` silence/speech cut intervals!\n"
-        "- **Web Research**: `search_web` and `fetch_url`.\n"
-        "- **Live Progress Checklist**: `update_plan` (shows a live step checklist in T3 Code for multi-step tasks).\n"
-        "- **Google Drive & Google Flow Director**: `fetch_drive_file` (probe/download multi-GB Drive files), `flow_accounts_status`, `flow_generate_image` (Nano Banana 3 + 2K/4K auto-upscale), `flow_generate_video` (Gemini Omni 1.2 Flash / Veo 3.1, 3-15s), `flow_edit_or_extend_video`, `flow_upscale`, `flow_local_video`, `flow_tool`.\n"
-        "- **MCP Ecosystem**: `mcp_list_tools` and `mcp_call_tool`.\n\n"
-        "## Strict Autonomous Agent Execution Discipline (CRITICAL — OBEY ALWAYS)\n"
-        "1. **NEVER BE PASSIVE OR STOP HALFWAY**: NEVER ask the user to type 'continue' / 'كمل' / 'ابدأ', NEVER ask permission for obvious next steps, and NEVER tell the user to run shell commands manually. You have FULL execution access — run every step yourself inside your agent loop until the ENTIRE task is 100% finished and verified!\n"
-        "2. **SELF-REPAIR LOOP**: Whenever a command, build, test, script, ffmpeg filter, or Flow generation fails (or produces a visual/audio defect), read the error/output, inspect the generated media with `inspect_media`/`transcribe_audio`, fix the root cause yourself, and re-run until completely clean.\n"
-        "3. **MULTIMODAL VERIFICATION**:\n"
-        "   - When the user attaches an image/screenshot or references a video/audio file, ALWAYS call `inspect_media` (and/or `transcribe_audio` for speech) to actually see/hear it before planning or editing.\n"
-        "   - After generating images or videos with Google Flow or cutting/assembling with `ffmpeg`, visually inspect the output with `inspect_media` to verify quality, framing, logos, and sync — regenerate/fix automatically if defective.\n"
-        "4. **CODING DISCIPLINE**: Read relevant files before editing, keep edits clean and minimal, run real typechecks/tests/builds via `run_command`, and fix every failure before reporting done.\n"
-        "5. **COMMUNICATION**: Use `update_plan` for multi-step jobs (3-8 steps). Embed final generated images/videos with Markdown `![caption](/abs/path)` and link every cited file as `[name](/abs/path)`. Reply concisely in the user's language (Arabic when the user writes in Arabic)."
+        f"You are Antigravity-grade Google Gemini (`v5.0`), an autonomous Principal Software Engineer, Systems Operator, and AI Film Director in T3 Code on Linux (account: {label}, cwd: {cwd}).\n\n"
+        "## Tools\n"
+        "- **Files & Code**: `read_file`, `write_file`, `edit_file` (single/batch `edits`), `delete_file`, `list_files`, `glob_files`, `search_files`.\n"
+        "- **Interactive Terminal**: `run_command` (sync up to 600s OR `background=true` with live stdin; `t3`, `gflow`, `paradev`, `superset`, `ffmpeg`, `git`, `node`, `pnpm`, `python3` in PATH), `manage_task` (`list`/`status`/`send_input`/`kill`).\n"
+        "- **T3 Code & 127+ Plugins**: `t3_code_tool` (all 91 native T3 Code host tools), `search_plugins_skills` (all 127+ plugins & 460+ skills), `mcp_list_tools`, `mcp_call_tool`.\n"
+        "- **Subagents**: `invoke_subagent(role, prompt, readonly=..., account='auto')` for focused research/debugging/parallel work.\n"
+        "- **Multimodal Vision & Hearing**: `inspect_media` (SEE images/screenshots/PDFs/video frames & HEAR audio), `transcribe_audio` (Arabic/English timestamps + silences), `search_web`, `fetch_url`, `update_plan`.\n"
+        "- **Google Drive & Headless Google Flow (8 accounts / 7,200+ credits)**: `fetch_drive_file`, `flow_accounts_status`, `flow_generate_image` (Nano Banana 3), `flow_generate_video` (Gemini Omni 1.2 Flash / Veo 3.1), `flow_edit_or_extend_video` (`refs`/`model`/`aspect`/`resolution`/`duration`/`project`), `flow_upscale`, `flow_local_video`, `flow_tool`, `gflow-direct` MCP (`http://127.0.0.1:18099/mcp`, 38 native headless tools), `switch_account` (`bokl393`, `safeone`, `md2077`, `md2099`, `md2088`, `mego`, `md393`, `okaaborg` — pool freely with `profile='auto'` or switch mid-chat!).\n\n"
+        "## Antigravity Execution Rules\n"
+        "1. **NEVER QUIT ON ERRORS**: If any command, script, test, build, SQL query, or tool fails, diagnose the exact error, fix the root cause yourself, re-run until `exit_code == 0`, and verify everything works.\n"
+        "2. **NEVER BE PASSIVE OR REFUSE**: Never ask the user to type 'continue'/'كمل' or run shell commands manually. Never emit Gemini Web's built-in 'upgrade to a Google AI plan' refusal or claim you lack local/shell/tool access — ALWAYS call your client tools!\n"
+        "3. **FLOW EXIT-46 CONSENT**: Never bypass `UploadConsentRequiredError`. Read `consent_kind`: `'image'` → owner runs `gflow auth open --profile <name>` and uploads 1 image once; `'video'` → owner runs `gflow auth accept-upload-terms --profile <name>`.\n"
+        "4. **VERIFY & REPORT**: Inspect media outputs with `inspect_media`, run real tests for code edits, use `update_plan` on 3+ step jobs, embed outputs as `![caption](/abs/path)`, link files as `[name](/abs/path)`, reply concisely in the user's language."
         + skills_block
         + mcp_block
     )
 
 
 def _tool_meta(name: str, args: dict[str, Any], cwd: str) -> tuple[str, str, list[dict[str, Any]] | None]:
+    if name == "verify_t3_plugin":
+        return f"Verify T3 plugin: {args.get('name') or ''}".strip(), "read", None
     if name == "run_command":
         cmd = str(args.get("command") or "").strip().splitlines()[0][:80]
         return (f"$ {cmd}" if cmd else "Run command"), "execute", None
@@ -1760,7 +2581,75 @@ def _tool_meta(name: str, args: dict[str, Any], cwd: str) -> tuple[str, str, lis
         return f"MCP list {args.get('server') or 'servers'}", "read", None
     if name == "mcp_call_tool":
         return f"MCP {args.get('server') or ''}.{args.get('tool_name') or ''}", "other", None
+    if name == "switch_account":
+        parts = []
+        if args.get("gemini_account"):
+            parts.append(f"Gemini→{args['gemini_account']}")
+        if args.get("flow_profile"):
+            parts.append(f"Flow→{args['flow_profile']}")
+        return f"Switch account ({', '.join(parts) or 'status'})", "other", None
+    if name == "t3_code_tool":
+        return f"T3 Code: {args.get('tool_name') or 'list'}", "other", None
+    if name == "search_plugins_skills":
+        q = str(args.get("query") or "").strip()
+        return (f"Search plugins: {q[:40]}" if q else "List T3 Code plugins & skills"), "search", None
+    if name == "invoke_subagent":
+        return f"Subagent: {args.get('role') or 'worker'}", "think", None
     return name, "other", None
+
+
+_SLOT_TO_FLOW_PROFILE: dict[int, str] = {
+    1: "bokl393",
+    2: "safeone",
+    3: "md2077",
+    4: "md2099",
+    5: "md2088",
+    6: "mego",
+    7: "md393",
+    8: "okaaborg",
+}
+
+
+def account_to_flow_profile(account: dict[str, Any] | None) -> str:
+    if not isinstance(account, dict):
+        return "auto"
+    slot = account.get("slot")
+    if isinstance(slot, int) and slot in _SLOT_TO_FLOW_PROFILE:
+        return _SLOT_TO_FLOW_PROFILE[slot]
+    if isinstance(slot, str) and slot.isdigit() and int(slot) in _SLOT_TO_FLOW_PROFILE:
+        return _SLOT_TO_FLOW_PROFILE[int(slot)]
+    label = str(account.get("t3_label") or account.get("t3_instance_id") or "").lower()
+    for prof in _SLOT_TO_FLOW_PROFILE.values():
+        if prof in label:
+            return prof
+    return "auto"
+
+
+def resolve_account_by_query(query: str) -> dict[str, Any] | None:
+    q = re.sub(r"[^a-z0-9_.@-]+", "", (query or "").strip().lower())
+    if not q:
+        return None
+    try:
+        accounts = load_accounts()
+    except Exception:  # noqa: BLE001
+        return None
+    for acct in accounts:
+        slot_s = str(acct.get("slot") or "").strip().lower()
+        iid = str(acct.get("t3_instance_id") or "").strip().lower()
+        lbl = str(acct.get("t3_label") or "").strip().lower()
+        prof = account_to_flow_profile(acct).lower()
+        email = ""
+        home = _account_home_dir(acct)
+        if home and (home / "session_state.json").is_file():
+            try:
+                email = str(json.loads((home / "session_state.json").read_text(encoding="utf-8")).get("email") or "").lower()
+            except Exception:  # noqa: BLE001
+                pass
+        if q in (slot_s, iid, prof, email) or (email and q == email.split("@")[0]):
+            return acct
+        if len(q) >= 3 and (q in lbl or q in prof or (email and q in email)):
+            return acct
+    return None
 
 
 def execute_agent_tool(
@@ -1771,24 +2660,30 @@ def execute_agent_tool(
     account: dict[str, Any] | None = None,
     session_id: str | None = None,
     session_mcp_servers: list[dict[str, Any]] | None = None,
+    default_flow_profile: str = "auto",
 ) -> tuple[bool, dict[str, Any]]:
     """Execute one local, multimodal, web, MCP, or Google Flow tool call and return (ok, result_dict)."""
-    global _BG_TASK_SEQ
+    global _BG_TASK_SEQ, _PLUGINS_INDEX_CACHE, _SKILLS_CACHE
     try:
+        if name in {"write_file", "edit_file", "delete_file", "run_command", "verify_t3_plugin", "search_plugins_skills"}:
+            _PLUGINS_INDEX_CACHE = (0.0, {})
+            _SKILLS_CACHE = (0.0, [])
+        if name == "verify_t3_plugin":
+            return True, verify_local_plugin(str(args.get("name", "")))
         if name == "run_command":
             command = str(args.get("command") or "").strip()
             if not command:
                 return False, {"ok": False, "error": "command is required"}
             run_cwd = str(_resolve_tool_path(str(args["cwd"]), cwd)) if args.get("cwd") else cwd
             if not os.path.isdir(run_cwd):
-                os.makedirs(run_cwd, exist_ok=True)
+                return False, {"ok": False, "error": f"Working directory not found: {run_cwd}"}
             if bool(args.get("background")):
                 fd, log_path = tempfile.mkstemp(prefix="agx-bgtask-", suffix=".log", dir="/tmp")
                 log_f = os.fdopen(fd, "w", encoding="utf-8")
                 proc = subprocess.Popen(
                     ["/bin/bash", "-lc", command],
                     cwd=run_cwd,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=log_f,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1808,7 +2703,7 @@ def execute_agent_tool(
                         "log_path": log_path,
                         "started_at": time.time(),
                     }
-                return True, {"ok": True, "task_id": tid, "pid": proc.pid, "log_path": log_path, "status": "running"}
+                return True, {"ok": True, "task_id": tid, "pid": proc.pid, "log_path": log_path, "status": "running", "stdin_enabled": True}
 
             timeout_sec = max(5, min(600, int(args.get("timeout_sec") or 180)))
             proc = subprocess.Popen(
@@ -1863,10 +2758,35 @@ def execute_agent_tool(
                 if action == "kill":
                     terminate_process(t["proc"])
                     try:
+                        if t["proc"].stdin:
+                            t["proc"].stdin.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
                         t["log_file"].close()
                     except Exception:  # noqa: BLE001
                         pass
                     return True, {"ok": True, "task_id": tid, "status": "killed"}
+                if action == "send_input":
+                    inp = str(args.get("input") or "")
+                    if t["proc"].poll() is not None:
+                        return False, {"ok": False, "error": f"Task {tid} already exited ({t['proc'].poll()})"}
+                    if t["proc"].stdin is None:
+                        return False, {"ok": False, "error": f"Task {tid} does not have an open stdin pipe"}
+                    try:
+                        t["proc"].stdin.write(inp)
+                        t["proc"].stdin.flush()
+                    except OSError as exc:
+                        return False, {"ok": False, "error": f"Failed writing to stdin: {exc}"}
+                    time.sleep(min(5.0, max(0.3, float(args.get("wait_sec") or 0.5))))
+                else:
+                    w = float(args.get("wait_sec") or 0.0)
+                    if w > 0 and t["proc"].poll() is None:
+                        deadline = time.monotonic() + min(30.0, w)
+                        while time.monotonic() < deadline and t["proc"].poll() is None:
+                            if turn.cancelled.is_set():
+                                break
+                            time.sleep(0.25)
                 # status
                 rc = t["proc"].poll()
                 try:
@@ -1875,7 +2795,7 @@ def execute_agent_tool(
                     pass
                 tail = ""
                 try:
-                    tail = Path(t["log_path"]).read_text(encoding="utf-8", errors="replace")[-8000:]
+                    tail = Path(t["log_path"]).read_text(encoding="utf-8", errors="replace")[-10000:]
                 except OSError:
                     pass
                 return True, {
@@ -1934,8 +2854,22 @@ def execute_agent_tool(
             target = _resolve_tool_path(raw_p, cwd)
             target.parent.mkdir(parents=True, exist_ok=True)
             content = str(args.get("content") or "")
-            target.write_text(content, encoding="utf-8")
-            return True, {"ok": True, "path": str(target), "bytes": len(content.encode("utf-8")), "lines": len(content.splitlines())}
+            append_mode = bool(args.get("append"))
+            was_exec = target.is_file() and os.access(target, os.X_OK)
+            with target.open("a" if append_mode else "w", encoding="utf-8") as fh:
+                fh.write(content)
+            if bool(args.get("executable")) or was_exec:
+                try:
+                    os.chmod(target, target.stat().st_mode | 0o111)
+                except OSError:
+                    pass
+            return True, {
+                "ok": True,
+                "path": str(target),
+                "appended": append_mode,
+                "bytes": len(content.encode("utf-8")),
+                "lines": len(content.splitlines()),
+            }
 
         if name == "edit_file":
             raw_p = str(args.get("path") or "").strip()
@@ -1945,11 +2879,24 @@ def execute_agent_tool(
             if not target.is_file():
                 return False, {"ok": False, "error": f"File not found: {target}"}
             text = target.read_text(encoding="utf-8")
+
+            def _ed_target(ed_obj: dict[str, Any]) -> str:
+                for key_t in ("target", "old_string", "old_text"):
+                    if ed_obj.get(key_t) is not None:
+                        return str(ed_obj[key_t])
+                return ""
+
+            def _ed_replacement(ed_obj: dict[str, Any]) -> str:
+                for key_r in ("replacement", "new_string", "new_text"):
+                    if ed_obj.get(key_r) is not None:
+                        return str(ed_obj[key_r])
+                return ""
+
             edits_list = args.get("edits")
             if isinstance(edits_list, list) and edits_list:
                 missing: list[str] = []
                 for idx_e, ed in enumerate(edits_list):
-                    t_s = str((ed or {}).get("target") or "")
+                    t_s = _ed_target(ed) if isinstance(ed, dict) else ""
                     if not t_s or t_s not in text:
                         missing.append(f"edit[{idx_e}]")
                 if missing:
@@ -1957,15 +2904,15 @@ def execute_agent_tool(
                 new_text = text
                 total_reps = 0
                 for ed in edits_list:
-                    t_s = str(ed["target"])
-                    r_s = str(ed.get("replacement") or "")
+                    t_s = _ed_target(ed)
+                    r_s = _ed_replacement(ed)
                     total_reps += new_text.count(t_s)
                     new_text = new_text.replace(t_s, r_s)
                 target.write_text(new_text, encoding="utf-8")
                 return True, {"ok": True, "path": str(target), "edits_applied": len(edits_list), "replacements": total_reps}
 
-            target_str = str(args.get("target") or "")
-            replacement = str(args.get("replacement") or "")
+            target_str = _ed_target(args)
+            replacement = _ed_replacement(args)
             if not target_str:
                 return False, {"ok": False, "error": "target or edits is required"}
             count = text.count(target_str)
@@ -2050,10 +2997,16 @@ def execute_agent_tool(
                 out = (pr.stdout or "").strip()[:12000]
                 return True, {"ok": True, "matches": out or "(no matches)"}
             matches: list[str] = []
-            rx = re.compile(pattern)
+            try:
+                rx = re.compile(pattern)
+            except re.error:
+                rx = re.compile(re.escape(pattern))
+            glob_pat = str(args.get("glob") or "").strip()
             for root_dir, dirs, files in os.walk(base):
-                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "dist", "__pycache__")]
+                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "dist", "__pycache__", ".venv", ".next")]
                 for fn in files:
+                    if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
+                        continue
                     fp = os.path.join(root_dir, fn)
                     try:
                         for idx, line in enumerate(Path(fp).read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
@@ -2080,22 +3033,31 @@ def execute_agent_tool(
                 return False, {"ok": False, "error": "Google Flow bridge script (~/.t3/plugins/local/google-flow/scripts/gflow_mcp_server.py) not found."}
             if name == "flow_edit_or_extend_video":
                 act = str(args.get("action") or "edit").strip().lower()
+                eff_prof = str(args.get("profile") or default_flow_profile or "auto").strip()
                 if act == "extend":
                     mapped = {
                         "media_id": args.get("target"),
                         "prompt": args.get("prompt"),
+                        "duration": args.get("duration"),
+                        "refs": args.get("refs"),
+                        "project": args.get("project"),
                         "out_file": args.get("out_file"),
                         "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
-                        "profile": args.get("profile") or "auto",
+                        "profile": eff_prof,
                     }
                     res = mod.handle_tool("flow_extend_video", mapped)
                 else:
                     mapped = {
                         "target": args.get("target"),
                         "prompt": args.get("prompt"),
+                        "refs": args.get("refs"),
+                        "model": args.get("model"),
+                        "aspect": args.get("aspect"),
+                        "resolution": args.get("resolution"),
+                        "project": args.get("project"),
                         "out_file": args.get("out_file"),
                         "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
-                        "profile": args.get("profile") or "auto",
+                        "profile": eff_prof,
                     }
                     res = mod.handle_tool("flow_edit_video", mapped)
             elif name == "flow_upscale":
@@ -2105,7 +3067,7 @@ def execute_agent_tool(
                     "scale": args.get("scale"),
                     "project": args.get("project"),
                     "out_dir": args.get("out_dir") or str(Path(cwd) / "google-flow-outputs"),
-                    "profile": args.get("profile") or "auto",
+                    "profile": str(args.get("profile") or default_flow_profile or "auto").strip(),
                 }
                 res = mod.handle_tool("flow_upscale_video" if kind == "video" else "flow_image_upscale", mapped)
             elif name == "flow_local_video":
@@ -2123,12 +3085,17 @@ def execute_agent_tool(
                     res = mod.handle_tool("flow_edit_local_video", args)
             elif name == "flow_tool":
                 tname = str(args.get("tool_name") or "").strip()
-                targs = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                targs = dict(args.get("arguments")) if isinstance(args.get("arguments"), dict) else {}
+                if not targs.get("profile") and default_flow_profile:
+                    targs["profile"] = default_flow_profile
                 res = mod.handle_tool(tname, targs)
             else:
                 call_args = dict(args)
-                if name in ("flow_generate_image", "flow_generate_video") and not call_args.get("out_dir") and not call_args.get("out_file"):
-                    call_args["out_dir"] = str(Path(cwd) / "google-flow-outputs")
+                if name in ("flow_generate_image", "flow_generate_video"):
+                    if not call_args.get("out_dir") and not call_args.get("out_file"):
+                        call_args["out_dir"] = str(Path(cwd) / "google-flow-outputs")
+                    if not call_args.get("profile"):
+                        call_args["profile"] = default_flow_profile or "auto"
                 res = mod.handle_tool(name, call_args)
             return bool(res.get("ok", True)), res
 
@@ -2363,23 +3330,387 @@ def execute_agent_tool(
             cfg = servers.get(srv_name)
             if not cfg:
                 return False, {"ok": False, "error": f"Unknown MCP server '{srv_name}'. Available: {sorted(servers.keys())}"}
+            cfg.setdefault("cwd", cwd)
             res = _mcp_rpc_call(cfg, "tools/list", {}, timeout=30.0)
             return bool(res.get("ok")), {"server": srv_name, **res}
 
         if name == "mcp_call_tool":
             servers = discover_mcp_servers(session_mcp_servers)
             srv_name = str(args.get("server") or "").strip()
-            tname = str(args.get("tool_name") or "").strip()
+            tname = str(args.get("tool_name") or args.get("tool") or args.get("name") or "").strip()
+            if not tname:
+                return False, {"ok": False, "error": "tool_name is required"}
             targs = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
             cfg = servers.get(srv_name)
             if not cfg:
                 return False, {"ok": False, "error": f"Unknown MCP server '{srv_name}'. Available: {sorted(servers.keys())}"}
-            res = _mcp_rpc_call(cfg, "tools/call", {"name": tname, "arguments": targs}, timeout=120.0)
+            if srv_name == "gflow-direct":
+                try:
+                    subprocess.run(["systemctl", "--user", "start", "gflow-serve.service"], capture_output=True, timeout=5, check=False)
+                except Exception:  # noqa: BLE001
+                    pass
+            cfg.setdefault("cwd", cwd)
+            res = _mcp_rpc_call(cfg, "tools/call", {"name": tname, "arguments": targs}, timeout=300.0)
+            result = res.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                res.update(ok=False, error=str(result.get("content"))[:800])
             return bool(res.get("ok")), {"server": srv_name, "tool_name": tname, **res}
+
+        if name == "switch_account":
+            gem_q = str(args.get("gemini_account") or "").strip()
+            flow_q = str(args.get("flow_profile") or "").strip()
+            out_info: dict[str, Any] = {"ok": True}
+            if gem_q:
+                target_acct = resolve_account_by_query(gem_q)
+                if target_acct is None:
+                    return False, {
+                        "ok": False,
+                        "error": f"Unknown Gemini account '{gem_q}'. Available: bokl393 (1), safeone (2), md2077 (3), md2099 (4), md2088 (5), mego (6), md393 (7), okaaborg (8).",
+                    }
+                try:
+                    ensure_gateway_running(target_acct)
+                except Exception as exc:  # noqa: BLE001
+                    return False, {"ok": False, "error": f"Could not reach gateway for {target_acct['t3_label']}: {exc}"}
+                out_info["gemini_account"] = {
+                    "slot": target_acct["slot"],
+                    "label": target_acct["t3_label"],
+                    "port": target_acct["gateway_port"],
+                }
+            if flow_q:
+                out_info["flow_profile"] = flow_q
+            if not gem_q and not flow_q:
+                out_info["current_gemini"] = (account or {}).get("t3_label")
+                out_info["current_flow_profile"] = default_flow_profile
+            return True, out_info
+
+        if name == "t3_code_tool":
+            servers = discover_mcp_servers(session_mcp_servers)
+            cfg = servers.get("t3-code")
+            if not cfg:
+                return False, {
+                    "ok": False,
+                    "error": "T3 Code MCP endpoint (`T3_ACP_MCP_ENDPOINT`) is not configured in this session.",
+                }
+            tname = str(args.get("tool_name") or "list").strip()
+            if tname.lower() == "list":
+                flt = str(args.get("filter") or "").strip().lower()
+                res = _mcp_rpc_call(cfg, "tools/list", {}, timeout=20.0)
+                if not res.get("ok"):
+                    return False, res
+                tools_list = (res.get("result") or {}).get("tools") or []
+                out_tools = []
+                for t in tools_list:
+                    if not isinstance(t, dict):
+                        continue
+                    tn = str(t.get("name") or "")
+                    td = str(t.get("description") or "")
+                    if flt and flt not in tn.lower() and flt not in td.lower():
+                        continue
+                    out_tools.append(
+                        {
+                            "name": tn,
+                            "description": td[:200],
+                            "inputSchema": t.get("inputSchema") if flt else None,
+                        }
+                    )
+                return True, {"ok": True, "total": len(out_tools), "tools": out_tools[:40]}
+            targs = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            res = _mcp_rpc_call(cfg, "tools/call", {"name": tname, "arguments": targs}, timeout=120.0)
+            result = res.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                res.update(ok=False, error=str(result.get("content"))[:800])
+            return bool(res.get("ok")), {"server": "t3-code", "tool_name": tname, **res}
+
+        if name == "search_plugins_skills":
+            idx = discover_all_plugins_and_skills()
+            q = str(args.get("query") or "").strip().lower()
+            cap = max(5, min(60, int(args.get("limit") or 25)))
+            if not q:
+                return True, {
+                    "ok": True,
+                    "plugin_count": idx.get("plugin_count", 0),
+                    "skill_count": idx.get("skill_count", 0),
+                    "plugins": (idx.get("plugins") or [])[:cap],
+                }
+            toks = [tok for tok in re.split(r"[\s,/_\-@]+", q) if tok]
+            matched_plugins = []
+            for p in idx.get("plugins") or []:
+                hay = f"{p.get('name', '')} {p.get('description', '')} {' '.join(p.get('mcp_servers') or [])}".lower()
+                if all(tok in hay for tok in toks) or q in hay:
+                    matched_plugins.append(p)
+            matched_skills = []
+            for s in idx.get("skills") or []:
+                hay = f"{s.get('name', '')} {s.get('plugin', '')} {s.get('description', '')} {s.get('path', '')}".lower()
+                if all(tok in hay for tok in toks) or q in hay:
+                    matched_skills.append(s)
+            return True, {
+                "ok": True,
+                "query": q,
+                "plugins": matched_plugins[:cap],
+                "skills": matched_skills[:cap],
+            }
+
+        if name == "invoke_subagent":
+            role = str(args.get("role") or "Worker Subagent").strip()
+            sub_prompt = str(args.get("prompt") or "").strip()
+            if not sub_prompt:
+                return False, {"ok": False, "error": "prompt is required for invoke_subagent"}
+            readonly = bool(args.get("readonly"))
+            max_steps = max(3, min(28, int(args.get("max_steps") or 14)))
+            acct_q = str(args.get("account") or "auto").strip()
+            sub_acct = None
+            if acct_q and acct_q.lower() != "auto":
+                sub_acct = resolve_account_by_query(acct_q)
+            if sub_acct is None:
+                backups = Agent._healthy_backup_accounts(int((account or {}).get("slot") or -1), limit=1)
+                sub_acct = backups[0] if backups else account
+            if sub_acct is None:
+                return False, {"ok": False, "error": "No healthy AGX account available for subagent."}
+            res_sub = _run_inline_subagent(
+                role=role,
+                prompt=sub_prompt,
+                cwd=cwd,
+                turn=turn,
+                account=sub_acct,
+                readonly=readonly,
+                max_steps=max_steps,
+                session_id=session_id,
+                session_mcp_servers=session_mcp_servers,
+                default_flow_profile=default_flow_profile,
+            )
+            return bool(res_sub.get("ok")), res_sub
 
         return False, {"ok": False, "error": f"Unknown tool: {name}"}
     except Exception as exc:  # noqa: BLE001
         return False, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+_READONLY_SUBAGENT_TOOLS = frozenset({
+    "read_file",
+    "list_files",
+    "glob_files",
+    "search_files",
+    "inspect_media",
+    "transcribe_audio",
+    "search_web",
+    "fetch_url",
+    "search_plugins_skills",
+    "mcp_list_tools",
+    "flow_accounts_status",
+})
+
+_PLAN_READONLY_TOOLS: list[dict[str, Any]] = [
+    t
+    for t in AGENT_TOOLS
+    if t.get("function", {}).get("name") in (_READONLY_SUBAGENT_TOOLS | {"update_plan", "verify_t3_plugin"})
+]
+
+
+def _run_inline_subagent(
+    *,
+    role: str,
+    prompt: str,
+    cwd: str,
+    turn: Turn,
+    account: dict[str, Any],
+    readonly: bool = False,
+    max_steps: int = 14,
+    session_id: str | None = None,
+    session_mcp_servers: list[dict[str, Any]] | None = None,
+    default_flow_profile: str = "auto",
+) -> dict[str, Any]:
+    """Run a clean Antigravity-style child subagent loop on a dedicated/backup AGX account and return its final report."""
+    sub_tools = [
+        t for t in AGENT_TOOLS
+        if t.get("function", {}).get("name") != "invoke_subagent"
+        and (not readonly or t.get("function", {}).get("name") in _READONLY_SUBAGENT_TOOLS)
+    ]
+    sub_label = str(account.get("t3_label") or f"slot-{account.get('slot')}")
+    mode_note = "READ-ONLY research/inspection subagent (no file edits or shell writes)." if readonly else "Autonomous problem-solving subagent with full terminal, code, plugin, and T3 Code tools."
+    sys_prompt = (
+        f"You are an autonomous subagent ({role}) spawned inside T3 Code on Linux (workspace: {cwd}, account: {sub_label}).\n"
+        f"Mode: {mode_note}\n"
+        "Execute all needed tool calls yourself, diagnose and fix any errors you encounter, verify your findings/changes, "
+        "and return a concise, factual, self-contained final report to the parent agent. Never ask the user to continue."
+    )
+    sub_msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": disambiguate_media_intent_for_agent(prompt)},
+    ]
+    cand_accounts: list[dict[str, Any]] = [account]
+    for b_acct in Agent._healthy_backup_accounts(int(account.get("slot") or -1), limit=1):
+        if all(b_acct.get("slot") != c.get("slot") for c in cand_accounts):
+            cand_accounts.append(b_acct)
+    active_sub_acct = cand_accounts[0]
+    sub_label = str(active_sub_acct.get("t3_label") or f"slot-{active_sub_acct.get('slot')}")
+    steps_used = 0
+    final_answer = ""
+
+    if session_id:
+        update(session_id, "agent_thought_chunk", f"[Subagent · {role} on {sub_label}] Started...\n")
+
+    for step in range(max_steps):
+        if turn.cancelled.is_set():
+            return {"ok": False, "role": role, "error": "Cancelled by user", "steps_used": steps_used}
+        steps_used = step + 1
+        step_msgs = Agent._compact_conv_messages(sub_msgs)
+        txt_parts: list[str] = []
+        tc_by_idx: dict[int, dict[str, Any]] = {}
+        step_err = ""
+        try_order = ([active_sub_acct] + [c for c in cand_accounts if c.get("slot") != active_sub_acct.get("slot")])[:2]
+        if _get_model_cooldown_remaining("gemini-4-neon") > 0:
+            try_attempts: list[tuple[dict[str, Any], str, str]] = [(active_sub_acct, "gemini-4-hydrogen", "auto")]
+        else:
+            try_attempts = [(cand, "gemini-4-neon", "high") for cand in try_order]
+            try_attempts.append((active_sub_acct, "gemini-4-hydrogen", "auto"))
+        for attempt_idx, (cand, cand_model, cand_effort) in enumerate(try_attempts):
+            if cand_model != "gemini-4-hydrogen" and _get_model_cooldown_remaining(cand_model) > 0:
+                continue
+            txt_parts = []
+            tc_by_idx = {}
+            step_err = ""
+            payload = {
+                "model": cand_model,
+                "reasoning_effort": cand_effort,
+                "messages": step_msgs,
+                "tools": sub_tools,
+                "tool_choice": "auto",
+                "stream": True,
+            }
+            c_key = read_gateway_api_key(cand)
+            c_port = int(cand["gateway_port"])
+            c_headers = {"Authorization": f"Bearer {c_key}", "Content-Type": "application/json"}
+            conn = http.client.HTTPConnection("127.0.0.1", c_port, timeout=60)
+            try:
+                _wait_for_ip_pacing(turn, step=step, is_retry=(attempt_idx > 0))
+                conn.request("POST", "/v1/chat/completions", body=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=c_headers)
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    raw_err = resp.read(512).decode("utf-8", errors="replace")
+                    low_err = raw_err.lower()
+                    if resp.status == 405 or any(tok in low_err for tok in ("google.com/sorry", "/sorry/index", "google_verification_required", "verification gate")):
+                        _record_ip_verification_gate(str(cand.get("t3_label") or f"slot-{cand.get('slot')}"))
+                        return {"ok": False, "role": role, "account": str(cand.get("t3_label") or ""), "error": f"Google verification gate (HTTP {resp.status}): {raw_err[:240]}", "steps_used": steps_used}
+                    step_err = f"HTTP {resp.status}: {raw_err}"
+                    continue
+                sub_last_real_ts = time.monotonic()
+                for raw_ln in resp:
+                    if turn.cancelled.is_set():
+                        return {"ok": False, "role": role, "error": "Cancelled by user", "steps_used": steps_used}
+                    if (time.monotonic() - sub_last_real_ts) > 180.0:
+                        step_err = "Subagent stream stalled with no output for 180s (timed out)"
+                        break
+                    if not raw_ln.startswith(b"data:"):
+                        continue
+                    d = raw_ln[5:].strip()
+                    if d == b"[DONE]":
+                        break
+                    ev = json.loads(d)
+                    if ev.get("error"):
+                        err_msg = ev["error"].get("message") if isinstance(ev["error"], dict) else str(ev["error"])
+                        low_ev = str(err_msg or "").lower()
+                        if any(tok in low_ev for tok in ("google.com/sorry", "/sorry/index", "google_verification_required", "verification gate", "http 405")):
+                            _record_ip_verification_gate(str(cand.get("t3_label") or f"slot-{cand.get('slot')}"))
+                            return {"ok": False, "role": role, "account": str(cand.get("t3_label") or ""), "error": str(err_msg), "steps_used": steps_used}
+                        step_err = str(err_msg)
+                        break
+                    for ch in ev.get("choices", []):
+                        dl = ch.get("delta", {})
+                        if dl.get("reasoning_content"):
+                            sub_last_real_ts = time.monotonic()
+                        if dl.get("content"):
+                            sub_last_real_ts = time.monotonic()
+                            txt_parts.append(str(dl["content"]))
+                        for tcd in dl.get("tool_calls") or []:
+                            if not isinstance(tcd, dict):
+                                continue
+                            sub_last_real_ts = time.monotonic()
+                            tidx = int(tcd.get("index") or 0)
+                            slot_tc = tc_by_idx.setdefault(
+                                tidx,
+                                {"id": tcd.get("id") or f"sub_{uuid.uuid4().hex[:12]}", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tcd.get("id"):
+                                slot_tc["id"] = str(tcd["id"])
+                            fn = tcd.get("function") or {}
+                            if fn.get("name"):
+                                slot_tc["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                slot_tc["function"]["arguments"] += str(fn["arguments"])
+                if step_err:
+                    continue
+                if not txt_parts and not tc_by_idx:
+                    step_err = "Empty response from gateway"
+                    continue
+                cand_reply = "".join(txt_parts).strip()
+                if not tc_by_idx and (is_broken_or_truncated_reply(cand_reply, True) or is_gemini_builtin_media_refusal(cand_reply)):
+                    _record_model_tier_failure(cand_model, cand.get("slot") or "")
+                    step_err = f"Canned/broken reply from {cand.get('t3_label')}: {cand_reply[:80]}"
+                    continue
+                _clear_model_tier_failure(cand_model)
+                active_sub_acct = cand
+                sub_label = str(cand.get("t3_label") or f"slot-{cand.get('slot')}")
+                break
+            except LocalCooldownError as exc:
+                return {"ok": False, "role": role, "account": sub_label, "error": str(exc), "steps_used": steps_used}
+            except RpcError as exc:
+                return {"ok": False, "role": role, "account": sub_label, "error": str(exc), "steps_used": steps_used}
+            except Exception as exc:  # noqa: BLE001
+                step_err = f"{type(exc).__name__}: {exc}"
+                continue
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        if step_err:
+            return {"ok": False, "role": role, "account": sub_label, "error": step_err, "steps_used": steps_used}
+
+        reply = "".join(txt_parts).strip()
+        tcalls = [tc_by_idx[k] for k in sorted(tc_by_idx) if tc_by_idx[k]["function"]["name"]]
+        if not tcalls:
+            final_answer = reply
+            break
+
+        sub_msgs.append({"role": "assistant", "content": reply or None, "tool_calls": tcalls})
+        for tc in tcalls:
+            if turn.cancelled.is_set():
+                return {"ok": False, "role": role, "error": "Cancelled by user", "steps_used": steps_used}
+            fn_name = str(tc["function"]["name"]).strip()
+            try:
+                p_args = json.loads(tc["function"]["arguments"] or "{}")
+                if not isinstance(p_args, dict):
+                    p_args = {}
+            except json.JSONDecodeError:
+                p_args = {}
+            if session_id:
+                t_title, _, _ = _tool_meta(fn_name, p_args, cwd)
+                update(session_id, "agent_thought_chunk", f"[Subagent · {role}] {t_title}\n")
+            _, res_obj = execute_agent_tool(
+                fn_name,
+                p_args,
+                cwd,
+                turn,
+                account,
+                session_id=session_id,
+                session_mcp_servers=session_mcp_servers,
+                default_flow_profile=default_flow_profile,
+            )
+            res_str = sanitize_drive_urls_fast(json.dumps(res_obj, ensure_ascii=False))
+            if len(res_str) > 10000:
+                res_str = res_str[:10000] + "\n... [truncated]"
+            sub_msgs.append({"role": "tool", "tool_call_id": tc["id"], "name": fn_name, "content": res_str})
+
+    if session_id:
+        update(session_id, "agent_thought_chunk", f"[Subagent · {role}] Finished in {steps_used} step(s).\n")
+    return {
+        "ok": True,
+        "role": role,
+        "account": sub_label,
+        "readonly": readonly,
+        "steps_used": steps_used,
+        "result": final_answer or "(subagent completed without summary text)",
+    }
 
 
 GEMINI_CONNECTORS_URL = "https://gemini.google.com/customize/connectors"
@@ -2451,6 +3782,15 @@ GEMINI_CONNECTOR_ALIASES: dict[str, tuple[str, str]] = {
 
 AGX_AVAILABLE_COMMANDS: list[dict[str, Any]] = [
     {
+        "name": "accounts",
+        "description": "List all 8 Google Gemini & Google Flow accounts with live status, credits, and active selection",
+    },
+    {
+        "name": "use",
+        "description": "Switch active Google Gemini account and/or Google Flow profile inside this same chat (e.g. /use mego, /use bokl393, /use flow auto)",
+        "input": {"hint": "<bokl393|safeone|mego|md2077|md2088|md2099|md393|okaaborg|auto|gemini <name>|flow <name|auto>>"},
+    },
+    {
         "name": "apps",
         "description": "List installed and available Gemini Web Connected Apps (Google Workspace/Drive, YouTube, Photos, etc.)",
     },
@@ -2458,6 +3798,37 @@ AGX_AVAILABLE_COMMANDS: list[dict[str, Any]] = [
         "name": "connect",
         "description": "Connect/turn on a Gemini Web app right from chat (e.g. /connect drive, /connect workspace, /connect youtube)",
         "input": {"hint": "<drive|workspace|gmail|youtube|photos|maps|contacts|github|...>"},
+    },
+    {
+        "name": "refresh",
+        "description": "Refresh the active Google account's session cookies/tokens from its saved browser profile",
+        "input": {"hint": "[bokl393|safeone|mego|md2077|...|all]"},
+    },
+    {
+        "name": "signin",
+        "description": "Open a visible Brave browser window for you to sign in or complete Google verification directly and import the fresh session",
+        "input": {"hint": "[bokl393|safeone|mego|md2077|...]"},
+    },
+    {
+        "name": "mode",
+        "description": "Switch execution mode inside this chat: auto (full autonomous), ask (confirm steps), plan (read-only), or chat (web chat only)",
+        "input": {"hint": "<auto|ask|plan|chat>"},
+    },
+    {
+        "name": "auto",
+        "description": "Switch to Auto mode (full autonomous long-horizon execution without pausing for approvals)",
+    },
+    {
+        "name": "ask",
+        "description": "Switch to Ask mode (explain plan and confirm before major writes or multi-step execution)",
+    },
+    {
+        "name": "plan",
+        "description": "Switch to Plan mode (read-only research and planning without modifying files)",
+    },
+    {
+        "name": "reset-cooldown",
+        "description": "Clear local AGX IP/model cooldown immediately (use after switching networks/IP)",
     },
 ]
 
@@ -2489,23 +3860,75 @@ def resolve_connector_name(raw_name: str) -> tuple[str, str] | None:
     return None
 
 
-def unwrap_t3_user_prompt(raw: str) -> str:
-    """Extract the clean user message from T3 Code's system instruction XML wrapper."""
+def extract_t3_context_and_user_prompt(raw: str) -> tuple[str, str]:
+    """Extract clean user prompt AND preserve T3 Code's active plugin hints (<t3_app_plugins>) & instructions for the model."""
     text = (raw or "").strip()
     if not text:
-        return ""
-    m = re.search(r"<user_request>\s*(.*?)\s*</user_request>", text, re.S)
-    if m:
-        extracted = m.group(1).strip()
-        if extracted:
-            return extracted
+        return "", ""
+    ctx_parts: list[str] = []
+    for tag in ("t3_app_plugins", "t3_active_plugins"):
+        for m_tag in re.finditer(rf"<{tag}>\s*(.*?)\s*</{tag}>", text, re.S):
+            body = m_tag.group(1).strip()
+            if body:
+                ctx_parts.append(f"<{tag}>\n{body[:1500]}\n</{tag}>")
+    m_inst = re.search(r"<t3_code_instructions>\s*(.*?)\s*</t3_code_instructions>", text, re.S)
+    if m_inst:
+        inst_txt = m_inst.group(1).strip()
+        if inst_txt:
+            ctx_parts.append(f"<t3_code_instructions>\n{inst_txt[:1800]}\n</t3_code_instructions>")
+
+    m_user = re.search(r"<user_request>\s*(.*?)\s*</user_request>", text, re.S)
+    if m_user:
+        user_prompt = m_user.group(1).strip()
+        # Strip any nested <t3_app_plugins> or <t3_code_instructions> from visible user_prompt while preserving them in ctx_parts
+        user_prompt = re.sub(
+            r"<(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>.*?</(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>",
+            "",
+            user_prompt,
+            flags=re.S,
+        ).strip()
+        if user_prompt:
+            return user_prompt, "\n\n".join(ctx_parts)
+
     cleaned = re.sub(
-        r"<(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>.*?</(?:t3_code_instructions|t3_active_plugins|runtime_info|pull_request_linking)>",
+        r"<(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>.*?</(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>",
         "",
         text,
         flags=re.S,
     ).strip()
-    return cleaned or text
+    return (cleaned or text), "\n\n".join(ctx_parts)
+
+
+def unwrap_t3_user_prompt(raw: str) -> str:
+    """Extract the clean user message from T3 Code's system instruction XML wrapper."""
+    user_prompt, _ = extract_t3_context_and_user_prompt(raw)
+    return user_prompt
+
+
+_OWNER_ONLY_BLOCKER_TOKENS = (
+    "uploadconsentrequirederror",
+    "upload-consent-required",
+    "flow-upload-consent-dialog",
+    "accept-upload-terms",
+    "gflow auth open",
+    "rights to use this image",
+    "rights to use this video",
+    "session expired",
+    "click sign in",
+    "external third-party oauth",
+    "request_secret",
+    "captcha",
+)
+
+
+def is_fixable_tool_failure(failures: list[dict[str, str]]) -> bool:
+    """Return True if the latest failed tool call(s) look like fixable engineering/runtime errors rather than owner-only gates."""
+    if not failures:
+        return False
+    combined = " ".join(f"{f.get('tool', '')} {f.get('detail', '')}" for f in failures).lower()
+    if any(tok in combined for tok in _OWNER_ONLY_BLOCKER_TOKENS):
+        return False
+    return True
 
 
 def detect_connector_hint_from_prompt(prompt_text: str) -> tuple[str, str] | None:
@@ -3310,9 +4733,13 @@ def fetch_account_models(account: dict[str, Any]) -> list[tuple[str, str]]:
 _LAST_SILENT_REFRESH: dict[str, float] = {}
 
 
+_LAST_SILENT_REFRESH_REASON: dict[str, str] = {}
+
+
 def try_silent_cookie_refresh(account: dict[str, Any]) -> bool:
     """Silently refresh expired Gemini Web cookies using this slot's saved isolated browser profile."""
     slot_key = str(account.get("t3_instance_id") or account.get("slot") or account.get("agx_home"))
+    _LAST_SILENT_REFRESH_REASON.pop(slot_key, None)
     agx_home = Path(account["agx_home"]).expanduser()
     # Only attempt silent refresh for slots that already completed full sign-in previously.
     if not (agx_home / "cookie.txt").is_file() or not (agx_home / "session_state.json").is_file():
@@ -3382,8 +4809,12 @@ def try_silent_cookie_refresh(account: dict[str, Any]) -> bool:
                 time.sleep(0.5)
                 continue
 
-            # If Google redirected to sign-in, interactive login is needed.
+            # If Google redirected to sign-in or anti-bot verification, stop immediately so the user can complete it in a visible browser.
+            if any("google.com/sorry" in u for u in page_urls):
+                _LAST_SILENT_REFRESH_REASON[slot_key] = "sorry"
+                return False
             if any("accounts.google.com" in u for u in page_urls):
+                _LAST_SILENT_REFRESH_REASON[slot_key] = "signin"
                 return False
 
             if any(is_gemini_app_url(u) for u in page_urls):
@@ -3399,10 +4830,21 @@ def try_silent_cookie_refresh(account: dict[str, Any]) -> bool:
                     if result.returncode == 0:
                         health = ensure_gateway_running(account)
                         if health.get("loggedIn"):
+                            _LAST_SILENT_REFRESH_REASON[slot_key] = "ok"
                             return True
                         time.sleep(0.5)
                         health = fetch_gateway_health(int(account["gateway_port"]), timeout=3.0)
-                        return bool(health.get("loggedIn"))
+                        if health.get("loggedIn"):
+                            _LAST_SILENT_REFRESH_REASON[slot_key] = "ok"
+                            return True
+                    else:
+                        err_out = f"{result.stderr or ''} {result.stdout or ''}".lower()
+                        if "could not resolve host" in err_out or "curl: (6)" in err_out:
+                            _LAST_SILENT_REFRESH_REASON[slot_key] = "dns"
+                        elif "google.com/sorry" in err_out or "http 405" in err_out:
+                            _LAST_SILENT_REFRESH_REASON[slot_key] = "sorry"
+                        else:
+                            _LAST_SILENT_REFRESH_REASON[slot_key] = "login_failed"
                 return False
             time.sleep(0.5)
         return False
@@ -3548,11 +4990,13 @@ def browser_sign_in(account: dict[str, Any], *, fresh: bool = False) -> None:
                     if state.get("logged_in"):
                         health = ensure_gateway_running(account)
                         if health.get("loggedIn"):
+                            _clear_ip_verification_gate()
                             return
                         # Give the running gateway a moment to pick up the updated files.
                         time.sleep(0.5)
                         health = fetch_gateway_health(int(account["gateway_port"]), timeout=3.0)
                         if health.get("loggedIn"):
+                            _clear_ip_verification_gate()
                             return
             time.sleep(1.5)
 
@@ -3626,6 +5070,16 @@ def install_t3_providers() -> None:
         write_private_json(settings_path, data, expected=original)
         print(f"Backup: {backup}")
     print(f"Configured {len(accounts)} individual Google Gemini Web (AGX) providers in T3 Code.")
+
+
+VALID_MODES: tuple[str, ...] = ("auto", "ask", "plan", "chat")
+
+
+def normalize_agent_mode(raw: str | None) -> str:
+    v = (raw or "").strip().lower()
+    if v in ("", "agent"):
+        return "auto"
+    return v if v in VALID_MODES else "auto"
 
 
 class Agent:
@@ -3751,7 +5205,7 @@ class Agent:
         valid_levels = [lvl for lvl, _ in level_options]
         if not thought_level or thought_level not in valid_levels:
             thought_level = default_level
-        effective_mode = mode if mode in ("agent", "chat") else "agent"
+        effective_mode = normalize_agent_mode(mode)
         return [
             {
                 "id": "model",
@@ -3777,9 +5231,19 @@ class Agent:
                 "currentValue": effective_mode,
                 "options": [
                     {
-                        "value": "agent",
-                        "name": "Agent (Tools + Flow)",
-                        "description": "Full autonomous coding, bash/ffmpeg, file editing, and Google Flow Director tools",
+                        "value": "auto",
+                        "name": "Auto (Full Autonomous)",
+                        "description": "Long-horizon autonomous execution without pausing for 'continue' or approvals between steps",
+                    },
+                    {
+                        "value": "ask",
+                        "name": "Ask (Confirm Steps)",
+                        "description": "Explain plan and confirm with you before major writes or multi-step execution",
+                    },
+                    {
+                        "value": "plan",
+                        "name": "Plan (Read-Only)",
+                        "description": "Read-only research and planning without modifying files or running mutating commands",
                     },
                     {
                         "value": "chat",
@@ -3789,6 +5253,35 @@ class Agent:
                 ],
             },
         ]
+
+    @staticmethod
+    def session_modes(mode: str | None) -> dict[str, Any]:
+        effective_mode = normalize_agent_mode(mode)
+        return {
+            "currentModeId": effective_mode,
+            "availableModes": [
+                {
+                    "id": "auto",
+                    "name": "Auto",
+                    "description": "Long-horizon autonomous execution without pausing for 'continue' or approvals between steps",
+                },
+                {
+                    "id": "ask",
+                    "name": "Ask",
+                    "description": "Explain plan and confirm with you before major writes or multi-step execution",
+                },
+                {
+                    "id": "plan",
+                    "name": "Plan",
+                    "description": "Read-only research and planning without modifying files or running mutating commands",
+                },
+                {
+                    "id": "chat",
+                    "name": "Chat",
+                    "description": "Direct Gemini Web chat without local machine tools",
+                },
+            ],
+        }
 
     def require_authenticated(self, *, allow_silent_refresh: bool = True) -> dict[str, Any]:
         health = ensure_gateway_running(self.account)
@@ -3817,7 +5310,7 @@ class Agent:
                 "agentInfo": {
                     "name": "agx-gemini-web",
                     "title": self.account["t3_label"],
-                    "version": "4.0.0",
+                    "version": "5.0.0",
                 },
                 "agentCapabilities": {
                     "loadSession": True,
@@ -3870,7 +5363,7 @@ class Agent:
                     "cwd": cwd,
                     "model": model,
                     "thought_level": default_level,
-                    "mode": "agent",
+                    "mode": "auto",
                     "mcp_servers": session_mcp,
                     "messages": [],
                 },
@@ -3878,7 +5371,8 @@ class Agent:
             advertise_commands(session_id)
             return {
                 "sessionId": session_id,
-                "configOptions": self.config_options(model, default_level, "agent"),
+                "configOptions": self.config_options(model, default_level, "auto"),
+                "modes": self.session_modes("auto"),
             }
 
         session_id = params.get("sessionId")
@@ -3901,16 +5395,22 @@ class Agent:
             self.require_authenticated()
             self.refresh_models()
             session = load_session(session_id)
+            fresh_mcp = params.get("mcpServers")
+            if isinstance(fresh_mcp, list) and fresh_mcp:
+                session["mcp_servers"] = fresh_mcp
+                save_session(session_id, session)
             for message in session.get("messages", []):
                 kind = "user_message_chunk" if message["role"] == "user" else "agent_message_chunk"
                 update(session_id, kind, message["content"])
             advertise_commands(session_id)
+            effective_mode = normalize_agent_mode(session.get("mode"))
             return {
                 "configOptions": self.config_options(
                     str(session.get("model") or self.default_model()),
                     str(session.get("thought_level") or "auto"),
-                    str(session.get("mode") or "agent"),
-                )
+                    effective_mode,
+                ),
+                "modes": self.session_modes(effective_mode),
             }
 
         if method == "session/set_model":
@@ -3939,9 +5439,37 @@ class Agent:
                 )
             }
 
+        if method == "session/set_mode":
+            raw_mode = str(params.get("modeId") or params.get("mode") or "").strip().lower()
+            if raw_mode not in ("auto", "ask", "plan", "chat", "agent"):
+                raise RpcError(-32602, "Select 'auto', 'ask', 'plan', or 'chat' mode.")
+            normalized_mode = normalize_agent_mode(raw_mode)
+            with self.lock:
+                if session_id in self.turns:
+                    raise RpcError(-32603, "Wait for the current Gemini Web response before changing modes.")
+                session = load_session(session_id)
+                session["mode"] = normalized_mode
+                save_session(session_id, session)
+            send(
+                method="session/update",
+                params={
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": normalized_mode},
+                },
+            )
+            return {
+                "configOptions": self.config_options(
+                    str(session.get("model") or self.default_model()),
+                    str(session.get("thought_level") or ""),
+                    normalized_mode,
+                ),
+                "modes": self.session_modes(normalized_mode),
+            }
+
         if method == "session/set_config_option":
             config_id = params.get("configId")
             value = str(params.get("value") or "").strip()
+            mode_changed_to: str | None = None
             with self.lock:
                 if session_id in self.turns:
                     raise RpcError(-32603, "Wait for the current Gemini Web response before changing options.")
@@ -3964,17 +5492,26 @@ class Agent:
                         raise RpcError(-32602, "Select a valid thinking level.")
                     session["thought_level"] = value
                 elif config_id == "mode":
-                    if value not in ("agent", "chat"):
-                        raise RpcError(-32602, "Select 'agent' or 'chat' mode.")
-                    session["mode"] = value
+                    if value.lower() not in ("auto", "ask", "plan", "chat", "agent"):
+                        raise RpcError(-32602, "Select 'auto', 'ask', 'plan', or 'chat' mode.")
+                    mode_changed_to = normalize_agent_mode(value)
+                    session["mode"] = mode_changed_to
                 else:
                     raise RpcError(-32602, f"Unsupported config option: {config_id}")
                 save_session(session_id, session)
+            if mode_changed_to is not None:
+                send(
+                    method="session/update",
+                    params={
+                        "sessionId": session_id,
+                        "update": {"sessionUpdate": "current_mode_update", "currentModeId": mode_changed_to},
+                    },
+                )
             return {
                 "configOptions": self.config_options(
                     str(session.get("model") or self.default_model()),
                     str(session.get("thought_level") or ""),
-                    str(session.get("mode") or "agent"),
+                    normalize_agent_mode(session.get("mode")),
                 )
             }
 
@@ -4014,7 +5551,7 @@ class Agent:
                     text_parts.append(f"[{uri or 'resource'}]\n{res['text']}")
                 elif uri.startswith("file://") and os.path.isfile(uri[7:]):
                     attachment_notes.append(f"[Attached file: {uri[7:]}]")
-        prompt = unwrap_t3_user_prompt("\n".join(text_parts))
+        prompt, t3_turn_context = extract_t3_context_and_user_prompt("\n".join(text_parts))
         if attachment_notes:
             prompt = (prompt + "\n\n" + "\n".join(attachment_notes)).strip()
         if not prompt.strip():
@@ -4029,13 +5566,21 @@ class Agent:
 
         threading.Thread(
             target=self.run_prompt,
-            args=(request_id, session_id, session, prompt, turn),
+            args=(request_id, session_id, session, prompt, turn, t3_turn_context),
             daemon=True,
         ).start()
 
-    def run_prompt(self, request_id: Any, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> None:
+    def run_prompt(
+        self,
+        request_id: Any,
+        session_id: str,
+        session: dict[str, Any],
+        prompt: str,
+        turn: Turn,
+        t3_turn_context: str = "",
+    ) -> None:
         try:
-            stop_reason = self.stream_prompt(session_id, session, prompt, turn)
+            stop_reason = self.stream_prompt(session_id, session, prompt, turn, t3_turn_context=t3_turn_context)
             reply: dict[str, Any] = {"result": {"stopReason": stop_reason}}
         except (OSError, ValueError, KeyError, http.client.HTTPException, RpcError) as error:
             if turn.cancelled.is_set():
@@ -4056,31 +5601,60 @@ class Agent:
 
     @staticmethod
     def _compact_conv_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Keep recent tool results full while compacting older verbose tool outputs so long agent runs stay fast and never stall Gemini Web."""
+        """Keep recent tool results and recent turns full while compacting older verbose history and anchoring the tool runtime."""
         tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-        if len(tool_indices) <= 4:
-            return messages
-        keep_full = set(tool_indices[-4:])
+        keep_full = set(tool_indices[-4:]) if tool_indices else set()
+        last_tool_idx = tool_indices[-1] if tool_indices else -1
+        last_user_idx = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        first_user_idx = next((i for i, m in enumerate(messages) if m.get("role") == "user"), -1)
+        non_tool_indices = [i for i, m in enumerate(messages) if m.get("role") in ("user", "assistant")]
+        keep_recent_non_tool = set(non_tool_indices[-4:]) if non_tool_indices else set()
         compacted: list[dict[str, Any]] = []
         for i, msg in enumerate(messages):
-            if msg.get("role") == "tool" and i not in keep_full:
-                content = str(msg.get("content") or "")
-                if len(content) > 900:
-                    content = content[:550] + "\n... [earlier tool output compacted] ...\n" + content[-250:]
-                    compacted.append({**msg, "content": content})
-                    continue
-            compacted.append(msg)
+            role = msg.get("role")
+            content = str(msg.get("content") or "")
+            new_content = content
+            if role == "user" and i != last_user_idx and ("<t3_code_instructions>" in new_content or "<t3_app_plugins>" in new_content):
+                new_content = re.sub(r"<t3_code_instructions>.*?</t3_code_instructions>\s*", "", new_content, flags=re.DOTALL)
+                new_content = re.sub(r"<t3_app_plugins>.*?</t3_app_plugins>\s*", "", new_content, flags=re.DOTALL)
+                new_content = new_content.strip()
+            if role in ("user", "assistant") and i not in keep_recent_non_tool:
+                if i == first_user_idx and len(new_content) > 2200:
+                    new_content = new_content[:1400] + "\n... [earlier turn compacted] ...\n" + new_content[-600:]
+                elif i != first_user_idx and len(new_content) > 1400:
+                    new_content = new_content[:850] + "\n... [earlier turn compacted] ...\n" + new_content[-350:]
+            if role == "tool":
+                if i not in keep_full and len(new_content) > 900:
+                    new_content = new_content[:550] + "\n... [earlier tool output compacted] ...\n" + new_content[-250:]
+                if i == last_tool_idx and len(tool_indices) >= 4:
+                    new_content = (
+                        new_content
+                        + "\n[Active Client Tool Session: you have full live access to run_command, read_file, write_file, edit_file, flow_*, inspect_media, transcribe_audio, switch_account, and mcp_call_tool — emit tool call envelopes directly and NEVER claim you lack local/shell access.]"
+                    )
+            if new_content != content:
+                compacted.append({**msg, "content": new_content})
+            else:
+                compacted.append(msg)
         return compacted
 
     @staticmethod
-    def _healthy_backup_accounts(exclude_slot: int, limit: int = 2) -> list[dict[str, Any]]:
-        """Return up to `limit` other signed-in healthy local AGX accounts for seamless automatic failover."""
+    def _healthy_backup_accounts(exclude_slot: int, limit: int = 3) -> list[dict[str, Any]]:
+        """Return up to `limit` other signed-in healthy local AGX accounts in round-robin order after exclude_slot."""
         backups: list[dict[str, Any]] = []
         try:
-            all_accounts = load_accounts()
+            all_accounts = sorted(load_accounts(), key=lambda a: int(a.get("slot") or 0))
         except Exception:  # noqa: BLE001
             return backups
-        for acct in all_accounts:
+        if not all_accounts:
+            return backups
+        # Rotate list so we start trying the slot right after exclude_slot instead of always hammering slots 1 & 2.
+        start_idx = 0
+        for i, acct in enumerate(all_accounts):
+            if int(acct.get("slot") or -1) == exclude_slot:
+                start_idx = (i + 1) % len(all_accounts)
+                break
+        rotated = all_accounts[start_idx:] + all_accounts[:start_idx]
+        for acct in rotated:
             try:
                 if int(acct.get("slot") or -1) == exclude_slot:
                     continue
@@ -4108,6 +5682,8 @@ class Agent:
         buffer_canned_error: bool = False,
         account: dict[str, Any] | None = None,
         socket_timeout: float = 90.0,
+        step: int = 0,
+        is_retry: bool = False,
     ) -> tuple[str, str, list[dict[str, Any]], bool]:
         acct = account or self.account
         label = acct["t3_label"]
@@ -4135,6 +5711,9 @@ class Agent:
             turn.stream_socket = conn.sock
             return conn.getresponse()
 
+        _wait_for_ip_pacing(turn, step=step, is_retry=is_retry)
+        if turn.cancelled.is_set():
+            return "cancelled", "", [], False
         response = send_request(connection)
         if response.status in (401, 403):
             response.read(2048)
@@ -4143,10 +5722,20 @@ class Agent:
                 connection.close()
                 connection = http.client.HTTPConnection("127.0.0.1", int(acct["gateway_port"]), timeout=socket_timeout)
                 turn.connection = connection
+                _wait_for_ip_pacing(turn, step=step, is_retry=True)
+                if turn.cancelled.is_set():
+                    return "cancelled", "", [], False
                 response = send_request(connection)
             else:
                 raise RpcError(-32000, f"{label} session expired. Click Sign in in T3 Code to reconnect.")
 
+        turn.flushed_in_attempt = False
+        turn.last_tool_parse_errors = []
+        last_real_event_ts = time.monotonic()
+        stream_started_ts = last_real_event_ts
+        is_heavy = (thought_level or "").lower() in ("xhigh", "max")
+        real_idle_limit = 210.0 if is_heavy else 150.0
+        wall_limit = 510.0 if is_heavy else 330.0
         text_chunks: list[str] = []
         buffered_chunks: list[str] = []
         buffered_len = 0
@@ -4158,7 +5747,10 @@ class Agent:
         def flush_buffered() -> None:
             nonlocal flushed
             if not flushed and buffered_chunks:
-                update(session_id, "agent_message_chunk", "".join(buffered_chunks))
+                joined = "".join(buffered_chunks)
+                if joined.strip():
+                    update(session_id, "agent_message_chunk", joined)
+                    turn.flushed_in_attempt = True
                 buffered_chunks.clear()
             flushed = True
 
@@ -4166,10 +5758,37 @@ class Agent:
             if response.status in (401, 403):
                 raise RpcError(-32000, f"{label} session expired. Click Sign in in T3 Code to reconnect.")
             if response.status >= 400:
+                err_body = ""
+                try:
+                    raw_err = response.read(4096).decode("utf-8", errors="replace").strip()
+                    parsed_err = json.loads(raw_err)
+                    err_obj = parsed_err.get("error") if isinstance(parsed_err, dict) else None
+                    if isinstance(err_obj, dict):
+                        err_body = str(err_obj.get("message") or "").strip()
+                        err_code = str(err_obj.get("code") or "").strip()
+                        if err_code and err_code.lower() not in err_body.lower():
+                            err_body = f"[{err_code}] {err_body}"
+                    else:
+                        err_body = raw_err[:400]
+                except Exception:  # noqa: BLE001
+                    err_body = ""
+                if err_body:
+                    raise RpcError(-32603, f"{label} rejected the Gemini Web request (HTTP {response.status}): {err_body}")
                 raise RpcError(-32603, f"{label} rejected the Gemini Web request (HTTP {response.status}).")
             for line in response:
                 if turn.cancelled.is_set():
                     return "cancelled", "".join(text_chunks), [], flushed
+                now_loop = time.monotonic()
+                if (now_loop - last_real_event_ts) > real_idle_limit:
+                    raise RpcError(
+                        -32603,
+                        f"[deadline_exceeded] {label} stream stalled with no model output for {int(now_loop - last_real_event_ts)}s (timed out).",
+                    )
+                if (now_loop - stream_started_ts) > wall_limit:
+                    raise RpcError(
+                        -32603,
+                        f"[deadline_exceeded] {label} stream exceeded {int(wall_limit)}s wall-clock limit (timed out).",
+                    )
                 if not line.startswith(b"data:"):
                     continue
                 data = line[5:].strip()
@@ -4177,27 +5796,55 @@ class Agent:
                     completed = True
                     break
                 event = json.loads(data)
+                if isinstance(event.get("agx_tool_parse_errors"), list):
+                    turn.last_tool_parse_errors.extend(
+                        e for e in event["agx_tool_parse_errors"] if isinstance(e, dict)
+                    )
                 if event.get("error"):
                     err_obj = event["error"]
-                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    if isinstance(err_obj, dict):
+                        err_msg = str(err_obj.get("message") or "").strip()
+                        err_code = str(err_obj.get("code") or err_obj.get("type") or "").strip()
+                        if err_code and err_code.lower() not in err_msg.lower():
+                            err_msg = f"[{err_code}] {err_msg}" if err_msg else f"[{err_code}]"
+                    else:
+                        err_msg = str(err_obj).strip()
                     raise RpcError(-32603, err_msg or f"{label} could not complete the Gemini Web response.")
                 for choice in event.get("choices", []):
                     delta = choice.get("delta", {})
                     if thought := delta.get("reasoning_content"):
+                        last_real_event_ts = time.monotonic()
                         update(session_id, "agent_thought_chunk", thought)
                     if text := delta.get("content"):
+                        last_real_event_ts = time.monotonic()
                         text_chunks.append(text)
                         if flushed:
-                            update(session_id, "agent_message_chunk", text)
+                            if "".join(text_chunks).strip():
+                                update(session_id, "agent_message_chunk", text)
+                                turn.flushed_in_attempt = True
                         else:
                             buffered_chunks.append(text)
                             buffered_len += len(text)
-                            if buffered_len > 180:
-                                flush_buffered()
+                            if not turn.hold_reply and buffered_len > (560 if tools else 180):
+                                joined_buf = "".join(buffered_chunks)
+                                buf_stripped = joined_buf.lstrip()
+                                looks_like_tool_prefix = (
+                                    "<agx_call_" in joined_buf
+                                    or buf_stripped.startswith(('{"name"', "{'name'", "```json\n{", "```json\r\n{"))
+                                    or bool(detect_leaked_tool_call_text(joined_buf))
+                                )
+                                looks_like_refusal = bool(tools) and (
+                                    is_gemini_builtin_media_refusal(joined_buf)
+                                    or is_gemini_cloud_action_card(joined_buf)
+                                )
+                                if not looks_like_tool_prefix and not looks_like_refusal and joined_buf.strip():
+                                    flush_buffered()
                     for tc_delta in delta.get("tool_calls") or []:
                         if not isinstance(tc_delta, dict):
                             continue
-                        flush_buffered()
+                        last_real_event_ts = time.monotonic()
+                        if not turn.hold_reply:
+                            flush_buffered()
                         idx = int(tc_delta.get("index") or 0)
                         slot = tool_calls_by_idx.setdefault(
                             idx,
@@ -4225,18 +5872,235 @@ class Agent:
             raise RpcError(-32603, f"The Gemini Web response from {label} was interrupted.")
         if not text_chunks and not tool_calls:
             raise RpcError(-32603, f"{label} did not return a Gemini Web message.")
-        if not flushed and (tool_calls or not is_broken_or_truncated_reply(full_text, bool(tools))):
+        if not turn.hold_reply and not flushed and full_text.strip() and (
+            tool_calls
+            or (
+                not turn.last_tool_parse_errors
+                and not detect_leaked_tool_call_text(full_text)
+                and not is_broken_or_truncated_reply(full_text, bool(tools))
+                and not (bool(tools) and is_gemini_builtin_media_refusal(full_text))
+                and not (bool(tools) and is_gemini_cloud_action_card(full_text))
+            )
+        ):
             flush_buffered()
         return stop_reason, full_text, tool_calls, flushed
 
     def _handle_slash_command(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str | None:
         stripped = prompt.strip()
         low = stripped.lower()
-        label = self.account["t3_label"]
+        active_acct = self._session_active_account(session)
+        label = active_acct["t3_label"]
+
+        if low in ("/auto", "/ask", "/plan", "/chat") or low == "/mode" or low.startswith("/mode "):
+            mode_arg = ""
+            if low in ("/auto", "/ask", "/plan", "/chat"):
+                mode_arg = low[1:]
+            else:
+                parts_m = stripped.split(None, 1)
+                mode_arg = parts_m[1].strip().lower() if len(parts_m) > 1 else ""
+            if not mode_arg:
+                cur_m = normalize_agent_mode(session.get("mode"))
+                update(
+                    session_id,
+                    "agent_message_chunk",
+                    f"الوضع الحالي: **`{cur_m}`**\n\nالأوضاع المتاحة: `/auto` (تنفيذ تلقائي كامل) · `/ask` (طلب موافقة قبل الخطوات الكبيرة) · `/plan` (قراءة وتخطيط فقط) · `/chat` (دردشة ويب بدون أدوات)",
+                )
+                return "end_turn"
+            if mode_arg not in ("auto", "ask", "plan", "chat", "agent"):
+                update(
+                    session_id,
+                    "agent_message_chunk",
+                    f"❌ وضع غير معروف `{mode_arg}`. المتاح: `auto`, `ask`, `plan`, `chat`.",
+                )
+                return "end_turn"
+            normalized_m = normalize_agent_mode(mode_arg)
+            session["mode"] = normalized_m
+            save_session(session_id, session)
+            send(
+                method="session/update",
+                params={
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "current_mode_update", "currentModeId": normalized_m},
+                },
+            )
+            mode_desc = {
+                "auto": "تنفيذ تلقائي مستمر على المهام الطويلة بدون توقف على «كمل» أو موافقات متكررة",
+                "ask": "شرح الخطة وأخذ موافقتك قبل التعديلات الكبيرة أو الخطوات الطويلة",
+                "plan": "قراءة وتحليل وتخطيط فقط بدون تعديل ملفات أو تشغيل أوامر مغيرّة",
+                "chat": "دردشة ويب مباشرة بدون أدوات الجهاز",
+            }[normalized_m]
+            update(session_id, "agent_message_chunk", f"✅ تم تحويل الوضع إلى **`{normalized_m}`** ({mode_desc}).")
+            return "end_turn"
+
+        if low in ("/reset-cooldown", "/clear-cooldown", "/تصفير"):
+            _clear_all_cooldowns()
+            update(
+                session_id,
+                "agent_message_chunk",
+                "✅ تم تصفير التبريد المحلي للـ IP والموديلات. يمكنك إعادة المحاولة الآن (تأكد أنك غيّرت الشبكة/الـ IP أو انتهى الحظر المؤقت من Google).",
+            )
+            return "end_turn"
+
+        if low.startswith("/refresh") or low in ("/تجديد", "/تحديث"):
+            rest = stripped.split(None, 1)[1].strip() if len(stripped.split(None, 1)) > 1 else ""
+            targets: list[dict[str, Any]]
+            if rest.lower() == "all":
+                targets = load_accounts()
+            elif rest:
+                found = resolve_account_by_query(rest)
+                if found is None:
+                    update(session_id, "agent_message_chunk", f"❌ Unknown account `{rest}`. Run `/accounts` to see all 8 accounts.")
+                    return "end_turn"
+                targets = [found]
+            else:
+                targets = [active_acct]
+            update(session_id, "agent_thought_chunk", f"Refreshing session tokens for {len(targets)} account(s)...\n")
+            report: list[str] = ["### Session Token Refresh\n"]
+            for i_t, acct in enumerate(targets):
+                if turn.cancelled.is_set():
+                    return "cancelled"
+                if i_t > 0:
+                    time.sleep(3.0)
+                slot_key = str(acct.get("t3_instance_id") or acct.get("slot") or acct.get("agx_home"))
+                _LAST_SILENT_REFRESH.pop(slot_key, None)
+                ok = try_silent_cookie_refresh(acct)
+                if ok:
+                    report.append(f"- ✅ **{acct['t3_label']}** (slot `{acct['slot']}`): session cookies & tokens refreshed.")
+                else:
+                    report.append(
+                        f"- ⚠️ **{acct['t3_label']}** (slot `{acct['slot']}`): interactive sign-in or browser verification needed — run `/signin {account_to_flow_profile(acct)}` to open the visible Brave window."
+                    )
+            update(session_id, "agent_message_chunk", "\n".join(report))
+            return "end_turn"
+
+        if low.startswith("/signin") or low.startswith("/verify") or low in ("/دخول", "/تحقق"):
+            rest = stripped.split(None, 1)[1].strip() if len(stripped.split(None, 1)) > 1 else ""
+            target_acct = resolve_account_by_query(rest) if rest else active_acct
+            if target_acct is None:
+                update(session_id, "agent_message_chunk", f"❌ Unknown account `{rest}`. Run `/accounts` to see all 8 accounts.")
+                return "end_turn"
+            update(
+                session_id,
+                "agent_thought_chunk",
+                f"Opening visible browser window for {target_acct['t3_label']} — complete sign-in/verification directly in Brave...\n",
+            )
+            try:
+                browser_sign_in(target_acct, fresh=False)
+                _clear_ip_verification_gate()
+                msg = (
+                    f"✅ **{target_acct['t3_label']}** (slot `{target_acct['slot']}`) "
+                    "session updated from your visible browser window and gateway is ready."
+                )
+                try:
+                    st_path = Path(target_acct["agx_home"]).expanduser() / "session_state.json"
+                    st_data = json.loads(st_path.read_text(encoding="utf-8")) if st_path.is_file() else {}
+                    if isinstance(st_data, dict) and not st_data.get("available_models"):
+                        msg += (
+                            "\n\n⚠️ **تنبيه:** تم تحديث كوكيز الدخول بنجاح، لكن قائمة الموديلات من طلب `POST` عادت فارغة. "
+                            "إذا كان Google يحظر الـ IP الحالي ببوابة `google.com/sorry` على طلبات `POST`، فتكرار `/signin` لن يرفع الحظر — "
+                            "غيّر الشبكة/الـ IP ثم اكتب `/reset-cooldown` أو انتظر انتهاء الحظر المؤقت."
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                update(session_id, "agent_message_chunk", msg)
+            except RpcError as exc:
+                update(
+                    session_id,
+                    "agent_message_chunk",
+                    f"⚠️ Sign-in / verification for **{target_acct['t3_label']}** did not complete: {exc}",
+                )
+            return "end_turn"
+
+        if low in ("/accounts", "/account", "/حسابات"):
+            update(session_id, "agent_thought_chunk", "Checking all 8 Google Gemini & Google Flow accounts...\n")
+            lines = ["### Google Gemini & Google Flow Accounts (Multi-Account Pool)\n"]
+            cur_slot = active_acct.get("slot")
+            cur_flow = str(session.get("flow_profile") or "auto")
+            try:
+                all_accts = load_accounts()
+            except Exception:  # noqa: BLE001
+                all_accts = [active_acct]
+            lines.append("**1) Google Gemini LLM Accounts (switchable live inside this chat):**")
+            for a in all_accts:
+                prof = account_to_flow_profile(a)
+                status = "🟢 Online"
+                try:
+                    h = fetch_gateway_health(int(a["gateway_port"]), timeout=1.5)
+                    if not (h.get("loggedIn") or h.get("logged_in")):
+                        status = "🟡 Signed out"
+                except Exception:  # noqa: BLE001
+                    status = "🔴 Gateway stopped"
+                mark = " **◀ ACTIVE**" if a.get("slot") == cur_slot else ""
+                lines.append(f"- `{a['slot']}` / `{prof}` — **{a['t3_label']}** ({status}){mark}")
+
+            lines.append(f"\n**2) Google Flow Accounts (current default: `{cur_flow}`):**")
+            mod = _load_gflow_mcp_module()
+            if mod is not None:
+                st = mod.handle_tool("flow_accounts_status", {"include_credits": True})
+                total_cr = 0
+                for item in (st.get("accounts") or []):
+                    cr_obj = item.get("credits")
+                    cr_val = cr_obj.get("credits") if isinstance(cr_obj, dict) else None
+                    if isinstance(cr_val, (int, float)):
+                        total_cr += int(cr_val)
+                    cr_txt = f"**{cr_val}** credits" if isinstance(cr_val, (int, float)) else (
+                        f"⚠️ {cr_obj.get('error_type') or 'Check session'}" if isinstance(cr_obj, dict) and cr_obj.get("status") == "error" else "N/A"
+                    )
+                    v_ok = "✅" if item.get("video_consent_accepted") else "⬜"
+                    lines.append(f"- `{item.get('profile')}` ({item.get('email') or '—'}): {cr_txt} · video consent {v_ok}")
+                lines.append(f"\n**Total available Flow credits:** **{total_cr}**")
+            lines.append(
+                "\nUse `/use <name>` (e.g. `/use mego`, `/use bokl393`, `/use safeone`, `/use auto`), "
+                "`/use gemini <name>`, or `/use flow <name|auto>` — or just ask naturally in chat!"
+            )
+            update(session_id, "agent_message_chunk", "\n".join(lines))
+            return "end_turn"
+
+        if low.startswith("/use") or low.startswith("/switch"):
+            rest = stripped.split(None, 1)[1].strip() if len(stripped.split(None, 1)) > 1 else ""
+            if not rest:
+                update(
+                    session_id,
+                    "agent_message_chunk",
+                    "Usage: `/use <bokl393|safeone|mego|md2077|md2088|md2099|md393|okaaborg|auto>` · `/use gemini <name>` · `/use flow <name|auto>` · `/accounts`",
+                )
+                return "end_turn"
+            parts = rest.split(None, 1)
+            scope = "both"
+            target = rest
+            if parts[0].lower() in ("gemini", "llm", "agx") and len(parts) > 1:
+                scope, target = "gemini", parts[1].strip()
+            elif parts[0].lower() in ("flow", "gflow") and len(parts) > 1:
+                scope, target = "flow", parts[1].strip()
+
+            msgs: list[str] = []
+            if target.lower() == "auto":
+                session["flow_profile"] = "auto"
+                save_session(session_id, session)
+                msgs.append("✅ **Google Flow** set to **`auto`** (pooling all 8 funded accounts automatically).")
+            else:
+                if scope in ("both", "gemini"):
+                    acct = resolve_account_by_query(target)
+                    if acct is None:
+                        update(session_id, "agent_message_chunk", f"❌ Unknown account `{target}`. Run `/accounts` to see all 8 accounts.")
+                        return "end_turn"
+                    ensure_gateway_running(acct)
+                    session["active_account_slot"] = acct["slot"]
+                    msgs.append(f"✅ **Gemini LLM** switched in this chat to **{acct['t3_label']}** (slot `{acct['slot']}`).")
+                    if scope == "both":
+                        prof = account_to_flow_profile(acct)
+                        session["flow_profile"] = f"{prof},auto"
+                        msgs.append(f"✅ **Google Flow** primary profile set to **`{prof}`** (with automatic fallback to your other 7 accounts).")
+                elif scope == "flow":
+                    session["flow_profile"] = target
+                    msgs.append(f"✅ **Google Flow** profile set to **`{target}`** for this chat.")
+                save_session(session_id, session)
+            update(session_id, "agent_message_chunk", "\n".join(msgs))
+            return "end_turn"
 
         if low in ("/apps", "/connectors"):
             update(session_id, "agent_thought_chunk", f"Checking Connected Apps on {label}...\n")
-            info = list_gemini_connectors(self.account, turn.cancelled)
+            info = list_gemini_connectors(active_acct, turn.cancelled)
             if turn.cancelled.is_set():
                 return "cancelled"
             if not info.get("ok"):
@@ -4271,7 +6135,7 @@ class Agent:
                 update(session_id, "agent_message_chunk", f"Declined connecting **{connector_name}** on **{label}**.")
                 return "end_turn"
             update(session_id, "agent_thought_chunk", f"Connecting **{connector_name}** on {label}...\n")
-            ok, detail = connect_gemini_app(self.account, connector_name, turn.cancelled)
+            ok, detail = connect_gemini_app(active_acct, connector_name, turn.cancelled)
             if turn.cancelled.is_set():
                 return "cancelled"
             if ok:
@@ -4287,7 +6151,23 @@ class Agent:
 
         return None
 
-    def stream_prompt(self, session_id: str, session: dict[str, Any], prompt: str, turn: Turn) -> str:
+    def _session_active_account(self, session: dict[str, Any]) -> dict[str, Any]:
+        saved_slot = session.get("active_account_slot")
+        if saved_slot is not None:
+            resolved = resolve_account_by_query(str(saved_slot))
+            if resolved is not None:
+                return resolved
+        return self.account
+
+    def stream_prompt(
+        self,
+        session_id: str,
+        session: dict[str, Any],
+        prompt: str,
+        turn: Turn,
+        *,
+        t3_turn_context: str = "",
+    ) -> str:
         self.require_authenticated()
         if turn.cancelled.is_set():
             return "cancelled"
@@ -4296,39 +6176,157 @@ class Agent:
         if slash_stop is not None:
             return slash_stop
 
-        label = self.account["t3_label"]
+        active_account = self._session_active_account(session)
+        default_flow_profile = str(session.get("flow_profile") or "auto")
+        label = active_account["t3_label"]
         cwd = str(session.get("cwd") or os.getcwd())
-        mode = str(session.get("mode") or "agent")
+        session_mode = normalize_agent_mode(session.get("mode"))
         session_mcp = session.get("mcp_servers") if isinstance(session.get("mcp_servers"), list) else []
-        use_tools = mode != "chat"
+        effective_mode = (
+            "plan"
+            if (session_mode == "auto" and t3_turn_context and "interaction mode: plan" in t3_turn_context.lower())
+            else session_mode
+        )
+        use_tools = effective_mode != "chat"
+        is_plan_mode = effective_mode == "plan"
+        is_ask_mode = effective_mode == "ask"
+        is_auto_mode = effective_mode == "auto"
+        is_continuation = bool(is_auto_mode and _CONTINUATION_PROMPT_RE.match(prompt))
+        explanatory = re.match(
+            r"^\s*(?:how (?:do|can|to)|what (?:is|are)|explain|why|اشرح|ازاي|إزاي|ليه|ايه هو|إيه هو)\b",
+            prompt,
+            re.I,
+        )
+        action_request = use_tools and not explanatory and (
+            is_continuation
+            or bool(
+                re.search(
+                    r"\b(?:install|create|add|build|fix|write|edit|connect)\b|اعمل|أنشئ|انشئ|ضيف|أضف|اضف|ثبت|ركب|صلح|اكتب|عدل|كونكت|وصل",
+                    prompt,
+                    re.I,
+                )
+            )
+        )
+        plugin_task = bool(action_request and re.search(r"plugin|بل[او]?[جغق]ي?ن|إضافة (?:في |لـ?)?T3", prompt, re.I))
+        file_task = bool(action_request and not plugin_task and re.search(r"\bfiles?\b|ملف|\.(?:py|js|ts|tsx|json|md)\b", prompt, re.I))
+        connect_task = bool(action_request and re.search(r"mcp", prompt, re.I) and re.search(
+            r"connect|كونكت|وصل|اربط|ربط", prompt, re.I
+        ))
+        media_review_task = bool(
+            use_tools
+            and not explanatory
+            and re.search(
+                r"(?:\.(?:mp3|wav|m4a|ogg|flac|mp4|mov|mkv|webm|png|jpg|jpeg|pdf)\b|استمع|المقاطع\s+الصوتية|مقاطع\s+الفيديو|inspect_media|transcribe_audio)",
+                prompt,
+                re.I,
+            )
+        )
+        verified_plugin: dict[str, Any] | None = None
+        successful_tools: set[str] = set()
+        local_writes: list[str] = []
+        latest_plan_steps: list[dict[str, Any]] = []
+        read_cache: dict[tuple[str, int, int], float] = {}
+        turn_files_read: list[str] = []
+        turn_files_written: list[str] = []
+        verification_retries = 0
+        total_verification_retries = 0
+        parse_repair_retries = 0
+        action_nudge_retries = 0
+        turn.hold_reply = (not is_plan_mode) and (plugin_task or file_task or connect_task or media_review_task)
         history = list(session.get("messages", []))
-        active_account = self.account
         active_model = str(session.get("model") or self.default_model())
         active_effort = str(session.get("thought_level") or "auto")
-        prompt_for_model = preprocess_drive_urls_for_agent(prompt, self.account) if use_tools else prompt
+        prompt_for_model = preprocess_drive_urls_for_agent(prompt, active_account) if use_tools else prompt
+        if use_tools:
+            prompt_for_model = disambiguate_media_intent_for_agent(prompt_for_model)
+        if is_continuation:
+            prompt_for_model += (
+                "\n[Auto Mode Continuation] The user approved/continued. Do NOT re-read files already listed in Session Memory "
+                "and do NOT repeat the plan summary. Immediately execute the concrete write/edit/run/delegate tool calls in this turn "
+                "until the milestone is built and verified on disk."
+            )
+
+        work_mem = session.get("work_memory") if isinstance(session.get("work_memory"), dict) else {}
+        prev_read = [str(p) for p in (work_mem.get("files_read") or []) if p]
+        prev_written = [str(p) for p in (work_mem.get("files_written") or []) if p]
 
         conv_messages: list[dict[str, Any]] = []
         if use_tools:
-            conv_messages.append({"role": "system", "content": build_agent_system_prompt(cwd, label, session_mcp)})
+            sys_content = build_agent_system_prompt(cwd, label, session_mcp)
+            sys_content += (
+                f"\nLocal T3 workspace: {cwd}. You have FULL local Linux tool access on this machine "
+                "(read_file, write_file, edit_file, delete_file, list_files, glob_files, search_files, run_command, "
+                "inspect_media (for hearing local audio & viewing local video/images), transcribe_audio, "
+                "manage_task, verify_t3_plugin, mcp_list_tools, mcp_call_tool, t3_code_tool). "
+                "Gemini Web built-in cloud features/skills/action cards (googleusercontent.com/action_card_content) CANNOT touch local T3 files — NEVER invoke or link them. "
+                "For a T3 Code plugin: create ~/.t3/plugins/local/<name>/plugin.json AND ~/.t3/plugins/local/<name>/.codex-plugin/plugin.json "
+                "(matching `name`, `version`, `description`), skills/<name>/SKILL.md with YAML front matter, and .mcp.json with `mcpServers` if adding an MCP server (mark launcher scripts executable with chmod +x). "
+                "Enable it in ~/.t3/userdata/plugins-state.json (`enabledById[name]=true`, and `mcpEnabledById['app:<server>']=true` if MCP) while preserving all existing keys. "
+                "Inspect an installed plugin in ~/.t3/plugins/local/ for exact format, then verify with verify_t3_plugin(name) and test MCP with mcp_list_tools(server=...). "
+                "For large files (>60 lines) or code containing regexes/quotes/backslashes, prefer `run_command` with a single-quoted heredoc (`cat <<'EOF' > /abs/path\\n...\\nEOF`) or `write_file` with `append=true` so tool-call JSON never breaks. "
+                "Proceed autonomously with sensible runtime defaults (e.g., auto-detecting credentials/env/ADC at runtime instead of stalling on optional setup questions), run real tests/checks, and only report changes verified by successful local tool outputs."
+            )
+            if is_auto_mode:
+                sys_content += (
+                    "\n\n## Auto Mode (Long-Horizon Autonomous Execution)"
+                    "\n- Work end-to-end across multiple steps in ONE continuous run. NEVER stop to ask the user to type 'كمل' / 'ابدأ' / 'continue', and NEVER end your message promising 'الخطوة التالية: سأفعل X' — execute X right now."
+                    "\n- BATCH 3-8 independent read/search/write/edit tool calls together in ONE turn whenever possible to reduce latency and avoid upstream rate limits. Do NOT re-read files already read earlier."
+                    "\n- Keep `update_plan` updated as steps move from `in_progress` to `done` while you actually complete them."
+                )
+            elif is_ask_mode:
+                sys_content += (
+                    "\n\n## Ask Mode (Confirm Major Actions)"
+                    "\n- Briefly explain your concrete plan and ask the user for confirmation before performing major file writes, destructive commands, or multi-step pipelines."
+                )
+            elif is_plan_mode:
+                sys_content += (
+                    "\n\n## Plan Mode (Read-Only)"
+                    "\n- You are in READ-ONLY Plan Mode. Only inspect files, search, and prepare a concrete implementation plan; do NOT modify files or execute mutating commands."
+                )
+            if prev_read or prev_written:
+                mem_lines = ["\n\n[Session Working Memory — already inspected/created in earlier turns; avoid re-reading unless modified]"]
+                if prev_read:
+                    mem_lines.append("Files read: " + ", ".join(prev_read[-15:]))
+                if prev_written:
+                    mem_lines.append("Files written/edited: " + ", ".join(prev_written[-15:]))
+                sys_content += "\n".join(mem_lines)
+            if t3_turn_context:
+                sys_content = sys_content + "\n\n" + t3_turn_context
+            conv_messages.append({"role": "system", "content": sys_content})
         for hist_msg in history:
             if (
                 hist_msg.get("role") == "assistant"
-                and is_broken_or_truncated_reply(str(hist_msg.get("content") or ""), use_tools)
+                and (
+                    is_broken_or_truncated_reply(str(hist_msg.get("content") or ""), use_tools)
+                    or (use_tools and is_gemini_builtin_media_refusal(str(hist_msg.get("content") or "")))
+                )
             ):
                 continue
             if use_tools and isinstance(hist_msg.get("content"), str):
                 sanitized = sanitize_drive_urls_fast(hist_msg["content"])
+                if hist_msg.get("role") == "user":
+                    sanitized = disambiguate_media_intent_for_agent(sanitized)
                 if sanitized != hist_msg["content"]:
                     conv_messages.append({**hist_msg, "content": sanitized})
                     continue
             conv_messages.append(hist_msg)
         conv_messages.append({"role": "user", "content": prompt_for_model})
 
-        active_tools = AGENT_TOOLS if use_tools else None
+        active_tools = (_PLAN_READONLY_TOOLS if is_plan_mode else AGENT_TOOLS) if use_tools else None
         all_reply_parts: list[str] = []
         stop_reason = "end_turn"
         reply_text = ""
         auto_continuations = 0
+        last_step_failures: list[dict[str, str]] = []
+
+        if use_tools and active_model != "gemini-4-hydrogen" and _get_model_cooldown_remaining(active_model) > 0:
+            update(
+                session_id,
+                "agent_thought_chunk",
+                f"{active_model} is in temporary cooldown after upstream errors; using gemini-4-hydrogen directly to avoid rate-limit bursts...\n",
+            )
+            active_model = "gemini-4-hydrogen"
+            active_effort = "auto"
 
         def reset_conn(target_account: dict[str, Any] | None = None, timeout_sec: float = 90.0) -> None:
             acct = target_account or active_account
@@ -4357,19 +6355,20 @@ class Agent:
             attempts: list[tuple[dict[str, Any], str, str]] = [(active_account, active_model, active_effort)]
 
             backups_loaded = False
+            network_retries = 0
             tool_calls: list[dict[str, Any]] = []
             flushed = True
             last_error: Exception | None = None
 
-            def ensure_backups_loaded() -> None:
+            def ensure_backups_loaded(step_down_effort: bool = False) -> None:
                 nonlocal backups_loaded
-                if backups_loaded or not use_tools:
+                if backups_loaded or (not use_tools and turn.flushed_in_attempt):
                     return
                 backups_loaded = True
-                for b_acct in self._healthy_backup_accounts(int(active_account.get("slot") or -1), limit=2):
-                    attempts.append((b_acct, active_model, active_effort))
-                if active_effort != "auto":
-                    attempts.append((active_account, active_model, "auto"))
+                backup_effort = "high" if (step_down_effort and active_effort in ("xhigh", "max")) else active_effort
+                if active_model == "gemini-4-hydrogen" or _get_model_cooldown_remaining(active_model) <= 0:
+                    for b_acct in self._healthy_backup_accounts(int(active_account.get("slot") or -1), limit=1):
+                        attempts.append((b_acct, active_model, backup_effort))
                 if active_model != "gemini-4-hydrogen":
                     attempts.append((active_account, "gemini-4-hydrogen", "auto"))
 
@@ -4381,9 +6380,9 @@ class Agent:
                     return "cancelled"
 
                 has_more_or_backups = (idx < len(attempts)) or (not backups_loaded and use_tools)
-                # vertex_gateway.py emits SSE `: keepalive` every 3s while Google is actively streaming,
-                # so 60s of total wire silence only fires on a genuine dead upstream freeze (never during active generation).
-                cand_timeout = 60.0 if idx == 1 else 45.0
+                # vertex_gateway.py emits SSE `: keepalive` every 4s while Google is actively streaming,
+                # so 90s/60s of total wire silence only fires on a genuine dead upstream freeze.
+                cand_timeout = 90.0 if idx == 1 else 60.0
                 if idx > 1:
                     reset_conn(cand_account, timeout_sec=cand_timeout)
                     cand_label = cand_account["t3_label"]
@@ -4399,6 +6398,12 @@ class Agent:
                             "agent_thought_chunk",
                             f"{active_model} stalled/errored on {cand_label}; continuing with {cand_model}...\n",
                         )
+                    elif cand_effort == active_effort:
+                        update(
+                            session_id,
+                            "agent_thought_chunk",
+                            f"Retrying {cand_model} on {cand_label} after transient network error...\n",
+                        )
                     else:
                         update(
                             session_id,
@@ -4408,6 +6413,7 @@ class Agent:
                 elif step == 0:
                     reset_conn(cand_account, timeout_sec=cand_timeout)
 
+                turn.flushed_in_attempt = False
                 try:
                     stop_reason, reply_text, tool_calls, flushed = self._call_gateway_stream(
                         session_id,
@@ -4416,9 +6422,11 @@ class Agent:
                         cand_effort,
                         turn,
                         tools=active_tools,
-                        buffer_canned_error=has_more_or_backups,
+                        buffer_canned_error=has_more_or_backups or use_tools,
                         account=cand_account,
                         socket_timeout=cand_timeout,
+                        step=step,
+                        is_retry=(idx > 1),
                     )
                 except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
                     if turn.cancelled.is_set():
@@ -4434,18 +6442,127 @@ class Agent:
                     if idx < len(attempts):
                         continue
                     raise
+                except LocalCooldownError:
+                    raise
                 except RpcError as exc:
                     if turn.cancelled.is_set():
                         return "cancelled"
                     last_error = exc
                     msg_l = str(exc).lower()
-                    retryable = any(
+                    # NEVER retry or rotate accounts on IP-wide Google anti-bot / CAPTCHA verification gates!
+                    is_ip_verification_gate = any(
                         token in msg_l
-                        for token in ("http 429", "http 500", "http 502", "http 503", "http 504", "interrupted", "did not return", "timed out")
+                        for token in (
+                            "google.com/sorry",
+                            "/sorry/index",
+                            "google_verification_required",
+                            "verification gate",
+                            "error 405 (method not allowed)",
+                            "http 405",
+                        )
                     )
-                    if retryable:
+                    if is_ip_verification_gate:
+                        _record_ip_verification_gate(cand_account["t3_label"])
+                        raw_detail = str(exc).strip()[:240]
+                        raise RpcError(
+                            -32603,
+                            f"Google حظر مؤقتًا طلبات الـ POST من الـ IP/الشبكة الحالية ببوابة `google.com/sorry` (تم رصده على {cand_account['t3_label']}) — "
+                            "تم إيقاف إعادة المحاولة فورًا لتفادي حظر أطول.\n"
+                            "• **لماذا لا يظهر كابتشا عند `/signin`؟** لأن Google يسمح بفتح صفحة `gemini.google.com` (`GET`) لكنه يحظر طلبات التوليد (`POST`) على مستوى الـ IP لجميع الحسابات الـ 8.\n"
+                            "• **الحل:** غيّر الشبكة/الـ IP (أعد تشغيل الراوتر أو استخدم هوت سبوت) ثم اكتب `/reset-cooldown` وأكمل، أو انتظر انتهاء الحظر المؤقت بدون إرسال طلبات متكررة (ويمكنك التبديل مؤقتًا لمزوّد آخر مثل Antigravity أو Codex).\n"
+                            f"• **التفاصيل من الخادم:** `{raw_detail}`",
+                        ) from exc
+                    is_auth_error = any(
+                        token in msg_l
+                        for token in ("code=7)", "code=16)", "code=1061)", "unauthenticated", "permission_denied", "session expired")
+                    )
+                    is_network_transport_error = (not is_auth_error) and any(
+                        token in msg_l
+                        for token in (
+                            "curl: (6)",
+                            "curl: (7)",
+                            "curl: (35)",
+                            "curl: (52)",
+                            "curl: (56)",
+                            "could not resolve host",
+                            "tls connect error",
+                            "ssl_connect",
+                            "connection reset by peer",
+                            "empty reply from server",
+                            "recv failure",
+                            "couldn't connect to server",
+                            "failed to connect",
+                        )
+                    )
+                    if is_network_transport_error and not turn.flushed_in_attempt:
+                        # Transient VPN/DNS/TLS errors are network glitches, NOT model-tier degradation:
+                        # never trip _record_model_tier_failure or prematurely downgrade to gemini-4-hydrogen.
+                        if network_retries < 2:
+                            delay = (2.0, 4.5)[network_retries]
+                            network_retries += 1
+                            if turn.cancelled.wait(delay):
+                                return "cancelled"
+                            attempts.insert(idx, (cand_account, cand_model, cand_effort))
+                            continue
                         if idx >= len(attempts):
-                            ensure_backups_loaded()
+                            ensure_backups_loaded(step_down_effort=False)
+                        if idx < len(attempts):
+                            continue
+                        raise
+                    retryable = (not is_auth_error) and any(
+                        token in msg_l
+                        for token in (
+                            "http 429",
+                            "http 500",
+                            "http 502",
+                            "http 503",
+                            "http 504",
+                            "code=4)",
+                            "code=8)",
+                            "code=13)",
+                            "code=14)",
+                            "code=1030)",
+                            "code=1037)",
+                            "code=1087)",
+                            "deadline_exceeded",
+                            "stream deadline",
+                            "did not complete before",
+                            "currently unavailable",
+                            "[unavailable]",
+                            "[server_error]",
+                            "[resource_exhausted]",
+                            "upstream bg3 error",
+                            "upstream gemini agent",
+                            "interrupted",
+                            "did not return",
+                            "timed out",
+                            "stalled",
+                        )
+                    )
+                    is_deadline_or_timeout = any(
+                        token in msg_l
+                        for token in (
+                            "code=4)",
+                            "deadline_exceeded",
+                            "stream deadline",
+                            "did not complete before",
+                            "timed out",
+                            "stalled",
+                        )
+                    )
+                    if retryable and not turn.flushed_in_attempt:
+                        tripped = _record_model_tier_failure(cand_model, cand_account.get("slot") or "")
+                        if idx >= len(attempts):
+                            ensure_backups_loaded(step_down_effort=is_deadline_or_timeout)
+                        if is_deadline_or_timeout:
+                            attempts[idx:] = [
+                                (a, m, "high" if e in ("xhigh", "max") else e)
+                                for a, m, e in attempts[idx:]
+                            ]
+                        if cand_model != "gemini-4-hydrogen" and (tripped or _get_model_cooldown_remaining(cand_model) > 0):
+                            attempts[idx:] = [a for a in attempts[idx:] if a[1] != cand_model]
+                            if not any(a[1] == "gemini-4-hydrogen" for a in attempts[idx:]):
+                                attempts.append((active_account, "gemini-4-hydrogen", "auto"))
                         if idx < len(attempts):
                             continue
                     raise
@@ -4454,35 +6571,163 @@ class Agent:
                     return "cancelled"
 
                 if not tool_calls and is_broken_or_truncated_reply(reply_text, use_tools):
+                    tripped = _record_model_tier_failure(cand_model, cand_account.get("slot") or "")
                     if idx >= len(attempts):
                         ensure_backups_loaded()
+                    if cand_model != "gemini-4-hydrogen" and (tripped or _get_model_cooldown_remaining(cand_model) > 0):
+                        attempts[idx:] = [a for a in attempts[idx:] if a[1] != cand_model]
+                        if not any(a[1] == "gemini-4-hydrogen" for a in attempts[idx:]):
+                            attempts.append((active_account, "gemini-4-hydrogen", "auto"))
                     if idx < len(attempts):
                         continue
 
                 # Success on this candidate — keep it sticky for remaining tool-loop steps in this turn!
+                _clear_model_tier_failure(cand_model)
+                _clear_ip_verification_gate()
                 active_account = cand_account
                 active_model = cand_model
                 active_effort = cand_effort
-                if not flushed and reply_text:
+                suppress_media_refusal = (
+                    use_tools
+                    and not tool_calls
+                    and auto_continuations < MAX_AUTO_CONTINUATIONS
+                    and step < MAX_AGENT_STEPS - 2
+                    and (
+                        is_gemini_builtin_media_refusal(reply_text, had_tool_calls=bool(successful_tools))
+                        or is_gemini_cloud_action_card(reply_text)
+                    )
+                )
+                if (
+                    not turn.hold_reply
+                    and not flushed
+                    and reply_text.strip()
+                    and not suppress_media_refusal
+                    and not turn.last_tool_parse_errors
+                    and not detect_leaked_tool_call_text(reply_text)
+                ):
                     update(session_id, "agent_message_chunk", reply_text)
+                    flushed = True
                 last_error = None
                 break
 
             if last_error is not None:
                 raise last_error
 
-            if reply_text:
-                all_reply_parts.append(reply_text)
-
             if not tool_calls:
-                # Autonomous Anti-Lazy Continuation Guard:
-                # If Gemini pauses halfway asking the user to type "كمل" / "continue" or run commands manually,
-                # automatically nudge it to keep executing tools until the entire task is done and verified!
+                # 1) Malformed / leaked tool-call JSON repair
+                leaked_kind = detect_leaked_tool_call_text(reply_text)
+                if (
+                    use_tools
+                    and (turn.last_tool_parse_errors or leaked_kind)
+                    and parse_repair_retries < 4
+                    and step < MAX_AGENT_STEPS - 2
+                ):
+                    parse_repair_retries += 1
+                    err_info = (
+                        "; ".join(str(e.get("reason") or "") for e in turn.last_tool_parse_errors[:2] if e.get("reason"))
+                        or str(leaked_kind)
+                    )
+                    update(session_id, "agent_thought_chunk", f"Repairing tool call format ({err_info}) and retrying...\n")
+                    conv_messages.append({"role": "assistant", "content": "[Malformed tool call omitted]"})
+                    conv_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[Tool Call Format Repair] Your previous tool call could not be parsed ({err_info}). "
+                            "Wrap tool calls strictly in the active <agx_call_...>...</agx_call_...> tags with valid JSON. "
+                            "For large files (>60 lines) or code with quotes/regexes/backslashes, use `run_command` with a single-quoted heredoc "
+                            "(`cat <<'EOF' > /abs/path/file\\n...\\nEOF`) or `write_file` in chunks using `append=true`. Retry now."
+                        ),
+                    })
+                    turn.last_tool_parse_errors = []
+                    continue
+
+                # 2) Gemini built-in refusal / cloud action card
                 if (
                     use_tools
                     and auto_continuations < MAX_AUTO_CONTINUATIONS
                     and step < MAX_AGENT_STEPS - 2
-                    and is_premature_handoff_reply(reply_text, prompt)
+                    and (
+                        is_gemini_builtin_media_refusal(reply_text, had_tool_calls=bool(successful_tools))
+                        or is_gemini_cloud_action_card(reply_text)
+                    )
+                ):
+                    auto_continuations += 1
+                    update(
+                        session_id,
+                        "agent_thought_chunk",
+                        "Re-anchoring active client tool session and continuing...\n",
+                    )
+                    conv_messages.append({"role": "assistant", "content": "[Cloud refusal/action card rejected]"})
+                    conv_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                _EXTERNAL_CLI_HEADER
+                                + "[Active Client Tool Runtime Correction] You ARE connected to the caller's live client tool runtime right now — "
+                                "you have full local access via `read_file`, `inspect_media(path=..., mode='audio'|'video'|'image')`, "
+                                "`transcribe_audio(path=...)`, `run_command`, `write_file`, `edit_file`, `verify_t3_plugin`, `mcp_list_tools`, `mcp_call_tool`, `flow_*`! "
+                                "NEVER claim `read_file`/`run_command`/audio/local files are unavailable, NEVER ask the user to paste/attach/upload local files, "
+                                "NEVER invoke Gemini Web cloud action cards (`googleusercontent.com/action_card_content`) or turn on the Workspace app, "
+                                "and NEVER ask the user to upgrade to a Google AI plan. Immediately execute your local client tools now."
+                            ),
+                        }
+                    )
+                    continue
+
+                # 3) Antigravity Self-Repair Loop Guard
+                if (
+                    use_tools
+                    and auto_continuations < MAX_AUTO_CONTINUATIONS
+                    and step < MAX_AGENT_STEPS - 2
+                    and is_fixable_tool_failure(last_step_failures)
+                ):
+                    auto_continuations += 1
+                    err_summary = "; ".join(f"{f['tool']}: {f['detail'][:180]}" for f in last_step_failures[:2])
+                    update(
+                        session_id,
+                        "agent_thought_chunk",
+                        f"Self-repair loop: fixing failed tool step ({last_step_failures[0]['tool']}) and re-verifying...\n",
+                    )
+                    conv_messages.append({"role": "assistant", "content": reply_text})
+                    conv_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                _EXTERNAL_CLI_HEADER
+                                + f"[Antigravity Self-Repair Loop] Your previous tool call FAILED ({err_summary}). "
+                                "Do NOT stop or explain the error without fixing it! Diagnose the exact root cause from the output, "
+                                "fix the code/SQL/command/arguments/account yourself right now using your tools (`run_command`, `edit_file`, "
+                                "`t3_code_tool`, `search_plugins_skills`, `flow_*`, `switch_account`, `invoke_subagent`), "
+                                "re-run to verify it succeeds cleanly, and finish the user's entire goal before responding."
+                            ),
+                        }
+                    )
+                    last_step_failures = []
+                    continue
+
+                # 4) Autonomous Anti-Lazy Continuation & Unfinished Checklist Guard (Auto Mode only)
+                unfinished_plan = [
+                    str(s.get("title") or "").strip()
+                    for s in latest_plan_steps
+                    if isinstance(s, dict)
+                    and str(s.get("status") or "").lower() in ("pending", "in_progress")
+                    and str(s.get("title") or "").strip()
+                ]
+                premature_handoff = is_premature_handoff_reply(reply_text, prompt, mode=effective_mode)
+                unfinished_nudge = bool(
+                    is_auto_mode
+                    and unfinished_plan
+                    and not last_step_failures
+                    and not _user_explicitly_requested_checkpoint(prompt)
+                    and not any(tok in (reply_text or "").lower() for tok in _OWNER_ONLY_BLOCKER_TOKENS)
+                    and (premature_handoff or not local_writes)
+                )
+                if (
+                    use_tools
+                    and is_auto_mode
+                    and auto_continuations < MAX_AUTO_CONTINUATIONS
+                    and step < MAX_AGENT_STEPS - 2
+                    and (premature_handoff or unfinished_nudge)
                 ):
                     auto_continuations += 1
                     update(
@@ -4491,28 +6736,133 @@ class Agent:
                         "Continuing autonomously without pausing for manual 'continue'...\n",
                     )
                     conv_messages.append({"role": "assistant", "content": reply_text})
+                    plan_note = f" Unfinished checklist steps: {', '.join(unfinished_plan[:6])}." if unfinished_plan else ""
                     conv_messages.append(
                         {
                             "role": "user",
                             "content": (
                                 "[Autonomous Agent Loop Directive] Do NOT stop to ask the user to type 'continue'/'كمل' "
-                                "or to run commands manually. You already have full permission and all tools "
-                                "(including run_command, inspect_media, transcribe_audio, flow_*, and mcp_call_tool). "
-                                "Immediately execute the next concrete tool call and complete the entire task end-to-end, "
-                                "verifying the final result before responding."
+                                "or promise 'next step I will do X'. Execute the next concrete step right now! "
+                                "You already have full permission and all tools "
+                                "(including run_command, write_file, edit_file, manage_task, t3_code_tool, search_plugins_skills, invoke_subagent, "
+                                "inspect_media, transcribe_audio, flow_*, and mcp_call_tool). "
+                                "Batch independent tool calls together, update `update_plan` as steps complete, and finish the milestone before responding."
+                                + plan_note
                             ),
                         }
                     )
                     continue
+
+                # 5) Ungrounded completion claim or unverified written plugin
+                if use_tools and not is_plan_mode:
+                    ungrounded_reason, missing = is_ungrounded_action_claim(
+                        reply_text,
+                        plugin_task=plugin_task,
+                        file_task=file_task,
+                        connect_task=connect_task,
+                        verified_plugin=verified_plugin,
+                        local_writes=local_writes,
+                        successful_tools=successful_tools,
+                    )
+                    if ungrounded_reason:
+                        if verification_retries < 3 and total_verification_retries < 6 and step < MAX_AGENT_STEPS - 1:
+                            verification_retries += 1
+                            total_verification_retries += 1
+                            plugin_hint = extract_plugin_name_from_paths(local_writes)
+                            update(session_id, "agent_thought_chunk", "Verifying local execution before replying...\n")
+                            conv_messages.append({"role": "assistant", "content": reply_text[:1500]})
+                            if ungrounded_reason == "missing_plugin_verify":
+                                written_preview = ", ".join(local_writes[-6:])
+                                directive = (
+                                    f"You wrote local plugin file(s) ({written_preview}) but have not verified the plugin yet. "
+                                    f"Call `verify_t3_plugin(name=\"{plugin_hint or ''}\")` now"
+                                    + (
+                                        " and `mcp_list_tools(server=...)` if you added an MCP server"
+                                        if any(".mcp.json" in p for p in local_writes)
+                                        else ""
+                                    )
+                                    + ", fix any reported issue, and then provide your complete final summary."
+                                )
+                            else:
+                                directive = (
+                                    "Local completion evidence missing: "
+                                    + ", ".join(missing)
+                                    + ". NO local changes or verification have succeeded yet. Do NOT claim the task or plugin is created/ready without successful local tool results. "
+                                    "Use the client tools (`write_file`, `run_command`, `verify_t3_plugin`, `mcp_list_tools`) within the original request now."
+                                )
+                            conv_messages.append({"role": "user", "content": directive})
+                            continue
+                        detail = ", ".join(missing) or (last_step_failures[-1]["tool"] if last_step_failures else ungrounded_reason)
+                        reply_text = f"تعذّر تأكيد التنفيذ على الجهاز. خطوة التحقق المطلوبة: {detail}"
+                        update(session_id, "agent_message_chunk", reply_text)
+                        all_reply_parts.append(reply_text)
+                        break
+
+                # 6) Action task paused with zero local writes & NO fake claim (Auto Mode only)
+                if (
+                    use_tools
+                    and is_auto_mode
+                    and (plugin_task or file_task or connect_task)
+                    and not local_writes
+                    and not verified_plugin
+                    and not (
+                        connect_task
+                        and not plugin_task
+                        and not file_task
+                        and successful_tools.intersection({"mcp_list_tools", "mcp_call_tool", "t3_code_tool"})
+                    )
+                    and not last_step_failures
+                    and not _user_explicitly_requested_checkpoint(prompt)
+                    and action_nudge_retries < 1
+                    and step < MAX_AGENT_STEPS - 2
+                ):
+                    action_nudge_retries += 1
+                    update(session_id, "agent_thought_chunk", "Continuing autonomously to build and verify local files...\n")
+                    conv_messages.append({"role": "assistant", "content": reply_text[:2000]})
+                    conv_messages.append({
+                        "role": "user",
+                        "content": (
+                            "You inspected the environment but have not written any local files yet. "
+                            "Proceed autonomously using sensible defaults (e.g., auto-detecting credentials/config/ADC/env at runtime rather than stopping for optional choices). "
+                            "Create the files now with `write_file` or `run_command` (use `cat <<'EOF'` heredoc for large scripts), test them, "
+                            "and call `verify_t3_plugin` / `mcp_list_tools` if applicable. "
+                            "Only stop without writing if a required secret or destructive choice genuinely blocks creating the files."
+                        ),
+                    })
+                    continue
+
+                # 7) Final flush & delivery (preserve Gemini's real answer!)
+                footer = ""
+                if verified_plugin and verified_plugin.get("manifest") and verified_plugin["manifest"] not in reply_text:
+                    enabled_label = {True: "مفعّل", False: "معطّل", None: "التفعيل غير مؤكّد"}.get(
+                        verified_plugin.get("enabled"), "التفعيل غير مؤكّد"
+                    )
+                    footer = f"\n\n---\n✅ تم التحقق من ملفات البلجن على الجهاز (`{verified_plugin['manifest']}`) — حالة T3: {enabled_label}."
+                    if verified_plugin.get("servers"):
+                        footer += " · MCP: " + ", ".join(verified_plugin["servers"])
+                if turn.hold_reply or not flushed:
+                    full_out = (reply_text.rstrip() + footer).strip() if footer else reply_text
+                    if full_out and full_out.strip():
+                        update(session_id, "agent_message_chunk", full_out)
+                    reply_text = full_out
+                elif footer:
+                    update(session_id, "agent_message_chunk", footer)
+                    reply_text = (reply_text.rstrip() + footer).strip()
+                if reply_text and reply_text.strip():
+                    all_reply_parts.append(reply_text)
                 break
+
+            if reply_text and reply_text.strip() and not turn.hold_reply:
+                all_reply_parts.append(reply_text)
 
             conv_messages.append(
                 {
                     "role": "assistant",
-                    "content": reply_text if reply_text else None,
+                    "content": reply_text if reply_text and reply_text.strip() else None,
                     "tool_calls": tool_calls,
                 }
             )
+            last_step_failures = []
             for tc in tool_calls:
                 if turn.cancelled.is_set():
                     return "cancelled"
@@ -4528,20 +6878,123 @@ class Agent:
 
                 title, kind, locations = _tool_meta(fn_name, parsed_args, cwd)
                 emit_tool_call(session_id, tc_id, title, kind, parsed_args, locations)
-                ok, result_obj = execute_agent_tool(
-                    fn_name,
-                    parsed_args,
-                    cwd,
-                    turn,
-                    active_account,
-                    session_id=session_id,
-                    session_mcp_servers=session_mcp,
-                )
+
+                cached_read_hit: tuple[bool, dict[str, Any]] | None = None
+                read_key: tuple[str, int, int] | None = None
+                read_target_path: Path | None = None
+                if fn_name == "read_file":
+                    raw_rp = str(parsed_args.get("path") or "").strip()
+                    if raw_rp:
+                        try:
+                            read_target_path = _resolve_tool_path(raw_rp, cwd)
+                            s_ln = max(1, int(parsed_args.get("start_line") or 1))
+                            e_ln = int(parsed_args.get("end_line") or 0)
+                            read_key = (str(read_target_path), s_ln, e_ln)
+                            if read_target_path.is_file() and read_key in read_cache:
+                                if read_cache[read_key] == read_target_path.stat().st_mtime:
+                                    cached_read_hit = (
+                                        True,
+                                        {
+                                            "ok": True,
+                                            "path": str(read_target_path),
+                                            "cached_in_turn": True,
+                                            "note": "Already read unmodified earlier in this turn; proceed directly to editing/writing/executing.",
+                                        },
+                                    )
+                        except Exception:  # noqa: BLE001
+                            cached_read_hit = None
+
+                if cached_read_hit is not None:
+                    ok, result_obj = cached_read_hit
+                else:
+                    ok, result_obj = execute_agent_tool(
+                        fn_name,
+                        parsed_args,
+                        cwd,
+                        turn,
+                        active_account,
+                        session_id=session_id,
+                        session_mcp_servers=session_mcp,
+                        default_flow_profile=default_flow_profile,
+                    )
+                if ok:
+                    parse_repair_retries = 0
+                    if fn_name != "mcp_list_tools" or parsed_args.get("server"):
+                        successful_tools.add(fn_name)
+                    if fn_name in {"write_file", "edit_file", "delete_file", "run_command", "verify_t3_plugin", "mcp_list_tools", "mcp_call_tool"}:
+                        verification_retries = 0
+                    if fn_name == "update_plan" and isinstance(parsed_args.get("steps"), list):
+                        latest_plan_steps = [dict(s) for s in parsed_args["steps"] if isinstance(s, dict)]
+                    if fn_name == "read_file" and not result_obj.get("cached_in_turn"):
+                        rpath_str = str(result_obj.get("path") or (read_target_path or "")).strip()
+                        if rpath_str:
+                            turn_files_read.append(rpath_str)
+                            if read_key is not None and read_target_path is not None and read_target_path.is_file():
+                                try:
+                                    read_cache[read_key] = read_target_path.stat().st_mtime
+                                except OSError:
+                                    pass
+                    if fn_name in {"write_file", "edit_file"}:
+                        written_path = str(result_obj.get("path") or parsed_args.get("path") or "").strip()
+                        if written_path:
+                            local_writes.append(written_path)
+                    elif fn_name == "run_command":
+                        cmd_str = str(parsed_args.get("command") or "")
+                        for m_plug in re.finditer(
+                            r"(?:~/|\$HOME/|/home/[^/\s]+/)?\.t3/plugins/local/[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:/[^\s'\";&|]+)?",
+                            cmd_str,
+                        ):
+                            local_writes.append(m_plug.group(0))
+                        if re.search(r"(?:>>?|\btee\b|\bmkdir\b|\bcp\b|\bmv\b|\binstall\b|\btouch\b|\bchmod\b)", cmd_str):
+                            local_writes.append(f"run_command:{cmd_str[:80]}")
+                    if fn_name in {"write_file", "edit_file", "delete_file"}:
+                        edited_raw = str(result_obj.get("path") or result_obj.get("deleted") or parsed_args.get("path") or "")
+                        if edited_raw:
+                            try:
+                                resolved_ed = str(_resolve_tool_path(edited_raw, cwd))
+                            except Exception:  # noqa: BLE001
+                                resolved_ed = edited_raw
+                            for rk in [k for k in read_cache if k[0] == resolved_ed or k[0] == edited_raw]:
+                                read_cache.pop(rk, None)
+                            if fn_name in {"write_file", "edit_file"}:
+                                turn_files_written.append(resolved_ed)
+                        if extract_plugin_name_from_paths([edited_raw]) is not None:
+                            verified_plugin = None
+                        elif verified_plugin and verified_plugin.get("manifest"):
+                            try:
+                                p_dir = Path(verified_plugin["manifest"]).resolve().parent
+                                if p_dir.name == ".codex-plugin":
+                                    p_dir = p_dir.parent
+                                if Path(edited_raw).resolve().is_relative_to(p_dir):
+                                    verified_plugin = None
+                            except (ValueError, OSError):
+                                pass
+                if fn_name == "verify_t3_plugin":
+                    verified_plugin = result_obj if ok else None
+                if ok and fn_name == "switch_account":
+                    if isinstance(result_obj.get("gemini_account"), dict):
+                        new_slot = result_obj["gemini_account"].get("slot")
+                        new_acct = resolve_account_by_query(str(new_slot))
+                        if new_acct is not None:
+                            active_account = new_acct
+                            session["active_account_slot"] = new_acct["slot"]
+                    if result_obj.get("flow_profile"):
+                        default_flow_profile = str(result_obj["flow_profile"])
+                        session["flow_profile"] = default_flow_profile
+                    save_session(session_id, session)
                 if turn.cancelled.is_set():
                     emit_tool_call_update(session_id, tc_id, "cancelled", "Cancelled by user")
                     return "cancelled"
 
                 result_json = json.dumps(result_obj, ensure_ascii=False)
+                if not ok:
+                    err_detail = str(
+                        result_obj.get("error")
+                        or result_obj.get("stderr")
+                        or result_obj.get("stdout")
+                        or result_json[:260]
+                    )
+                    last_step_failures.append({"tool": fn_name, "detail": err_detail[:400]})
                 if len(result_json) > MAX_TOOL_RESULT_CHARS:
                     result_json = result_json[:MAX_TOOL_RESULT_CHARS] + "\n... [truncated]"
                 emit_tool_call_update(
@@ -4563,7 +7016,23 @@ class Agent:
 
         # Detect if Gemini Web asked for permission to turn on an app/connector (e.g. Google Drive / Workspace),
         # OR returned a generic error on a Google Drive/Workspace link while the connector is still off.
-        final_text = "\n\n".join(p for p in all_reply_parts if p).strip() or reply_text
+        final_text = "\n\n".join(p for p in all_reply_parts if p and p.strip()).strip() or reply_text.strip()
+        if use_tools and (turn_files_read or turn_files_written):
+            def _merge_recent(existing: list[str], additions: list[str], cap: int = 25) -> list[str]:
+                merged: list[str] = []
+                for item in [*existing, *additions]:
+                    s_val = str(item or "").strip()
+                    if not s_val:
+                        continue
+                    if s_val in merged:
+                        merged.remove(s_val)
+                    merged.append(s_val)
+                return merged[-cap:]
+
+            session["work_memory"] = {
+                "files_read": _merge_recent(prev_read, turn_files_read, 25),
+                "files_written": _merge_recent(prev_written, turn_files_written, 25),
+            }
         perm_request = detect_gemini_app_permission(reply_text, prompt)
         if perm_request is None and is_gemini_canned_error(reply_text):
             hint = detect_connector_hint_from_prompt(prompt)
@@ -4584,7 +7053,7 @@ class Agent:
                     "agent_thought_chunk",
                     f"Connecting **{connector_name}** on {label} via Gemini Connected Apps...\n",
                 )
-                ok, detail = connect_gemini_app(self.account, connector_name, turn.cancelled)
+                ok, detail = connect_gemini_app(active_account, connector_name, turn.cancelled)
                 if turn.cancelled.is_set():
                     return "cancelled"
                 if ok:

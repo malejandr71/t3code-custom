@@ -1,0 +1,8 @@
+[Unit]
+Description=Proactive AGX Google Gemini Web Session Token Refresher
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/opt/agx/google-provider/refresh_sessions.py --min-age-hours 5.0 --spacing-sec 20
+Nice=10

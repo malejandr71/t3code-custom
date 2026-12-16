@@ -1,0 +1,1004 @@
+diff --git a/src/agx_cli.py b/src/agx_cli.py
+index 8e23e18..7a5cc24 100755
+--- a/src/agx_cli.py
++++ b/src/agx_cli.py
+@@ -18,6 +18,7 @@ import re
+ import selectors
+ import shlex
+ import shutil
++import socket
+ import subprocess
+ import sys
+ import tempfile
+@@ -1276,7 +1277,9 @@ def build_ext_525001261(
+     eff_locale = locale or _get_effective_locale()
+     eff_tz = timezone or _get_effective_timezone()
+     raw = pv(1, 1)
+-    if mode_id:
++    # Sending field 5 (mode_id) alongside field 15 (mode_category_num) causes Gemini Web to reject/stall
++    # explicit thinking_level (High/Extra) and tool-calling prompts on accounts with cached modeIds.
++    if mode_id and mode_category_num <= 0:
+         raw += ps(5, mode_id)
+     raw += ps(7, eff_locale)
+     raw += pp(9, _get_effective_capabilities_ids())
+@@ -1351,6 +1354,69 @@ DEFAULT_STREAM_TIMEOUT = 600
+ STREAM_CONNECT_TIMEOUT = 25
+ MAX_STREAM_WALL_TIME = 3600
+ 
++_DNS_IPV4_CACHE: dict[str, tuple[str, float]] = {}
++_DNS_IPV4_LOCK = threading.Lock()
++_DNS_IPV4_TTL_SECONDS = 1800.0
++_TRANSIENT_CURL_EXIT_CODES = frozenset({6, 7, 28, 35, 52, 56})
++_TRANSIENT_CURL_RETRY_DELAYS = (1.2, 2.5, 4.5)
++
++
++def _resolve_ipv4_cached(url: str) -> str | None:
++    """Resolve URL host to IPv4 and cache for 30m so transient VPN DNS blips can fall back."""
++    try:
++        parsed = urllib.parse.urlsplit(url)
++        host = (parsed.hostname or "").strip().lower()
++        if not host or host in ("localhost", "127.0.0.1", "::1"):
++            return None
++        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
++    except Exception:
++        return None
++
++    now = time.monotonic()
++    try:
++        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
++        for info in infos:
++            ip = str(info[4][0]).strip()
++            if ip:
++                with _DNS_IPV4_LOCK:
++                    _DNS_IPV4_CACHE[host] = (ip, now)
++                return f"{host}:{port}:{ip}"
++    except OSError:
++        pass
++
++    with _DNS_IPV4_LOCK:
++        cached = _DNS_IPV4_CACHE.get(host)
++    if cached is not None:
++        ip, ts = cached
++        if (now - ts) <= _DNS_IPV4_TTL_SECONDS and ip:
++            return f"{host}:{port}:{ip}"
++    return None
++
++
++def _is_transient_curl_error(returncode: int, stderr_text: str) -> bool:
++    """Return True for transient DNS/TLS/TCP transport failures that occurred before a response."""
++    if returncode in _TRANSIENT_CURL_EXIT_CODES:
++        return True
++    err_l = (stderr_text or "").lower()
++    return any(
++        token in err_l
++        for token in (
++            "curl: (6)",
++            "curl: (7)",
++            "curl: (35)",
++            "curl: (52)",
++            "curl: (56)",
++            "could not resolve host",
++            "tls connect error",
++            "ssl_connect",
++            "connection reset by peer",
++            "empty reply from server",
++            "recv failure",
++            "couldn't connect to server",
++            "failed to connect",
++        )
++    )
++
+ 
+ def _build_curl_config(
+     url: str,
+@@ -1365,6 +1431,9 @@ def _build_curl_config(
+     write_out: str | None = None,
+     https_only: bool = False,
+     max_redirs: int | None = None,
++    force_ipv4: bool = False,
++    http11: bool = False,
++    resolve_entry: str | None = None,
+ ) -> str:
+     """构造传递给系统 `curl -K` 的安全配置文本（避免 Cookie/XSRF/body 暴露在 ps aux 或触碰 ARG_MAX）。"""
+     eff_ua = user_agent or _get_effective_user_agent()
+@@ -1396,7 +1465,16 @@ def _build_curl_config(
+     for hdr in headers or []:
+         lines.append(f'header = "{_curl_cfg_escape(hdr)}"')
+     if body_file is not None:
++        # Suppress curl's automatic `Expect: 100-continue` on >1KB POST bodies (causes GFE 405/stalls).
++        if not any(str(h).lower().startswith("expect:") for h in (headers or [])):
++            lines.append('header = "Expect:"')
+         lines.append(f'data-binary = "@{_curl_cfg_escape(body_file)}"')
++    if force_ipv4:
++        lines.append("ipv4")
++    if http11:
++        lines.append("http1.1")
++    if resolve_entry:
++        lines.append(f'resolve = "{_curl_cfg_escape(resolve_entry)}"')
+     return "\n".join(lines) + "\n"
+ 
+ 
+@@ -1438,29 +1516,43 @@ def run_curl_request(
+             raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
+             body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
+ 
+-        cfg_text = _build_curl_config(
+-            url=url,
+-            method=method,
+-            headers=headers,
+-            body_file=body_path,
+-            follow_redirects=follow_redirects,
+-            include_headers=include_headers,
+-            connect_timeout=conn_to,
+-            max_time=timeout,
+-            write_out=write_out,
+-            https_only=https_only,
+-            max_redirs=max_redirs,
+-        )
+-        proc = subprocess.run(
+-            ["curl", "-sS", "-K", "-"],
+-            input=cfg_text.encode("utf-8"),
+-            capture_output=True,
+-            timeout=timeout + 5,
+-        )
+-        if proc.returncode != 0:
++        # Passively warm IPv4 cache so transient VPN DNS blips can still connect on retry.
++        _resolve_ipv4_cached(url)
++
++        out = ""
++        max_attempts = 1 + len(_TRANSIENT_CURL_RETRY_DELAYS)
++        for attempt in range(max_attempts):
++            is_retry = attempt > 0
++            cfg_text = _build_curl_config(
++                url=url,
++                method=method,
++                headers=headers,
++                body_file=body_path,
++                follow_redirects=follow_redirects,
++                include_headers=include_headers,
++                connect_timeout=conn_to,
++                max_time=timeout,
++                write_out=write_out,
++                https_only=https_only,
++                max_redirs=max_redirs,
++                force_ipv4=is_retry,
++                http11=is_retry,
++                resolve_entry=_resolve_ipv4_cached(url) if is_retry else None,
++            )
++            proc = subprocess.run(
++                ["curl", "-sS", "-K", "-"],
++                input=cfg_text.encode("utf-8"),
++                capture_output=True,
++                timeout=timeout + 5,
++            )
++            if proc.returncode == 0:
++                out = proc.stdout.decode("utf-8", errors="replace")
++                break
+             err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
++            if attempt < len(_TRANSIENT_CURL_RETRY_DELAYS) and _is_transient_curl_error(proc.returncode, err):
++                time.sleep(_TRANSIENT_CURL_RETRY_DELAYS[attempt])
++                continue
+             raise RuntimeError(f"curl 执行失败: {err}")
+-        out = proc.stdout.decode("utf-8", errors="replace")
+ 
+     if not with_meta:
+         return "", "", out
+@@ -2160,14 +2252,20 @@ def perform_sync(
+         page_url = build_agent_page_url(target_authuser, cand_path)
+         if not quiet:
+             print(pal.meta(f"[1/3] 正在抓取页面配置 ({page_url})..."), flush=True)
+-        page_status, eff_u, raw_html = run_curl_request(
+-            url=page_url,
+-            method="GET",
+-            headers=page_headers,
+-            follow_redirects=True,
+-            timeout=30,
+-            with_meta=True,
+-        )
++        try:
++            page_status, eff_u, raw_html = run_curl_request(
++                url=page_url,
++                method="GET",
++                headers=page_headers,
++                follow_redirects=True,
++                max_redirs=10,
++                timeout=30,
++                with_meta=True,
++            )
++        except RuntimeError:
++            if idx_p + 1 < len(candidate_paths):
++                continue
++            raise
+         if eff_u:
+             eff_host = urllib.parse.urlparse(eff_u).netloc.lower()
+             expected_host = urllib.parse.urlparse(_get_origin()).netloc.lower()
+@@ -2430,7 +2528,7 @@ def build_graphql_payloads(
+     }
+     if feature_enum:
+         req_obj["userSelectedFeatureMode"] = feature_enum
+-    if mode_id:
++    if mode_id and mode_cat_num <= 0:
+         req_obj["requestedModeId"] = mode_id
+     if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
+         req_obj["requestedModeCategory"] = mode_cat_enum
+@@ -4714,93 +4812,135 @@ def _stream_http_raw_callback(
+         os.chmod(tmpdir, 0o700)
+         tdir = Path(tmpdir)
+         body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
+-        cfg_text = _build_curl_config(
+-            url=url,
+-            method="POST",
+-            headers=headers,
+-            body_file=str(body_path),
+-            connect_timeout=conn_to,
+-            max_time=curl_max_time,
+-            write_out=f"{marker}%{{http_code}}",
+-        )
+-        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
++        # Passively warm IPv4 cache so pre-frame DNS/TLS glitches can retry with cached IPv4 + HTTP/1.1.
++        _resolve_ipv4_cached(url)
+ 
+-        proc = subprocess.Popen(
+-            ["curl", "-sS", "-N", "-K", str(cfg_path)],
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.PIPE,
+-            bufsize=0,
+-        )
+-        assert proc.stdout is not None
+-        fd = proc.stdout.fileno()
+-        sel = selectors.DefaultSelector()
+-        sel.register(fd, selectors.EVENT_READ)
+-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+-        parser = GraphQLArrayStreamParser()
+         raw_chunks: list[str] = []
+         items: list[dict[str, Any]] = []
+         saw_terminal = False
+         timed_out = False
+         cancelled = False
+-        idle_deadline = time.monotonic() + idle_timeout + 5
++        stderr_text = ""
++
++        max_attempts = 1 + len(_TRANSIENT_CURL_RETRY_DELAYS)
++        for attempt in range(max_attempts):
++            is_retry = attempt > 0
++            cfg_text = _build_curl_config(
++                url=url,
++                method="POST",
++                headers=headers,
++                body_file=str(body_path),
++                connect_timeout=conn_to,
++                max_time=curl_max_time,
++                write_out=f"{marker}%{{http_code}}",
++                force_ipv4=is_retry,
++                http11=is_retry,
++                resolve_entry=_resolve_ipv4_cached(url) if is_retry else None,
++            )
++            cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
+ 
+-        try:
+-            while True:
+-                if cancel_event is not None and cancel_event.is_set():
+-                    cancelled = True
+-                    break
+-                rem = idle_deadline - time.monotonic()
+-                if rem <= 0:
+-                    timed_out = True
+-                    break
+-                sel_timeout = min(0.08, rem)
+-                events = sel.select(timeout=sel_timeout)
+-                if not events:
+-                    if proc.poll() is not None:
++            proc = subprocess.Popen(
++                ["curl", "-sS", "-N", "-K", str(cfg_path)],
++                stdout=subprocess.PIPE,
++                stderr=subprocess.PIPE,
++                bufsize=0,
++            )
++            assert proc.stdout is not None
++            fd = proc.stdout.fileno()
++            sel = selectors.DefaultSelector()
++            sel.register(fd, selectors.EVENT_READ)
++            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
++            parser = GraphQLArrayStreamParser()
++            raw_chunks = []
++            items = []
++            saw_terminal = False
++            timed_out = False
++            cancelled = False
++            idle_deadline = time.monotonic() + idle_timeout + 5
++
++            try:
++                while True:
++                    if cancel_event is not None and cancel_event.is_set():
++                        cancelled = True
+                         break
+-                    continue
+-                chunk = os.read(fd, 65536)
+-                if not chunk:
+-                    break
+-                idle_deadline = time.monotonic() + idle_timeout
+-                text = decoder.decode(chunk, final=False)
+-                raw_chunks.append(text)
+-                for it in parser.push(text):
+-                    items.append(it)
+-                    snap = extract_frame_snapshot(it)
+-                    if snap.get("phase") in TERMINAL_PHASES:
+-                        saw_terminal = True
+-                    if on_frame is not None and not _is_xsrf_400_frame(it):
+-                        on_frame(snap, it)
+-                        if cancel_event is not None and cancel_event.is_set():
+-                            cancelled = True
++                    rem = idle_deadline - time.monotonic()
++                    if rem <= 0:
++                        timed_out = True
++                        break
++                    sel_timeout = min(0.08, rem)
++                    events = sel.select(timeout=sel_timeout)
++                    if not events:
++                        if proc.poll() is not None:
+                             break
+-                if cancelled:
+-                    break
+-            if not cancelled:
+-                tail = decoder.decode(b"", final=True)
+-                if tail:
+-                    raw_chunks.append(tail)
+-                    for it in parser.push(tail):
++                        continue
++                    chunk = os.read(fd, 65536)
++                    if not chunk:
++                        break
++                    idle_deadline = time.monotonic() + idle_timeout
++                    text = decoder.decode(chunk, final=False)
++                    raw_chunks.append(text)
++                    for it in parser.push(text):
+                         items.append(it)
+                         snap = extract_frame_snapshot(it)
+                         if snap.get("phase") in TERMINAL_PHASES:
+                             saw_terminal = True
+                         if on_frame is not None and not _is_xsrf_400_frame(it):
+                             on_frame(snap, it)
+-        finally:
+-            sel.close()
+-            if proc.poll() is None:
+-                proc.terminate()
+-                try:
+-                    proc.wait(timeout=2)
+-                except subprocess.TimeoutExpired:
+-                    proc.kill()
+-                    proc.wait(timeout=2)
++                            if cancel_event is not None and cancel_event.is_set():
++                                cancelled = True
++                                break
++                    if cancelled:
++                        break
++                if not cancelled:
++                    tail = decoder.decode(b"", final=True)
++                    if tail:
++                        raw_chunks.append(tail)
++                        for it in parser.push(tail):
++                            items.append(it)
++                            snap = extract_frame_snapshot(it)
++                            if snap.get("phase") in TERMINAL_PHASES:
++                                saw_terminal = True
++                            if on_frame is not None and not _is_xsrf_400_frame(it):
++                                on_frame(snap, it)
++            finally:
++                sel.close()
++                if proc.poll() is None:
++                    proc.terminate()
++                    try:
++                        proc.wait(timeout=2)
++                    except subprocess.TimeoutExpired:
++                        proc.kill()
++                        proc.wait(timeout=2)
+ 
+-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+-        if proc.returncode == 28 and not cancelled and not saw_terminal:
+-            timed_out = True
++            stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
++            if proc.returncode == 28 and not cancelled and not saw_terminal:
++                timed_out = True
++
++            # Only retry pre-frame transport failures (no frames emitted and no HTTP status received).
++            attempt_raw = "".join(raw_chunks)
++            attempt_status = ""
++            if marker in attempt_raw:
++                _, _, attempt_status = attempt_raw.rpartition(marker)
++                attempt_status = attempt_status.strip()
++            has_http_response = bool(attempt_status and attempt_status != "000")
++            if (
++                proc.returncode != 0
++                and not items
++                and not cancelled
++                and not saw_terminal
++                and not has_http_response
++                and attempt < len(_TRANSIENT_CURL_RETRY_DELAYS)
++                and _is_transient_curl_error(proc.returncode or 0, stderr_text)
++            ):
++                delay = _TRANSIENT_CURL_RETRY_DELAYS[attempt]
++                if cancel_event is not None:
++                    if cancel_event.wait(delay):
++                        cancelled = True
++                        break
++                else:
++                    time.sleep(delay)
++                continue
++            break
+ 
+     full_raw = "".join(raw_chunks)
+     http_status = ""
+diff --git a/src/model_bridge.py b/src/model_bridge.py
+index 6d9b250..cda50dd 100644
+--- a/src/model_bridge.py
++++ b/src/model_bridge.py
+@@ -527,39 +527,62 @@ def build_tool_protocol_directive(
+     return "\n".join(lines)
+ 
+ 
+-def _parse_single_tool_call_json(
++_JSON_ESCAPE_RE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
++
++
++def _repair_invalid_json_escapes(text: str) -> str:
++    return _JSON_ESCAPE_RE.sub(lambda m: m.group(0) if len(m.group(0)) > 1 else r"\\", text)
++
++
++def _try_load_json_object(text: str) -> tuple[Any | None, str]:
++    """Try progressively more tolerant JSON parses for tool-call payloads."""
++    last_err = "empty payload"
++    candidates = [text]
++    start = text.find("{")
++    end = text.rfind("}")
++    if start != -1 and end > start and (start > 0 or end < len(text) - 1):
++        candidates.append(text[start : end + 1])
++
++    for cand in candidates:
++        repaired = _repair_invalid_json_escapes(cand)
++        attempts: list[tuple[str, bool]] = [
++            (cand, True),
++            (cand, False),
++            (repaired, False),
++            (re.sub(r",(\s*[}\]])", r"\1", repaired), False),
++        ]
++        for body_text, strict_mode in attempts:
++            try:
++                return json.loads(body_text, strict=strict_mode), ""
++            except json.JSONDecodeError as exc:
++                last_err = f"{exc.msg} (pos {exc.pos})"
++    return None, last_err
++
++
++def _parse_single_tool_call_json_with_error(
+     raw_inner: str,
+     allowed_names: set[str] | None = None,
+-) -> dict[str, Any] | None:
+-    """容错解析单个工具调用标签内的 JSON 载荷。"""
++) -> tuple[dict[str, Any] | None, str]:
++    """容错解析单个工具调用标签内的 JSON 载荷，并返回 (call_dict, error_reason)。"""
+     cleaned = (raw_inner or "").strip()
+     if not cleaned:
+-        return None
++        return None, "empty payload"
+     if cleaned.startswith("```"):
+         cleaned = re.sub(r"^```(?:json|xml|text)?\s*", "", cleaned, flags=re.IGNORECASE)
+         cleaned = re.sub(r"\s*```$", "", cleaned)
+         cleaned = cleaned.strip()
++        if not cleaned:
++            return None, "empty fenced payload"
+ 
+-    parsed: Any = None
+-    try:
+-        parsed = json.loads(cleaned)
+-    except json.JSONDecodeError:
+-        start = cleaned.find("{")
+-        end = cleaned.rfind("}")
+-        if start != -1 and end > start:
+-            try:
+-                parsed = json.loads(cleaned[start : end + 1])
+-            except json.JSONDecodeError:
+-                return None
+-        else:
+-            return None
+-
++    parsed, parse_err = _try_load_json_object(cleaned)
++    if parsed is None:
++        return None, f"JSONDecodeError: {parse_err}"
+     if not isinstance(parsed, dict):
+-        return None
++        return None, "expected JSON object"
+ 
+     name = str(parsed.get("name") or parsed.get("tool") or parsed.get("function") or "").strip()
+     if not name:
+-        return None
++        return None, "missing tool name"
+     if allowed_names and name not in allowed_names:
+         # 大小写容错修正
+         lower_map = {n.lower(): n for n in allowed_names}
+@@ -582,10 +605,12 @@ def _parse_single_tool_call_json(
+         if not s_arg:
+             args_dict = {}
+         else:
+-            try:
+-                loaded_arg = json.loads(s_arg)
+-                args_dict = loaded_arg if isinstance(loaded_arg, dict) else {"value": loaded_arg}
+-            except json.JSONDecodeError:
++            loaded_arg, _ = _try_load_json_object(s_arg)
++            if isinstance(loaded_arg, dict):
++                args_dict = loaded_arg
++            elif loaded_arg is not None:
++                args_dict = {"value": loaded_arg}
++            else:
+                 args_dict = {"raw": raw_args}
+     elif raw_args is None:
+         args_dict = {}
+@@ -599,7 +624,16 @@ def _parse_single_tool_call_json(
+         "name": name,
+         "arguments": args_dict,
+         "arguments_json": args_json,
+-    }
++    }, ""
++
++
++def _parse_single_tool_call_json(
++    raw_inner: str,
++    allowed_names: set[str] | None = None,
++) -> dict[str, Any] | None:
++    """容错解析单个工具调用标签内的 JSON 载荷。"""
++    parsed_call, _ = _parse_single_tool_call_json_with_error(raw_inner, allowed_names)
++    return parsed_call
+ 
+ 
+ _DANGLING_OPEN_FENCE_RE = re.compile(r"(?:^|\n)```(?:[a-zA-Z_]{0,12})?[ \t]*\r?\n?$")
+@@ -620,6 +654,7 @@ class StreamingToolCallParser:
+         self._emitted_fences = 0
+         self._at_line_start = True
+         self.all_calls: list[dict[str, Any]] = []
++        self.parse_errors: list[dict[str, str]] = []
+ 
+     @property
+     def enabled(self) -> bool:
+@@ -710,15 +745,35 @@ class StreamingToolCallParser:
+                 break
+             else:
+                 cidx = self._buf.find(self.close_tag)
++                next_oidx = self._buf.find(self.open_tag)
++                if next_oidx != -1 and (cidx == -1 or next_oidx < cidx):
++                    raw_inner = self._buf[:next_oidx]
++                    self._buf = self._buf[next_oidx:]
++                    self._in_tag = False
++                    parsed_call, err_reason = _parse_single_tool_call_json_with_error(raw_inner, self.allowed_names)
++                    if parsed_call is not None:
++                        self.all_calls.append(parsed_call)
++                        ready_calls.append(parsed_call)
++                    else:
++                        self.parse_errors.append({
++                            "reason": f"missing_close_tag: {err_reason}",
++                            "snippet": raw_inner.strip()[:240],
++                        })
++                        self._record_visible(raw_inner, visible_out)
++                    continue
+                 if cidx != -1:
+                     raw_inner = self._buf[:cidx]
+                     self._buf = self._buf[cidx + len(self.close_tag) :]
+                     self._in_tag = False
+-                    parsed_call = _parse_single_tool_call_json(raw_inner, self.allowed_names)
++                    parsed_call, err_reason = _parse_single_tool_call_json_with_error(raw_inner, self.allowed_names)
+                     if parsed_call is not None:
+                         self.all_calls.append(parsed_call)
+                         ready_calls.append(parsed_call)
+                     else:
++                        self.parse_errors.append({
++                            "reason": err_reason,
++                            "snippet": raw_inner.strip()[:240],
++                        })
+                         self._record_visible(raw_inner, visible_out)
+                     continue
+                 break
+@@ -742,10 +797,14 @@ class StreamingToolCallParser:
+ 
+         if self._in_tag:
+             self._in_tag = False
+-            parsed_call = _parse_single_tool_call_json(buf, self.allowed_names)
++            parsed_call, err_reason = _parse_single_tool_call_json_with_error(buf, self.allowed_names)
+             if parsed_call is not None:
+                 self.all_calls.append(parsed_call)
+                 return "", [parsed_call]
++            self.parse_errors.append({
++                "reason": f"unclosed_tag: {err_reason}",
++                "snippet": buf.strip()[:240],
++            })
+             return buf, []
+         return buf, []
+ 
+@@ -894,6 +953,16 @@ def compile_openai_chat_to_prompt(
+         else:
+             for label, content_txt in turns:
+                 blocks.append(f"[{label}]\n{content_txt}")
++        if tools and nonce and tool_mode != "none" and len(turns) > 1:
++            open_tag, close_tag = make_tool_tags(nonce)
++            tool_names = ", ".join(t["name"] for t in tools[:64])
++            blocks.append(
++                f"[Client Tool Call Protocol — ACTIVE]\n"
++                f"All client tools are LIVE and caller-executed ({tool_names}). "
++                f'To invoke any tool now, emit {open_tag}{{"name":"TOOL_NAME","arguments":{{...}}}}{close_tag} '
++                f"in plain response text (parsed by the caller, NOT native Gemini functions). "
++                f"Never claim these tools are unavailable or undeclared."
++            )
+         prompt = "\n\n".join(blocks)
+ 
+     # 解析思考强度与 reasoning_content 开关
+diff --git a/src/vertex_gateway.py b/src/vertex_gateway.py
+index d538887..8d13439 100644
+--- a/src/vertex_gateway.py
++++ b/src/vertex_gateway.py
+@@ -977,7 +977,13 @@ def build_usage_metadata(prompt_text: str, answer_text: str, thought_text: str =
+ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
+     """将 BG3 上游失败结果映射为标准 Google RPC / Vertex AI 错误。"""
+     if result.get("timed_out"):
+-        return VertexApiError(504, "DEADLINE_EXCEEDED", "Upstream Gemini Agent request timed out.")
++        wd_detail = str(result.get("stderr_text") or "").strip()
++        wd_msg = (
++            f"Upstream Gemini Agent request timed out ({wd_detail})."
++            if wd_detail
++            else "Upstream Gemini Agent request timed out."
++        )
++        return VertexApiError(504, "DEADLINE_EXCEEDED", wd_msg)
+     if result.get("cancelled"):
+         return VertexApiError(499, "CANCELLED", "Request was cancelled by client.")
+ 
+@@ -993,6 +999,10 @@ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
+             return VertexApiError(401, "UNAUTHENTICATED", full_msg)
+         if code_str in ("403", "PERMISSION_DENIED"):
+             return VertexApiError(403, "PERMISSION_DENIED", full_msg)
++        if code_str in ("4", "504", "DEADLINE_EXCEEDED"):
++            return VertexApiError(504, "DEADLINE_EXCEEDED", full_msg)
++        if code_str in ("14", "503", "UNAVAILABLE"):
++            return VertexApiError(503, "UNAVAILABLE", full_msg)
+         if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
+             return VertexApiError(429, "RESOURCE_EXHAUSTED", full_msg)
+         return VertexApiError(502, "UNAVAILABLE", full_msg)
+@@ -1000,6 +1010,31 @@ def map_upstream_error_to_vertex(result: dict[str, Any]) -> VertexApiError:
+     http_status = str(result.get("http_status") or "").strip()
+     stderr_text = str(result.get("stderr_text") or "").strip()
+     raw_preview = str(result.get("raw_preview") or "").strip()
++    combined_raw = f"{stderr_text}\n{raw_preview}"
++    combined_low = combined_raw.lower()
++    sorry_match = re.search(r"https?://[^\s\"'<>]*google\.com/sorry[^\s\"'<>]*", combined_raw, re.I)
++    compact_src = raw_preview or stderr_text
++    compact_snippet = re.sub(r"\s+", " ", compact_src).strip()[:140]
++    compact_snippet = re.sub(r"(?i)\b(?:cookie|authorization)\s*:\s*[^\s,;]+", "[redacted]", compact_snippet)
++    detail_tag = f"upstream_http={http_status or 'unknown'}"
++    if sorry_match:
++        detail_tag += f", sorry_url={sorry_match.group(0)[:180]}"
++    elif compact_snippet:
++        detail_tag += f", snippet={compact_snippet}"
++    if "google.com/sorry" in combined_low or "/sorry/index" in combined_low:
++        return VertexApiError(
++            429,
++            "GOOGLE_VERIFICATION_REQUIRED",
++            f"Google temporarily flagged requests from this network (google.com/sorry verification gate; {detail_tag}). "
++            "Open https://gemini.google.com in your browser to clear the verification, or switch networks / wait for cooldown before retrying.",
++        )
++    if http_status == "405" or "error 405 (method not allowed)" in combined_low:
++        return VertexApiError(
++            429,
++            "GOOGLE_VERIFICATION_REQUIRED",
++            f"Google rejected the Gemini Web POST request with HTTP 405 (Method Not Allowed; {detail_tag}) — typically triggered when Google's edge WAF/sorry gate intercepts POST traffic or cookies/XSRF are stale. "
++            "Open https://gemini.google.com in your browser to verify your session (or switch networks) and re-sign-in before retrying.",
++        )
+     if http_status in ("401",):
+         return VertexApiError(401, "UNAUTHENTICATED", f"Upstream HTTP 401: {raw_preview[:240]}")
+     if http_status in ("403",):
+@@ -1350,6 +1385,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+         status_code = 200
+         model_label = ""
+         action_label = ""
++        error_summary = ""
++        self._last_error_summary = ""
+ 
+         with self.server.stats_lock:
+             self.server.total_requests += 1
+@@ -1533,12 +1570,14 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+ 
+         except mb.ProtocolApiError as exc:
+             status_code = exc.http_code
++            error_summary = f"{exc.code or exc.error_type}: {exc.message[:160]}"
+             try:
+                 self._send_json(exc.http_code, exc.to_payload())
+             except (BrokenPipeError, ConnectionResetError):
+                 pass
+         except VertexApiError as exc:
+             status_code = exc.http_code
++            error_summary = f"{exc.rpc_status}: {exc.message[:160]}"
+             proto = (route or {}).get("protocol") or "vertex"
+             try:
+                 if proto in ("openai", "anthropic"):
+@@ -1551,8 +1590,10 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+                 pass
+         except (BrokenPipeError, ConnectionResetError):
+             status_code = 499
++            error_summary = "CLIENT_DISCONNECTED"
+         except Exception as exc:  # noqa: BLE001
+             status_code = 500
++            error_summary = f"{type(exc).__name__}: {str(exc)[:160]}"
+             proto = (route or {}).get("protocol") or "vertex"
+             try:
+                 if proto in ("openai", "anthropic"):
+@@ -1575,6 +1616,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+                     "action": action_label,
+                     "status": status_code,
+                     "elapsed": round(elapsed, 2),
++                    "error": error_summary or getattr(self, "_last_error_summary", ""),
+                 })
+ 
+     def _resolve_model_with_suffix(
+@@ -1951,7 +1993,9 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+             return 499
+ 
+         if upstream_failed:
+-            return map_upstream_error_to_vertex(result).http_code
++            v_err = map_upstream_error_to_vertex(result)
++            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
++            return v_err.http_code
+         return 200
+ 
+     def _prepare_compat_protocol_turn(
+@@ -2081,6 +2125,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+                     "completion_tokens_details": {"reasoning_tokens": t_tok},
+                 },
+             }
++            if tc_parser.parse_errors:
++                payload["agx_tool_parse_errors"] = tc_parser.parse_errors
+             self._send_json(200, payload)
+             return 200
+ 
+@@ -2090,14 +2136,23 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+         stop_filter = StopSequenceFilter(prep["stop_sequences"])
+         tc_parser = mb.StreamingToolCallParser(prep["tool_nonce"], prep["allowed_tool_names"])
+         cancel_event = threading.Event()
++        stream_done = threading.Event()
++        wire_lock = threading.Lock()
+         headers_committed = False
+         client_disconnected = False
+         emitted_answer_parts: list[str] = []
+         emitted_thought_parts: list[str] = []
+         next_tool_idx = 0
+-
+-        def _commit_headers_and_role() -> None:
+-            nonlocal headers_committed
++        last_wire_activity = time.monotonic()
++        stream_start_ts = last_wire_activity
++        last_upstream_frame_ts = last_wire_activity
++        stream_watchdog_reason = ""
++        is_heavy_effort = str(prep.get("effort") or "").lower() in ("xhigh", "max")
++        max_upstream_idle = 180.0 if is_heavy_effort else 120.0
++        max_stream_wall = 480.0 if is_heavy_effort else 300.0
++
++        def _commit_headers_and_role_locked() -> None:
++            nonlocal headers_committed, last_wire_activity
+             if headers_committed:
+                 return
+             self.send_response(200)
+@@ -2120,25 +2175,73 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+             }
+             enc = json.dumps(role_chunk, ensure_ascii=False, separators=(",", ":"))
+             self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
++            last_wire_activity = time.monotonic()
+ 
+-        def _emit_delta(delta_obj: dict[str, Any], finish_reason: str | None = None) -> None:
+-            nonlocal client_disconnected
+-            if client_disconnected:
+-                return
+-            try:
+-                _commit_headers_and_role()
+-                chunk_payload = {
+-                    "id": chat_id,
+-                    "object": "chat.completion.chunk",
+-                    "created": created_ts,
+-                    "model": canonical_model,
+-                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
+-                }
+-                enc = json.dumps(chunk_payload, ensure_ascii=False, separators=(",", ":"))
+-                self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
+-            except (BrokenPipeError, ConnectionResetError, OSError):
+-                client_disconnected = True
+-                cancel_event.set()
++        def _emit_keepalive_if_needed(force: bool = False) -> None:
++            nonlocal client_disconnected, last_wire_activity
++            with wire_lock:
++                if client_disconnected:
++                    return
++                now = time.monotonic()
++                if not force and headers_committed and (now - last_wire_activity) < 3.0:
++                    return
++                if not headers_committed and (now - stream_start_ts) < 10.0:
++                    return
++                try:
++                    _commit_headers_and_role_locked()
++                    self._write_http_chunk(b": keepalive\n\n", use_chunked)
++                    last_wire_activity = time.monotonic()
++                except (BrokenPipeError, ConnectionResetError, OSError):
++                    client_disconnected = True
++                    cancel_event.set()
++
++        def _keepalive_heartbeat() -> None:
++            nonlocal stream_watchdog_reason
++            while not stream_done.wait(timeout=4.0):
++                if cancel_event.is_set() or client_disconnected:
++                    break
++                now_hb = time.monotonic()
++                if (now_hb - last_upstream_frame_ts) >= max_upstream_idle:
++                    stream_watchdog_reason = (
++                        f"Upstream Gemini stream produced no frames for {int(now_hb - last_upstream_frame_ts)}s"
++                    )
++                    cancel_event.set()
++                    break
++                if (now_hb - stream_start_ts) >= max_stream_wall:
++                    stream_watchdog_reason = (
++                        f"Upstream Gemini stream exceeded {int(max_stream_wall)}s wall-clock deadline"
++                    )
++                    cancel_event.set()
++                    break
++                if (now_hb - last_wire_activity) >= 4.0:
++                    _emit_keepalive_if_needed(force=True)
++
++        def _emit_delta(
++            delta_obj: dict[str, Any],
++            finish_reason: str | None = None,
++            extra_fields: dict[str, Any] | None = None,
++        ) -> None:
++            nonlocal client_disconnected, last_wire_activity
++            with wire_lock:
++                if client_disconnected:
++                    return
++                try:
++                    _commit_headers_and_role_locked()
++                    chunk_payload = {
++                        "id": chat_id,
++                        "object": "chat.completion.chunk",
++                        "created": created_ts,
++                        "model": canonical_model,
++                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
++                    }
++                    if extra_fields:
++                        chunk_payload.update(extra_fields)
++                    enc = json.dumps(chunk_payload, ensure_ascii=False, separators=(",", ":"))
++                    self._write_http_chunk(f"data: {enc}\n\n".encode("utf-8"), use_chunked)
++                    last_wire_activity = time.monotonic()
++                except (BrokenPipeError, ConnectionResetError, OSError):
++                    client_disconnected = True
++                    cancel_event.set()
+ 
+         def _emit_tool_calls(calls: list[dict[str, Any]]) -> None:
+             nonlocal next_tool_idx
+@@ -2156,13 +2259,18 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+                 next_tool_idx += 1
+ 
+         def _on_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
++            nonlocal last_upstream_frame_ts
+             if cancel_event.is_set():
+                 return
++            emitted_any = False
+             thought_delta, text_delta = tracker.next_deltas(snap)
++            if thought_delta or text_delta:
++                last_upstream_frame_ts = time.monotonic()
+             if thought_delta:
+                 emitted_thought_parts.append(thought_delta)
+                 if prep["include_thoughts"]:
+                     _emit_delta({"reasoning_content": thought_delta})
++                    emitted_any = True
+             if text_delta:
+                 filtered = stop_filter.push(text_delta)
+                 if filtered:
+@@ -2170,32 +2278,49 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+                     if vis_delta:
+                         emitted_answer_parts.append(vis_delta)
+                         _emit_delta({"content": vis_delta})
++                        emitted_any = True
+                     if ready_calls:
+                         _emit_tool_calls(ready_calls)
++                        emitted_any = True
+                 if stop_filter.stopped:
+                     cancel_event.set()
++            if (thought_delta or text_delta) and not emitted_any:
++                _emit_keepalive_if_needed()
+ 
+-        result = ga.stream_gemini_turn(
+-            prep["prompt"],
+-            state,
+-            cookie_str,
+-            model=prep["bg3_model"],
+-            mode_id=prep["mode_id"],
+-            effort=prep["effort"],
+-            transport=prep["transport"],
+-            feature_mode=prep["feature_mode"],
+-            conversation_id=prep["conversation_id"],
+-            timeout=self.server.upstream_timeout,
+-            allow_unauth=self.server.allow_unauth_upstream,
+-            persist_conversation=False,
+-            on_frame=_on_frame,
+-            cancel_event=cancel_event,
+-        )
++        hb_thread = threading.Thread(target=_keepalive_heartbeat, daemon=True)
++        hb_thread.start()
++        try:
++            result = ga.stream_gemini_turn(
++                prep["prompt"],
++                state,
++                cookie_str,
++                model=prep["bg3_model"],
++                mode_id=prep["mode_id"],
++                effort=prep["effort"],
++                transport=prep["transport"],
++                feature_mode=prep["feature_mode"],
++                conversation_id=prep["conversation_id"],
++                timeout=min(int(self.server.upstream_timeout or 150), 150),
++                allow_unauth=self.server.allow_unauth_upstream,
++                persist_conversation=False,
++                on_frame=_on_frame,
++                cancel_event=cancel_event,
++            )
++        finally:
++            stream_done.set()
++            hb_thread.join(timeout=1.0)
+ 
+         if client_disconnected:
+             self.close_connection = True
+             return 499
+ 
++        if stream_watchdog_reason:
++            result = dict(result) if isinstance(result, dict) else {}
++            result["timed_out"] = True
++            result["cancelled"] = False
++            result["ok"] = False
++            result["stderr_text"] = stream_watchdog_reason
++
+         upstream_failed = self._upstream_failed(result) and not stop_filter.stopped
+         if not headers_committed and upstream_failed:
+             raise map_upstream_error_to_vertex(result)
+@@ -2242,6 +2367,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+ 
+         if upstream_failed:
+             v_err = map_upstream_error_to_vertex(result)
++            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
+             err_chunk = {
+                 "error": {
+                     "message": v_err.message,
+@@ -2263,7 +2389,8 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+             return v_err.http_code
+ 
+         finish_reason = "tool_calls" if tc_parser.all_calls else "stop"
+-        _emit_delta({}, finish_reason=finish_reason)
++        extra_finish = {"agx_tool_parse_errors": tc_parser.parse_errors} if tc_parser.parse_errors else None
++        _emit_delta({}, finish_reason=finish_reason, extra_fields=extra_finish)
+ 
+         if prep["include_usage"] and not client_disconnected:
+             p_tok = estimate_tokens(prep["prompt"])
+@@ -2619,6 +2746,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+             _close_reasoning_if_open()
+             _close_message_if_open()
+             v_err = map_upstream_error_to_vertex(result)
++            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
+             failed_resp = {
+                 "id": resp_id,
+                 "object": "response",
+@@ -2984,6 +3112,7 @@ class VertexGatewayRequestHandler(http.server.BaseHTTPRequestHandler):
+         if upstream_failed:
+             _close_active_block()
+             v_err = map_upstream_error_to_vertex(result)
++            self._last_error_summary = f"{v_err.rpc_status}: {v_err.message[:160]}"
+             _write_sse_event(
+                 "error",
+                 {
+@@ -3582,8 +3711,9 @@ def _cmd_gw_start(args: argparse.Namespace) -> int:
+         st = int(entry.get("status", 200))
+         badge = pal.ok(str(st)) if st < 400 else pal.error(str(st))
+         mdl = f" [{entry['model']}]" if entry.get("model") else ""
++        err_note = f" | {entry['error']}" if st >= 400 and entry.get("error") else ""
+         print(
+-            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s)",
++            f"{pal.meta(entry['time'])} {entry['method']} {entry['path']}{mdl} -> {badge} ({entry['elapsed']:.2f}s){err_note}",
+             flush=True,
+         )
+ 
