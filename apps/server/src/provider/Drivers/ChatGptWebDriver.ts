@@ -204,7 +204,8 @@ export const ChatGptWebDriver: ProviderDriver<ChatGptWebSettings, ChatGptWebDriv
       auth: {
         ...provider.auth,
         ...(provider.auth.status === "authenticated" ||
-        (email !== undefined && provider.auth.status !== "unauthenticated")
+        ((provider.status === "ready" || email !== undefined) &&
+          provider.auth.status !== "unauthenticated")
           ? {
               status: "authenticated" as const,
               ...(email ? { email } : {}),

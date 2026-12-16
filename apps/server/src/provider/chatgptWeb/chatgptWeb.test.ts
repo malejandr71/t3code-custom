@@ -219,13 +219,21 @@ describe("chatgptWeb.acpServer", () => {
     };
 
     const client = spawnAcp();
+    let secondClient: ReturnType<typeof spawnAcp> | undefined;
     try {
       const init = await client.call("initialize", { protocolVersion: 1 });
       const initResult = init.result as {
         protocolVersion?: number;
+        agentCapabilities?: {
+          loadSession?: boolean;
+          sessionCapabilities?: { resume?: unknown; delete?: unknown };
+        };
         authMethods?: Array<{ id: string }>;
       };
       NodeAssert.equal(initResult.protocolVersion, 1);
+      NodeAssert.equal(initResult.agentCapabilities?.loadSession, true);
+      NodeAssert.ok(initResult.agentCapabilities?.sessionCapabilities?.resume != null);
+      NodeAssert.ok(initResult.agentCapabilities?.sessionCapabilities?.delete != null);
       NodeAssert.deepEqual(
         initResult.authMethods?.map((m) => m.id),
         ["chatgpt-browser-signin", "chatgpt-browser-fresh"],
@@ -274,14 +282,57 @@ describe("chatgptWeb.acpServer", () => {
         "xhigh",
       );
 
-      const del = await client.call("session/delete", { sessionId: sessResult.sessionId });
+      // Restart ACP worker and verify session/load + session/resume restore persisted settings
+      // AND gracefully bind unknown/legacy thread IDs without failing session open.
+      await client.close();
+      secondClient = spawnAcp();
+      await secondClient.call("initialize", { protocolVersion: 1 });
+
+      const loaded = await secondClient.call("session/load", {
+        sessionId: sessResult.sessionId,
+        cwd: tmpRoot,
+        mcpServers: [],
+      });
+      const loadedResult = loaded.result as {
+        configOptions?: Array<{ id: string; currentValue: string }>;
+        modes?: { currentModeId?: string };
+      };
+      NodeAssert.equal(
+        loadedResult.configOptions?.find((c) => c.id === "model")?.currentValue,
+        "chatgpt-web/gpt-6-sol",
+      );
+      NodeAssert.equal(
+        loadedResult.configOptions?.find((c) => c.id === "thought_level")?.currentValue,
+        "xhigh",
+      );
+      NodeAssert.equal(loadedResult.modes?.currentModeId, "auto");
+
+      const legacyResumed = await secondClient.call("session/resume", {
+        sessionId: "01a27fa4-37a5-7b00-9920-317f1f6e60f3",
+        cwd: tmpRoot,
+        mcpServers: [],
+      });
+      const legacyResult = legacyResumed.result as {
+        configOptions?: Array<{ id: string; currentValue: string }>;
+        modes?: { currentModeId?: string };
+      };
+      NodeAssert.equal(
+        legacyResult.configOptions?.find((c) => c.id === "model")?.currentValue,
+        "chatgpt-web/gpt-6.2-sol",
+      );
+      NodeAssert.equal(legacyResult.modes?.currentModeId, "auto");
+
+      const del = await secondClient.call("session/delete", { sessionId: sessResult.sessionId });
       NodeAssert.deepEqual(del.result, {});
 
-      const logout = await client.call("auth/logout", {});
+      const logout = await secondClient.call("auth/logout", {});
       NodeAssert.deepEqual(logout.result, {});
       NodeAssert.equal(hasAuthenticatedStorageState(profileDir, NodePath.join(tmpRoot, "missing")), false);
     } finally {
       await client.close();
+      if (secondClient) {
+        await secondClient.close();
+      }
       NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

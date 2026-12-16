@@ -45,14 +45,77 @@ interface JsonRpcMessage {
 
 interface AcpSessionState {
   readonly id: string;
-  readonly cwd: string;
+  cwd: string;
   model: string;
   thoughtLevel: string;
   mode: AgentMode;
-  readonly executor: ChatGptWebToolExecutor;
+  executor: ChatGptWebToolExecutor;
   hasStartedConversation: boolean;
+  conversationUrl: string | undefined;
   activeAbort: AbortController | null;
   activePromise: Promise<void> | null;
+}
+
+interface PersistedSessionRecord {
+  readonly id: string;
+  readonly cwd: string;
+  readonly model: string;
+  readonly thoughtLevel: string;
+  readonly mode: AgentMode;
+  readonly hasStartedConversation: boolean;
+  readonly conversationUrl?: string;
+  readonly updatedAt: string;
+}
+
+function sessionStorageFile(profileDir: string, sessionId: string): string {
+  const hash = NodeCrypto.createHash("sha256").update(sessionId).digest("hex").slice(0, 32);
+  return NodePath.join(profileDir, "sessions", `${hash}.json`);
+}
+
+function readPersistedSession(
+  profileDir: string,
+  sessionId: string,
+): PersistedSessionRecord | undefined {
+  const filePath = sessionStorageFile(profileDir, sessionId);
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as PersistedSessionRecord;
+    if (typeof parsed === "object" && parsed !== null && parsed.id === sessionId) {
+      return parsed;
+    }
+  } catch {
+    // Missing or unreadable session record.
+  }
+  return undefined;
+}
+
+function writePersistedSession(profileDir: string, session: AcpSessionState): void {
+  const filePath = sessionStorageFile(profileDir, session.id);
+  try {
+    NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload: PersistedSessionRecord = {
+      id: session.id,
+      cwd: session.cwd,
+      model: session.model,
+      thoughtLevel: session.thoughtLevel,
+      mode: session.mode,
+      hasStartedConversation: session.hasStartedConversation,
+      ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+    NodeFS.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    NodeFS.renameSync(tmp, filePath);
+  } catch {
+    // Best-effort persistence.
+  }
+}
+
+function deletePersistedSession(profileDir: string, sessionId: string): void {
+  try {
+    NodeFS.rmSync(sessionStorageFile(profileDir, sessionId), { force: true });
+  } catch {
+    // Ignore missing session files.
+  }
 }
 
 class RpcError extends Error {
@@ -263,7 +326,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           version: "1.0.0",
         },
         agentCapabilities: {
-          loadSession: false,
+          loadSession: true,
           promptCapabilities: {
             image: true,
             embeddedContext: true,
@@ -273,7 +336,10 @@ export async function runChatGptWebAcpServer(): Promise<void> {
             stdio: true,
           },
           auth: { logout: {} },
-          sessionCapabilities: { delete: {} },
+          sessionCapabilities: {
+            resume: {},
+            delete: {},
+          },
         },
         authMethods: [
           {
@@ -306,7 +372,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       return {};
     }
 
-    if (method === "session/new") {
+    const ensureAuthenticated = (): void => {
       seedLegacyStorageStateIfNeeded(profileDir);
       if (!hasAuthenticatedStorageState(profileDir)) {
         throw new RpcError(
@@ -314,17 +380,14 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           `Authentication required for ${label}. Click Sign in to connect your ChatGPT Web account.`,
         );
       }
+    };
 
-      const cwd =
-        typeof params.cwd === "string" && params.cwd.trim() ? NodePath.resolve(params.cwd) : NodeOS.homedir();
-      const mcpServers = Array.isArray(params.mcpServers)
-        ? (params.mcpServers as SessionMcpServerConfig[])
-        : [];
-      const models = availableModels();
-      const defaultModel = models.find((m) => m.isDefault)?.slug ?? models[0]?.slug ?? BUILTIN_CHATGPT_WEB_MODELS[0]!.slug;
-      const sessionId = NodeCrypto.randomUUID();
-
-      const executor = new ChatGptWebToolExecutor({
+    const createExecutor = (
+      sessionId: string,
+      cwd: string,
+      mcpServers: ReadonlyArray<SessionMcpServerConfig>,
+    ): ChatGptWebToolExecutor =>
+      new ChatGptWebToolExecutor({
         sessionId,
         cwd,
         env: process.env,
@@ -336,24 +399,106 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         emitUpdate: (update) => emitSessionUpdate(sessionId, update),
       });
 
+    if (method === "session/new") {
+      ensureAuthenticated();
+
+      const cwd =
+        typeof params.cwd === "string" && params.cwd.trim() ? NodePath.resolve(params.cwd) : NodeOS.homedir();
+      const mcpServers = Array.isArray(params.mcpServers)
+        ? (params.mcpServers as SessionMcpServerConfig[])
+        : [];
+      const models = availableModels();
+      const defaultModel = models.find((m) => m.isDefault)?.slug ?? models[0]?.slug ?? BUILTIN_CHATGPT_WEB_MODELS[0]!.slug;
+      const sessionId = NodeCrypto.randomUUID();
+
       const session: AcpSessionState = {
         id: sessionId,
         cwd,
         model: defaultModel,
         thoughtLevel: "high",
         mode: "auto",
-        executor,
+        executor: createExecutor(sessionId, cwd, mcpServers),
         hasStartedConversation: false,
+        conversationUrl: undefined,
         activeAbort: null,
         activePromise: null,
       };
       sessions.set(sessionId, session);
+      writePersistedSession(profileDir, session);
 
       return {
         sessionId,
         models: buildSessionModels(defaultModel),
         configOptions: buildConfigOptions(session),
         modes: buildSessionModes("auto"),
+      };
+    }
+
+    if (method === "session/load" || method === "session/resume") {
+      ensureAuthenticated();
+
+      const sessionId = typeof params.sessionId === "string" ? params.sessionId.trim() : "";
+      if (!sessionId) {
+        throw new RpcError(-32602, "Missing sessionId.");
+      }
+
+      const models = availableModels();
+      const defaultModel =
+        models.find((m) => m.isDefault)?.slug ?? models[0]?.slug ?? BUILTIN_CHATGPT_WEB_MODELS[0]!.slug;
+      const requestedCwd =
+        typeof params.cwd === "string" && params.cwd.trim() ? NodePath.resolve(params.cwd) : undefined;
+      const mcpServers = Array.isArray(params.mcpServers)
+        ? (params.mcpServers as SessionMcpServerConfig[])
+        : [];
+
+      let session = sessions.get(sessionId);
+      if (session) {
+        if (requestedCwd) {
+          session.cwd = requestedCwd;
+        }
+        if (mcpServers.length > 0 || requestedCwd) {
+          session.executor.close();
+          session.executor = createExecutor(sessionId, session.cwd, mcpServers);
+        }
+      } else {
+        const persisted = readPersistedSession(profileDir, sessionId);
+        const resolvedCwd = requestedCwd ?? persisted?.cwd ?? NodeOS.homedir();
+        const resolvedModel =
+          persisted && models.some((m) => m.slug === persisted.model)
+            ? persisted.model
+            : defaultModel;
+        const resolvedThought =
+          persisted && ["low", "medium", "high", "xhigh", "max"].includes(persisted.thoughtLevel)
+            ? persisted.thoughtLevel
+            : "high";
+        const resolvedMode: AgentMode =
+          persisted && ["auto", "ask", "plan", "chat"].includes(persisted.mode)
+            ? persisted.mode
+            : "auto";
+        const persistedUrl =
+          persisted?.conversationUrl && persisted.conversationUrl.startsWith("https://chatgpt.com/c/")
+            ? persisted.conversationUrl
+            : undefined;
+
+        session = {
+          id: sessionId,
+          cwd: resolvedCwd,
+          model: resolvedModel,
+          thoughtLevel: resolvedThought,
+          mode: resolvedMode,
+          executor: createExecutor(sessionId, resolvedCwd, mcpServers),
+          hasStartedConversation: Boolean(persisted?.hasStartedConversation && persistedUrl),
+          conversationUrl: persistedUrl,
+          activeAbort: null,
+          activePromise: null,
+        };
+        sessions.set(sessionId, session);
+      }
+
+      writePersistedSession(profileDir, session);
+      return {
+        configOptions: buildConfigOptions(session),
+        modes: buildSessionModes(session.mode),
       };
     }
 
@@ -371,6 +516,9 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         session.executor.close();
         sessions.delete(id);
       }
+      if (method === "session/delete" && id) {
+        deletePersistedSession(profileDir, id);
+      }
       return {};
     }
 
@@ -385,6 +533,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         throw new RpcError(-32602, `Unknown ChatGPT Web model '${modelId}'.`);
       }
       session.model = modelId;
+      writePersistedSession(profileDir, session);
       return {};
     }
 
@@ -395,6 +544,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         throw new RpcError(-32602, `Unknown session mode '${modeId}'.`);
       }
       session.mode = modeId;
+      writePersistedSession(profileDir, session);
       emitSessionUpdate(session.id, { sessionUpdate: "current_mode_update", currentModeId: modeId });
       return {};
     }
@@ -423,6 +573,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       } else {
         throw new RpcError(-32602, `Unknown configId '${configId}'.`);
       }
+      writePersistedSession(profileDir, session);
       const configOptions = buildConfigOptions(session);
       emitSessionUpdate(session.id, { sessionUpdate: "config_option_update", configOptions });
       return { configOptions };
@@ -499,6 +650,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           imagePaths: nextImages,
           useTemporaryChats,
           newConversation: !session.hasStartedConversation,
+          ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
           signal: abortController.signal,
           onThought: (thoughtText) => {
             if (thoughtText && thoughtText !== lastThought) {
@@ -531,8 +683,12 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           },
         });
 
-        // Mark conversation established as soon as ChatGPT answered the first turn.
+        // Mark conversation established and persist conversation URL for seamless resume across restarts.
         session.hasStartedConversation = true;
+        if (result.conversationUrl.startsWith("https://chatgpt.com/c/")) {
+          session.conversationUrl = result.conversationUrl;
+        }
+        writePersistedSession(profileDir, session);
 
         const parsed = parseAssistantTurnOutput(result.text);
         if (streamedText.length === 0 && parsed.visibleText.length > 0) {

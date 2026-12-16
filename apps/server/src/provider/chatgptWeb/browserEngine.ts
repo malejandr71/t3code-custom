@@ -71,6 +71,7 @@ export interface ChatGptSendTurnOptions {
   readonly imagePaths?: ReadonlyArray<string>;
   readonly useTemporaryChats?: boolean;
   readonly newConversation?: boolean;
+  readonly conversationUrl?: string;
   readonly signal?: AbortSignal;
   readonly onDelta?: (delta: string) => void;
   readonly onThought?: (thoughtDelta: string) => void;
@@ -251,6 +252,27 @@ function shouldUseHeadless(): boolean {
   return false;
 }
 
+function buildBrowserLaunchEnv(): Record<string, string> | undefined {
+  // Chromium creates a Unix domain SingletonSocket inside TMPDIR; paths longer than
+  // ~40 chars risk hitting Linux's 108-byte sun_path limit and aborting with SIGABRT.
+  if (
+    process.platform !== "win32" &&
+    typeof process.env.TMPDIR === "string" &&
+    process.env.TMPDIR.length > 40 &&
+    NodeFS.existsSync("/tmp")
+  ) {
+    const clean: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (typeof value === "string") {
+        clean[key] = value;
+      }
+    }
+    clean.TMPDIR = "/tmp";
+    return clean;
+  }
+  return undefined;
+}
+
 async function seedContextCookiesFromStorage(
   context: BrowserContext,
   storagePath: string,
@@ -260,8 +282,13 @@ async function seedContextCookiesFromStorage(
     const raw = JSON.parse(NodeFS.readFileSync(storagePath, "utf8")) as {
       cookies?: Parameters<BrowserContext["addCookies"]>[0];
     };
-    if (Array.isArray(raw.cookies) && raw.cookies.length > 0) {
+    if (!Array.isArray(raw.cookies) || raw.cookies.length === 0) return;
+    try {
       await context.addCookies(raw.cookies);
+    } catch {
+      for (const cookie of raw.cookies) {
+        await context.addCookies([cookie]).catch(() => {});
+      }
     }
   } catch {
     // Ignore malformed storage state.
@@ -335,6 +362,7 @@ export class ChatGptWebBrowserEngine {
   private page: Page | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUrl: string | undefined;
+  private turnQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: {
     readonly profileDir: string;
@@ -376,7 +404,11 @@ export class ChatGptWebBrowserEngine {
     }
   }
 
-  private async ensurePage(useTemporaryChats: boolean, forceNewChat: boolean): Promise<Page> {
+  private async ensurePage(opts: {
+    readonly useTemporaryChats: boolean;
+    readonly forceNewChat: boolean;
+    readonly conversationUrl?: string;
+  }): Promise<Page> {
     this.resetIdleTimer();
     const { chromium } = loadPlaywright();
 
@@ -385,9 +417,11 @@ export class ChatGptWebBrowserEngine {
       const seededFromLegacy = seedLegacyStorageStateIfNeeded(this.options.profileDir);
       const profileExisted = NodeFS.existsSync(this.chromeUserDataDir);
       const executablePath = resolveBrowserExecutable(this.options.browserPath);
+      const launchEnv = buildBrowserLaunchEnv();
 
       this.context = await chromium.launchPersistentContext(this.chromeUserDataDir, {
         ...(executablePath ? { executablePath } : {}),
+        ...(launchEnv ? { env: launchEnv } : {}),
         headless: shouldUseHeadless(),
         viewport: { width: 1120, height: 780 },
         args: browserLaunchArgs(),
@@ -408,13 +442,23 @@ export class ChatGptWebBrowserEngine {
       this.page = existing ?? (await this.context.newPage());
     }
 
-    const targetUrl = useTemporaryChats
+    const targetUrl = opts.useTemporaryChats
       ? `${CHATGPT_HOME_URL}?temporary-chat=true`
       : CHATGPT_HOME_URL;
 
     const currentUrl = this.page.url();
     const onChatGpt = currentUrl.startsWith(CHATGPT_ORIGIN);
-    if (forceNewChat || !onChatGpt) {
+    if (opts.forceNewChat) {
+      await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      this.lastUrl = targetUrl;
+    } else if (
+      opts.conversationUrl &&
+      opts.conversationUrl.startsWith(CHATGPT_ORIGIN) &&
+      currentUrl !== opts.conversationUrl
+    ) {
+      await this.page.goto(opts.conversationUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      this.lastUrl = opts.conversationUrl;
+    } else if (!onChatGpt) {
       await this.page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
       this.lastUrl = targetUrl;
     }
@@ -437,10 +481,12 @@ export class ChatGptWebBrowserEngine {
 
     NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
     const executablePath = resolveBrowserExecutable(this.options.browserPath);
+    const launchEnv = buildBrowserLaunchEnv();
     const { chromium } = loadPlaywright();
 
     const loginContext = await chromium.launchPersistentContext(this.chromeUserDataDir, {
       ...(executablePath ? { executablePath } : {}),
+      ...(launchEnv ? { env: launchEnv } : {}),
       headless: false,
       viewport: { width: 1120, height: 820 },
       args: browserLaunchArgs(),
@@ -502,12 +548,25 @@ export class ChatGptWebBrowserEngine {
   }
 
   async sendTurn(turn: ChatGptSendTurnOptions): Promise<ChatGptSendTurnResult> {
+    const run = this.turnQueue.then(
+      () => this.executeTurn(turn),
+      () => this.executeTurn(turn),
+    );
+    this.turnQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await run;
+  }
+
+  private async executeTurn(turn: ChatGptSendTurnOptions): Promise<ChatGptSendTurnResult> {
     if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
 
-    const page = await this.ensurePage(
-      turn.useTemporaryChats === true,
-      turn.newConversation === true,
-    );
+    const page = await this.ensurePage({
+      useTemporaryChats: turn.useTemporaryChats === true,
+      forceNewChat: turn.newConversation === true,
+      ...(turn.conversationUrl ? { conversationUrl: turn.conversationUrl } : {}),
+    });
 
     const onAbort = () => {
       void page.locator(STOP_BUTTON_SELECTOR).first().click({ timeout: 2_000 }).catch(() => {});
