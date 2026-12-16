@@ -830,10 +830,8 @@ export const CodexSettings = makeProviderSettingsSchema(
 export type CodexSettings = typeof CodexSettings.Type;
 
 /**
- * ChatGPT Web models served by a local codex-chatgpt-web bridge (https://github.com/miuuyy/codex-chatgpt-web).
- * The bridge routes Codex's Responses API to a signed-in ChatGPT Web session; full mode reaches local
- * tools through the ChatGPT connector + OpenAI tunnel. `homePath` is the dedicated CODEX_HOME that
- * `codex-chatgpt-web setup --full` wrote the bridge route into (default ~/.codex-chatgpt-web/codex-home).
+ * Built-in ChatGPT Web provider driven directly inside T3 Code via an embedded browser session
+ * and autonomous ACP tool execution (no external launcher, tunnel, or Codex CLI required).
  */
 export const ChatGptWebSettings = makeProviderSettingsSchema(
   {
@@ -841,40 +839,52 @@ export const ChatGptWebSettings = makeProviderSettingsSchema(
       Schema.withDecodingDefault(Effect.succeed(true)),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
-    binaryPath: makeBinaryPathSetting("codex").pipe(
-      Schema.annotateKey({
-        title: "Binary path",
-        description:
-          "Path to the Codex binary used by this instance. A bare name uses T3's managed Codex runtime.",
-        providerSettingsForm: { placeholder: "codex", clearWhenEmpty: "omit" },
-      }),
-    ),
-    homePath: TrimmedString.pipe(
+    profileDir: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
-        title: "CODEX_HOME path",
+        title: "ChatGPT profile directory",
         description:
-          "Dedicated Codex home whose config.toml routes to the ChatGPT Web bridge. Leave blank for ~/.codex-chatgpt-web/codex-home.",
+          "Isolated folder for this ChatGPT account's persistent Chromium cookies and session state. Leave blank for ~/.t3/chatgpt-web/<instance>.",
         providerSettingsForm: {
-          placeholder: "~/.codex-chatgpt-web/codex-home",
+          placeholder: "~/.t3/chatgpt-web/<instance>",
           clearWhenEmpty: "omit",
         },
       }),
     ),
-    bridgePort: TrimmedString.pipe(
+    browserPath: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
-        title: "Bridge port",
+        title: "Browser executable",
         description:
-          "Loopback port of the local codex-chatgpt-web Responses bridge. Leave blank for 17841.",
-        providerSettingsForm: { placeholder: "17841", clearWhenEmpty: "omit" },
+          "Optional Chrome/Chromium executable path. Leave blank to auto-detect Chrome, Chromium, or Playwright Chromium.",
+        providerSettingsForm: {
+          placeholder: "Auto-detect",
+          clearWhenEmpty: "omit",
+        },
       }),
     ),
-    launchArgs: TrimmedString.pipe(
-      Schema.withDecodingDefault(Effect.succeed("")),
+    useTemporaryChats: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
       Schema.annotateKey({
-        title: "Launch arguments",
-        description: "Additional CLI arguments passed to codex app-server on session start.",
+        title: "Temporary chats",
+        description:
+          "Start new conversations as ChatGPT Temporary Chats (?temporary-chat=true) instead of standard retained chats.",
+      }),
+    ),
+    authMethodId: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("chatgpt-browser-signin")),
+      Schema.annotateKey({
+        title: "Authentication method",
+        description:
+          "Browser sign-in method (chatgpt-browser-signin reuses the saved profile; chatgpt-browser-fresh starts from a clean profile).",
+        providerSettingsForm: {
+          control: "select",
+          options: [
+            { value: "chatgpt-browser-signin", label: "Browser sign-in (persistent profile)" },
+            { value: "chatgpt-browser-fresh", label: "Fresh browser sign-in" },
+          ],
+          clearWhenEmpty: "omit",
+        },
       }),
     ),
     customModels: Schema.Array(CustomModelSetting).pipe(
@@ -883,7 +893,7 @@ export const ChatGptWebSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath", "homePath", "bridgePort", "launchArgs"],
+    order: ["profileDir", "browserPath", "authMethodId", "useTemporaryChats"],
   },
 );
 export type ChatGptWebSettings = typeof ChatGptWebSettings.Type;
@@ -2096,9 +2106,7 @@ const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new S
 );
 
 const DEFAULT_ENABLED_DEFAULT_INSTANCES: ReadonlySet<ProviderInstanceId> = new Set(
-  ["codex", "chatgptWeb", "claudeAgent"].map((instanceId) =>
-    ProviderInstanceId.make(instanceId),
-  ),
+  ["codex", "chatgptWeb", "claudeAgent"].map((instanceId) => ProviderInstanceId.make(instanceId)),
 );
 
 export const isUnconfiguredDefaultInstanceEnabled = (instanceId: ProviderInstanceId): boolean =>
