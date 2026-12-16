@@ -73,19 +73,15 @@ export function ProviderAuthenticationSection({
   const isAcpLike =
     provider.driver === "acpRegistry" ||
     provider.driver === "zcode" ||
+    provider.driver === "chatgptWeb" ||
     provider.driver === "googleGemini" ||
     provider.driver === "googleFlow";
   const isDiscovering =
-    isAcpLike &&
-    !active &&
-    !signedIn &&
-    !query.error &&
-    auth?.methods === undefined;
+    isAcpLike && !active && !signedIn && !query.error && auth?.methods === undefined;
   const needsExternalSetup =
     !active &&
     !signedIn &&
-    (provider.setup?.canAuthenticate === false ||
-      (isAcpLike && auth?.methods?.length === 0));
+    (provider.setup?.canAuthenticate === false || (isAcpLike && auth?.methods?.length === 0));
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
