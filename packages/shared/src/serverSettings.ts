@@ -56,11 +56,15 @@ export function isModelSelectionProviderEnabled(
 
 const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "codex",
+  "chatgptWeb",
   "claudeAgent",
   "cursor",
   "muse",
   "pi",
   "opencode",
+  "opencode2",
+  "zcode",
+  "googleGemini",
   "antigravity",
 ].map((driver) => ProviderDriverKind.make(driver));
 

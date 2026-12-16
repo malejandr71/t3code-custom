@@ -67,6 +67,15 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       ],
     },
   ],
+  // Web models have no service tiers; the bridge maps Codex effort to the browser selector.
+  [ProviderDriverKind.make("chatgptWeb")]: [
+    {
+      id: "reasoningEffort",
+      label: msg({ context: "model option name" })`Reasoning`,
+      type: "select",
+      choices: EFFORT_CHOICES,
+    },
+  ],
   [ProviderDriverKind.make("claudeAgent")]: [
     {
       id: "effort",
@@ -110,6 +119,23 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
     },
   ],
   [ProviderDriverKind.make("opencode")]: [
+    {
+      id: "variant",
+      label: msg({ context: "model option name" })`Reasoning`,
+      type: "select",
+      choices: EFFORT_CHOICES,
+    },
+    {
+      id: "agent",
+      label: msg({ context: "model option name" })`Agent`,
+      type: "select",
+      choices: [
+        { id: "build", label: msg({ context: "OpenCode agent name" })`Build`, isDefault: true },
+        { id: "plan", label: msg({ context: "OpenCode agent name" })`Plan` },
+      ],
+    },
+  ],
+  [ProviderDriverKind.make("opencode2")]: [
     {
       id: "variant",
       label: msg({ context: "model option name" })`Reasoning`,

@@ -1,13 +1,24 @@
 import {
   AcpRegistryDriver,
+  GoogleFlowDriver,
+  GoogleGeminiDriver,
+  ZCodeDriver,
   type AcpRegistryDriverEnv,
-} from "@t3tools/provider-acp-registry/server/driver";
+  type GoogleFlowDriverEnv,
+  type GoogleGeminiDriverEnv,
+  type ZCodeDriverEnv,
+} from "@t3tools/provider-acp-registry/server";
 import { AntigravityDriver, type AntigravityDriverEnv } from "./Drivers/AntigravityDriver.ts";
+import { ChatGptWebDriver } from "./Drivers/ChatGptWebDriver.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "@t3tools/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@t3tools/provider-fx/server";
-import { OpenCodeDriver, type OpenCodeDriverEnv } from "@t3tools/provider-opencode/server/driver";
+import {
+  OpenCode2Driver,
+  OpenCodeDriver,
+  type OpenCodeDriverEnv,
+} from "@t3tools/provider-opencode/server";
 import { MuseDriver, type MuseDriverEnv } from "@t3tools/provider-muse/server/driver";
 import { PiDriver, type PiDriverEnv } from "@t3tools/provider-pi/server/driver";
 import type {
@@ -18,6 +29,9 @@ import { KiroDriver, type KiroDriverEnv } from "@t3tools/provider-kiro/server";
 
 export type BuiltInDriversEnv =
   | AcpRegistryDriverEnv
+  | GoogleFlowDriverEnv
+  | GoogleGeminiDriverEnv
+  | ZCodeDriverEnv
   | AntigravityDriverEnv
   | ClaudeDriverEnv
   | CodexDriverEnv
@@ -30,11 +44,16 @@ export type BuiltInDriversEnv =
 
 export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv>> = [
   CodexDriver,
+  ChatGptWebDriver,
   ClaudeDriver,
   CursorDriver,
   FxDriver,
   OpenCodeDriver,
+  OpenCode2Driver,
+  ZCodeDriver,
   AntigravityDriver,
+  GoogleGeminiDriver,
+  GoogleFlowDriver,
   KiroDriver,
   PiDriver,
   MuseDriver,

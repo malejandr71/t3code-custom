@@ -29,10 +29,15 @@ const mergeProviderModels = (
 
 const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "codex",
+  "chatgptWeb",
   "claudeAgent",
   "cursor",
   "opencode",
+  "opencode2",
+  "zcode",
   "antigravity",
+  "googleGemini",
+  "googleFlow",
   "fx",
   "kiro",
 ];

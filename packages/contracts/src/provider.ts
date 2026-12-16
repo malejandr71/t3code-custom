@@ -58,8 +58,8 @@ export type ProviderMcpSignInStartResult = typeof ProviderMcpSignInStartResult.T
 
 export const ProviderMcpSignInCompleteInput = Schema.Struct({
   ...ProviderMcpSignInStartInput.fields,
-  /** The address the browser was sent to after approving, usually a localhost page. */
-  callbackUrl: TrimmedNonEmptyString.check(Schema.isMaxLength(16_384)),
+  /** The address the browser was sent to after approving, or empty to verify local completion. */
+  callbackUrl: Schema.String.check(Schema.isMaxLength(16_384)),
 });
 export type ProviderMcpSignInCompleteInput = typeof ProviderMcpSignInCompleteInput.Type;
 
