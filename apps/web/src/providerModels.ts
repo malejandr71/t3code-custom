@@ -22,6 +22,7 @@ const RUNTIME_MODEL_CATALOG_DRIVERS: ReadonlySet<string> = new Set([
   "pi",
   "acpRegistry",
   "zcode",
+  "chatgptWeb",
   "googleGemini",
   "googleFlow",
 ]);
@@ -40,6 +41,7 @@ export function isRuntimeModelDefaultAlias(
     (provider === "antigravity" ||
       provider === "acpRegistry" ||
       provider === "zcode" ||
+      provider === "chatgptWeb" ||
       provider === "googleGemini" ||
       provider === "googleFlow") &&
     model === DEFAULT_MODEL_BY_PROVIDER[provider]

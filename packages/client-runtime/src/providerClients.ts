@@ -1,10 +1,12 @@
 import {
   AntigravitySettings,
+  ChatGptWebSettings,
   ClaudeSettings,
   CodexSettings,
   isProviderDriverKind,
   ProviderDriverKind,
 } from "@t3tools/contracts";
+import { mFallback, msg } from "gt-i18n";
 import {
   acpRegistryClient,
   googleFlowClient,
@@ -39,6 +41,12 @@ export const providerClients = makeProviderClientRegistry([
     modelFamilies: ["GPT-", "GPT "],
     acpRegistryAgentIds: ["codex-acp"],
     settingsSchema: CodexSettings,
+  },
+  {
+    driverKind: ProviderDriverKind.make("chatgptWeb"),
+    label: mFallback(msg("ChatGPT Web")),
+    modelFamilies: ["GPT-"],
+    settingsSchema: ChatGptWebSettings,
   },
   {
     driverKind: ProviderDriverKind.make("claudeAgent"),

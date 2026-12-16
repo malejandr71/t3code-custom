@@ -27,6 +27,7 @@ const CUSTOM_MODEL_PLACEHOLDER_BY_KIND: Partial<Record<ProviderDriverKind, strin
   [ProviderDriverKind.make("opencode")]: "openai/gpt-5",
   [ProviderDriverKind.make("opencode2")]: "opencode/big-pickle",
   [ProviderDriverKind.make("zcode")]: "account:zai-individual-coding-plan\\GLM-5.4",
+  [ProviderDriverKind.make("chatgptWeb")]: "chatgpt-web/gpt-6.2-sol",
   [ProviderDriverKind.make("googleGemini")]: "gemini-4-neon",
   [ProviderDriverKind.make("googleFlow")]: "gemini-omni-1.2-flash",
   [ProviderDriverKind.make("pi")]: "anthropic/claude-sonnet-5",

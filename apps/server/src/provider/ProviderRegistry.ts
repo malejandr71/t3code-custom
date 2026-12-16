@@ -907,6 +907,7 @@ export const layer = Layer.effect(
             !instance.enabled ||
             instance.driverKind === "acpRegistry" ||
             instance.driverKind === "zcode" ||
+            instance.driverKind === "chatgptWeb" ||
             instance.driverKind === "googleGemini" ||
             instance.driverKind === "googleFlow" ||
             !(yield* isCurrentInstance(instance))

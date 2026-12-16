@@ -66,6 +66,15 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       ],
     },
   ],
+  // Web models have no service tiers; the bridge maps Codex effort to the browser selector.
+  [ProviderDriverKind.make("chatgptWeb")]: [
+    {
+      id: "reasoningEffort",
+      label: msg("Reasoning", { $context: "model option name" }),
+      type: "select",
+      choices: EFFORT_CHOICES,
+    },
+  ],
   [ProviderDriverKind.make("claudeAgent")]: [
     {
       id: "effort",

@@ -1,5 +1,6 @@
 import {
   AntigravitySettings,
+  ChatGptWebSettings,
   ClaudeSettings,
   CloudSpeechCredentials,
   CodexSettings,
@@ -39,6 +40,7 @@ export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 
 const providerSecretFields = new Map([
   ["codex", secretSettingsFields(CodexSettings)],
+  ["chatgptWeb", secretSettingsFields(ChatGptWebSettings)],
   ["claudeAgent", secretSettingsFields(ClaudeSettings)],
   ["antigravity", secretSettingsFields(AntigravitySettings)],
   ...[

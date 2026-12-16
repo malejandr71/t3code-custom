@@ -782,6 +782,65 @@ export const CodexSettings = makeProviderSettingsSchema(
 );
 export type CodexSettings = typeof CodexSettings.Type;
 
+/**
+ * ChatGPT Web models served by a local codex-chatgpt-web bridge (https://github.com/miuuyy/codex-chatgpt-web).
+ * The bridge routes Codex's Responses API to a signed-in ChatGPT Web session; full mode reaches local
+ * tools through the ChatGPT connector + OpenAI tunnel. `homePath` is the dedicated CODEX_HOME that
+ * `codex-chatgpt-web setup --full` wrote the bridge route into (default ~/.codex-chatgpt-web/codex-home).
+ */
+export const ChatGptWebSettings = makeProviderSettingsSchema(
+  {
+    enabled: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(true)),
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
+    binaryPath: makeBinaryPathSetting("codex").pipe(
+      Schema.annotateKey({
+        title: "Binary path",
+        description:
+          "Path to the Codex binary used by this instance. A bare name uses T3's managed Codex runtime.",
+        providerSettingsForm: { placeholder: "codex", clearWhenEmpty: "omit" },
+      }),
+    ),
+    homePath: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "CODEX_HOME path",
+        description:
+          "Dedicated Codex home whose config.toml routes to the ChatGPT Web bridge. Leave blank for ~/.codex-chatgpt-web/codex-home.",
+        providerSettingsForm: {
+          placeholder: "~/.codex-chatgpt-web/codex-home",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    bridgePort: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Bridge port",
+        description:
+          "Loopback port of the local codex-chatgpt-web Responses bridge. Leave blank for 17841.",
+        providerSettingsForm: { placeholder: "17841", clearWhenEmpty: "omit" },
+      }),
+    ),
+    launchArgs: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Launch arguments",
+        description: "Additional CLI arguments passed to codex app-server on session start.",
+      }),
+    ),
+    customModels: Schema.Array(CustomModelSetting).pipe(
+      Schema.withDecodingDefault(Effect.succeed([])),
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
+  },
+  {
+    order: ["binaryPath", "homePath", "bridgePort", "launchArgs"],
+  },
+);
+export type ChatGptWebSettings = typeof ChatGptWebSettings.Type;
+
 const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
 
 export const IDLE_COMPACTION_MODES = [

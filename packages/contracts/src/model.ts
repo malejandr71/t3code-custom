@@ -128,6 +128,7 @@ const MUSE_DRIVER_KIND = ProviderDriverKind.make("muse");
 const PI_DRIVER_KIND = ProviderDriverKind.make("pi");
 const ACP_REGISTRY_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 const ZCODE_DRIVER_KIND = ProviderDriverKind.make("zcode");
+const CHATGPT_WEB_DRIVER_KIND = ProviderDriverKind.make("chatgptWeb");
 const GOOGLE_GEMINI_DRIVER_KIND = ProviderDriverKind.make("googleGemini");
 const GOOGLE_FLOW_DRIVER_KIND = ProviderDriverKind.make("googleFlow");
 const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
@@ -161,6 +162,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [MUSE_DRIVER_KIND]: MUSE_DEFAULT_MODEL,
   [ACP_REGISTRY_DRIVER_KIND]: "default",
   [ZCODE_DRIVER_KIND]: "default",
+  [CHATGPT_WEB_DRIVER_KIND]: "chatgpt-web/gpt-6.2-sol",
   [GOOGLE_GEMINI_DRIVER_KIND]: "gemini-4-neon",
   [GOOGLE_FLOW_DRIVER_KIND]: "gemini-omni-1.2-flash",
   // "default" defers to the user's own Pi settings.json model selection.
@@ -180,6 +182,7 @@ export const DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER: Partial<
   [OPENCODE_DRIVER_KIND]: "opencode/big-pickle",
   [OPENCODE_2_DRIVER_KIND]: "opencode/big-pickle",
   [ZCODE_DRIVER_KIND]: "default",
+  [CHATGPT_WEB_DRIVER_KIND]: "chatgpt-web/gpt-6.2-sol-instant",
   [GOOGLE_GEMINI_DRIVER_KIND]: "gemini-4-neon",
 };
 
@@ -223,6 +226,7 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
   [PI_DRIVER_KIND]: "Pi",
   [OPENCODE_DRIVER_KIND]: "OpenCode",
   [OPENCODE_2_DRIVER_KIND]: "OpenCode 2",
+  [CHATGPT_WEB_DRIVER_KIND]: "ChatGPT Web",
   [GOOGLE_GEMINI_DRIVER_KIND]: "Google Gemini Web",
   [GOOGLE_FLOW_DRIVER_KIND]: "Google Flow",
 };
