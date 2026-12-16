@@ -5,6 +5,7 @@ import {
   deriveProviderInstanceEntries,
   getDefaultProviderInstanceModel,
   isProviderInstancePickerReady,
+  isProviderInstancePickerVisible,
   resolveDefaultProviderModelSelection,
   resolveProviderInstanceInitials,
   resolveSelectableProviderInstance,
@@ -374,5 +375,25 @@ describe("resolveProviderInstanceInitials", () => {
       "BO",
       "BA",
     ]);
+  });
+
+  it("keeps an unconfigured default chatgptWeb instance enabled and visible in the picker", () => {
+    const chatgptWeb = ProviderDriverKind.make("chatgptWeb");
+    const derived = deriveProviderInstanceEntries([
+      provider({
+        provider: chatgptWeb,
+        instanceId: "chatgptWeb",
+        displayName: "ChatGPT Web",
+        models: [model("chatgpt-web/gpt-6.2-sol", false, true)],
+      }),
+    ]);
+    const [applied] = applyProviderInstanceSettings(
+      derived,
+      { providerInstances: {}, projectSettingsOverrides: {} },
+      null,
+    );
+    expect(applied?.enabled).toBe(true);
+    expect(applied && isProviderInstancePickerVisible(applied)).toBe(true);
+    expect(applied && isProviderInstancePickerReady(applied)).toBe(true);
   });
 });

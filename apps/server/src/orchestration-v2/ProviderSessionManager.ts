@@ -1,4 +1,7 @@
+import * as os from "node:os";
+import * as path from "node:path";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { enrichPromptWithActivePlugins } from "../plugins/PluginService.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -3050,8 +3053,30 @@ export const layerWithOptions = (
           startTurn: (input) =>
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
-                Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.andThen(
+                  Effect.all({
+                    agentFeedback: agentFeedbackMode,
+                    enrichedText: Effect.promise(() =>
+                      enrichPromptWithActivePlugins(
+                        process.env.T3CODE_HOME || path.join(os.homedir(), ".t3"),
+                        input.message.text,
+                      ),
+                    ).pipe(Effect.orElseSucceed(() => input.message.text)),
+                  }),
+                ),
+                Effect.flatMap(({ agentFeedback, enrichedText }) => {
+                  const addedPrefixLength = enrichedText.length - input.message.text.length;
+                  const nextInput =
+                    addedPrefixLength > 0
+                      ? {
+                          ...input,
+                          agentFeedback,
+                          message: { ...input.message, text: enrichedText },
+                          inlineContextLength: (input.inlineContextLength ?? 0) + addedPrefixLength,
+                        }
+                      : { ...input, agentFeedback };
+                  return runtime.startTurn(nextInput);
+                }),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),

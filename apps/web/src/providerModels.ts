@@ -17,10 +17,15 @@ const DEFAULT_DRIVER_KIND = ProviderDriverKind.make("codex");
 const RUNTIME_MODEL_CATALOG_DRIVERS: ReadonlySet<string> = new Set([
   "codex",
   "opencode",
+  "opencode2",
   "antigravity",
   "cursor",
   "pi",
   "acpRegistry",
+  "zcode",
+  "chatgptWeb",
+  "googleGemini",
+  "googleFlow",
 ]);
 
 // These drivers discover models at runtime, so a refresh can briefly omit a model the user chose.
@@ -34,7 +39,12 @@ export function isRuntimeModelDefaultAlias(
   model: string | null | undefined,
 ): boolean {
   return (
-    (provider === "antigravity" || provider === "acpRegistry") &&
+    (provider === "antigravity" ||
+      provider === "acpRegistry" ||
+      provider === "zcode" ||
+      provider === "chatgptWeb" ||
+      provider === "googleGemini" ||
+      provider === "googleFlow") &&
     model === DEFAULT_MODEL_BY_PROVIDER[provider]
   );
 }

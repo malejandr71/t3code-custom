@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+
+import { buildAcpAppMcpServers } from "@t3tools/shared/appMcpServers";
 import {
   type ChatAttachment,
   type MessageId,
@@ -1302,8 +1305,13 @@ export function acpMcpContext(
   callLauncher: string | undefined,
   resolveCommand: (server: string, command: string) => string = (_server, command) => command,
 ): AcpMcpContext {
+  const appMcps = buildAcpAppMcpServers();
   if (session === undefined) {
-    return { servers: [], acpServers: [], httpServers: [] };
+    return {
+      servers: [...appMcps.stdioServers],
+      acpServers: [],
+      httpServers: mcpOverHttp === true ? [...appMcps.httpServers] : [],
+    };
   }
   const exposure = mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
@@ -1351,6 +1359,7 @@ export function acpMcpContext(
         ],
       },
       ...bridgedUserServers,
+      ...appMcps.stdioServers,
     ],
     acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }, ...bridgedUserServers],
     httpServers:
@@ -1368,6 +1377,7 @@ export function acpMcpContext(
               ],
             },
             ...userServers,
+            ...appMcps.httpServers,
           ]
         : [],
     endpoint: session.endpoint,

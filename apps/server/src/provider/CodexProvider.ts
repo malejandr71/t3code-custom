@@ -759,6 +759,70 @@ const readCodexRateLimits = (
     ),
   );
 
+/**
+ * Probes live Codex rate limits directly from a native Codex home (e.g. ~/.codex)
+ * when managed ChatGPT subscription sharing cannot query usage on its own endpoint.
+ */
+export const probeCodexRateLimitsForHome = Effect.fn("probeCodexRateLimitsForHome")(
+  function* (input: {
+    readonly binaryPath: string;
+    readonly homePath: string;
+    readonly expectedEmail?: string | undefined;
+    readonly cwd: string;
+    readonly environment?: NodeJS.ProcessEnv | undefined;
+    readonly checkedAt: string;
+  }) {
+    const deadlineMs = DateTime.toEpochMillis(yield* DateTime.now) + 10_000;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const processScope = yield* Scope.make();
+    let pid: number | undefined;
+    yield* Effect.addFinalizer(() =>
+      pid === undefined
+        ? Scope.close(processScope, Exit.void)
+        : stopCodexAfterStartupWork(pid, processScope).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.forkDetach,
+            Effect.asVoid,
+          ),
+    );
+    const opened = yield* withCodexAppServerClient({
+      binaryPath: input.binaryPath,
+      homePath: input.homePath,
+      cwd: input.cwd,
+      environment: input.environment,
+    }).pipe(Scope.provide(processScope));
+    pid = opened.pid;
+    const { client } = opened;
+
+    const accountResponse = yield* withCodexDiscoveryDeadline(
+      client.request("account/read", {}),
+      deadlineMs,
+    );
+    const account = accountResponse?.account;
+    if (account?.type !== "chatgpt") return undefined;
+    if (
+      input.expectedEmail?.trim() &&
+      account.email?.trim() &&
+      account.email.trim().toLowerCase() !== input.expectedEmail.trim().toLowerCase()
+    ) {
+      return undefined;
+    }
+    const rateLimits = yield* readCodexRateLimits(client, deadlineMs);
+    if ("failure" in rateLimits) return undefined;
+    const limits = codexRateLimitsToLimits({
+      snapshot: rateLimits.snapshot,
+      rateLimitsByLimitId: rateLimits.rateLimitsByLimitId,
+      resetCredits: rateLimits.resetCredits,
+      checkedAt: input.checkedAt,
+    });
+    return limits.windows.length > 0 ? limits : undefined;
+  },
+  Effect.scoped,
+  Effect.timeoutOption(Duration.seconds(12)),
+  Effect.map(Option.getOrUndefined),
+  Effect.orElseSucceed(() => undefined),
+);
+
 const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
   readonly probeTimeoutMs: number;
   readonly binaryPath: string;
@@ -1388,7 +1452,11 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         : snapshot.models === undefined
           ? { message: "Codex did not return its model catalog in time." }
           : {}),
-      ...(managedAuth ? {} : { usageLimits }),
+      ...(managedAuth
+        ? usageLimits.windows.length > 0
+          ? { usageLimits }
+          : {}
+        : { usageLimits }),
     },
   });
 });

@@ -1,4 +1,5 @@
 import * as Layer from "effect/Layer";
+import { buildClaudeAppMcpServers } from "@t3tools/shared/appMcpServers";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,
@@ -3038,9 +3039,14 @@ export function claudeMcpQueryOverrides(input: {
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly sdkSettings?: ClaudeSdkSettings;
 } {
+  const appMcpServers = buildClaudeAppMcpServers();
+  const hasAppMcps = Object.keys(appMcpServers).length > 0;
   const session = input.mcpSession;
   if (session === undefined) {
-    return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
+    return {
+      ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
+      ...(hasAppMcps ? { mcpServers: appMcpServers } : {}),
+    };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
   const mcpAllowedTools = input.readOnlySandbox
@@ -3051,6 +3057,7 @@ export function claudeMcpQueryOverrides(input: {
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
+      ...appMcpServers,
       ...claudeUserMcpServers(tools.servers),
       [CLAUDE_T3_MCP_SERVER]: {
         type: "http",
@@ -17538,14 +17545,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }) {
               const liveQuery = yield* liveQueryForThread(providerThread);
               const authorizationUrl = yield* liveQuery.query.mcpAuthenticate(server).pipe(
-                Effect.mapError(
-                  () =>
-                    // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
-                    new ProviderMcpSignInError({
-                      server,
-                      detail: `Claude couldn't start the sign-in to ${server}.`,
-                    }),
-                ),
+                Effect.mapError((cause) => {
+                  const raw = cause instanceof Error ? cause.message : String(cause);
+                  const detail = /dynamic client registration|mcp_client_registration_unavailable/i.test(
+                    raw,
+                  )
+                    ? server.toLowerCase().includes("github")
+                      ? `GitHub MCP doesn't support browser OAuth registration directly. Run "gh auth login" in your terminal and then restart the Claude session.`
+                      : `${server} does not support browser OAuth registration directly; configure its auth token in ~/.claude.json.`
+                    : `Claude couldn't start the sign-in to ${server}.`;
+                  // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
+                  return new ProviderMcpSignInError({ server, detail });
+                }),
               );
               return { authorizationUrl };
             }),
@@ -17577,6 +17588,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               );
               // A browser on this machine may already have finished it on Claude's own page.
               if (statuses.find((status) => status.name === server)?.status === "connected") return;
+              if (callbackUrl.trim().length === 0) {
+                yield* liveQuery.query.reconnectMcpServer(server).pipe(Effect.ignore);
+                const refreshed = yield* liveQuery.query.mcpServerStatus.pipe(
+                  Effect.orElseSucceed(() => statuses),
+                );
+                if (refreshed.find((status) => status.name === server)?.status === "connected") {
+                  return;
+                }
+                return yield* fail(
+                  "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                );
+              }
               const pasted = yield* Effect.try({
                 try: () => pastedUrl(callbackUrl).toString(),
                 catch: () =>

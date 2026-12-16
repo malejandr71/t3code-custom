@@ -34,6 +34,7 @@ import {
 import {
   checkCodexProviderStatus,
   makePendingCodexProvider,
+  probeCodexRateLimitsForHome,
   probeCodexSkillsForCwd,
 } from "../CodexProvider.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
@@ -236,10 +237,29 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
               operation: "models",
               detail: "The ChatGPT connection changed while checking Codex. Retry.",
             });
-          const models = yield* chatGptModels(credentials.accessToken, draft.models).pipe(
-            Effect.provideService(HttpClient.HttpClient, http),
+          const [models, liveLimits] = yield* Effect.all(
+            [
+              chatGptModels(credentials.accessToken, draft.models).pipe(
+                Effect.provideService(HttpClient.HttpClient, http),
+              ),
+              draft.usageLimits && draft.usageLimits.windows.length > 0
+                ? Effect.succeed(draft.usageLimits)
+                : probeCodexRateLimitsForHome({
+                    binaryPath: effective.config.binaryPath ?? executable.value.executablePath,
+                    homePath: runtime.homeLayout.sharedHomePath,
+                    expectedEmail: managedAuth.email,
+                    cwd: process.cwd(),
+                    environment: effective.environment,
+                    checkedAt: base.checkedAt,
+                  }),
+            ],
+            { concurrency: "unbounded" },
           );
-          return { ...draft, models };
+          return {
+            ...draft,
+            models,
+            ...(liveLimits ? { usageLimits: liveLimits } : {}),
+          };
         }),
       ),
       Effect.map((draft) =>
@@ -247,7 +267,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           ...draft,
           auth: managedAuth,
           version: draft.version ?? executable.value.version,
-          usageLimits,
+          usageLimits:
+            draft.usageLimits && draft.usageLimits.windows.length > 0
+              ? draft.usageLimits
+              : usageLimits,
           models: draft.models.map((model) => ({
             ...model,
             ...(model.capabilities

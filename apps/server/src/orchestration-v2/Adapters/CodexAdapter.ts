@@ -5,6 +5,7 @@ import {
   type CodexSteerUpdate,
 } from "./CodexSteerReceipts.ts";
 import { pipe } from "effect/Function";
+import { buildCodexAppMcpConfigEntries } from "@t3tools/shared/appMcpServers";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
@@ -973,6 +974,10 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly models?: ReadonlyArray<ServerProviderModel>;
+    readonly harnessName?: string | undefined;
+    readonly extraAdditionalContext?:
+      | Readonly<Record<string, CodexSchema.V2TurnStartParams__AdditionalContextEntry>>
+      | undefined;
     readonly hasT3Mcp?: boolean;
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
@@ -1015,6 +1020,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
       input.hasT3Mcp === true
         ? buildCodexAdditionalContext(
             {
+              harness: input.harnessName,
               model: input.modelSelection.model,
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
@@ -1033,12 +1039,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const extraContext = input.extraAdditionalContext;
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      extraContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...extraContext, ...t3Context, ...workspaceContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -1876,6 +1884,7 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...buildCodexAppMcpConfigEntries(),
       ...(!input.backgroundCompaction
         ? {}
         : input.lateBackgroundCompaction && input.mcpServerNames?.defaultCompactLimit === true
@@ -2288,7 +2297,14 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     Pick<CodexAdapterOptions, "viewedIdlePolicy">,
   hooks: Pick<
     CodexAdapterOptions,
-    "onUsageLimits" | "usageLogin" | "resolveRuntime" | "compatibility" | "models"
+    | "onUsageLimits"
+    | "usageLogin"
+    | "resolveRuntime"
+    | "compatibility"
+    | "models"
+    | "harnessName"
+    | "extraAdditionalContext"
+    | "environmentOverride"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2321,15 +2337,17 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
   } satisfies CodexSettings;
 
+  const { environmentOverride, ...adapterHooks } = hooks;
   const mergedEnvironment = yield* mergeProviderInstanceEnvironment(environment, hostEnvironment);
   return yield* makeCodexAdapter({
     instanceId,
     settings,
     // Managed setup runs its private runtime, so only an existing Codex looks on the vendor PATH.
     environment:
-      config.setupMode === "managed"
+      environmentOverride ??
+      (config.setupMode === "managed"
         ? mergedEnvironment
-        : yield* withVendorCliInstallPath(mergedEnvironment),
+        : yield* withVendorCliInstallPath(mergedEnvironment)),
     clientFactory,
     digest,
     fileSystem,
@@ -2338,7 +2356,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     sampleUsage: yield* CodexSampleUsage.CodexSampleUsage,
     continuationRequests,
     watchCommandStops: portDiscovery.watchAgentCommandStops,
-    ...hooks,
+    ...adapterHooks,
     ...(viewedIdlePolicy ? { viewedIdlePolicy } : {}),
   });
 }, Effect.provide(CodexSampleUsage.layer));
@@ -2349,6 +2367,11 @@ export interface CodexAdapterOptions {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly environmentOverride?: NodeJS.ProcessEnv | undefined;
+  readonly harnessName?: string | undefined;
+  readonly extraAdditionalContext?:
+    | Readonly<Record<string, CodexSchema.V2TurnStartParams__AdditionalContextEntry>>
+    | undefined;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   readonly usageLogin?: () => { readonly account: string };
@@ -9068,6 +9091,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               codexInput,
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
+              harnessName: adapterOptions.harnessName,
+              extraAdditionalContext: adapterOptions.extraAdditionalContext,
               hasT3Mcp: mcpSession !== undefined,
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
@@ -10892,6 +10917,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               // A browser on this machine may already have opened Codex's callback page.
               let delivered = true;
               if (!(yield* Deferred.isDone(signIn.succeeded))) {
+                if (callbackUrl.trim().length === 0) {
+                  return yield* fail(
+                    "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                  );
+                }
                 const callback = yield* Effect.try({
                   try: () => oauthCallbackUrl(callbackUrl, signIn.redirectUri, signIn.state),
                   catch: () =>

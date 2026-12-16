@@ -35,11 +35,12 @@ export const chatGptModels = Effect.fn("chatGptModels")(function* (
   nativeModels: ReadonlyArray<ServerProviderModel>,
 ) {
   const http = yield* HttpClient.HttpClient;
-  const response = yield* http.execute(
-    HttpClientRequest.get("https://api.openai.com/v1/models").pipe(
-      HttpClientRequest.bearerToken(accessToken),
-    ),
+  const request = HttpClientRequest.get("https://api.openai.com/v1/models").pipe(
+    HttpClientRequest.bearerToken(accessToken),
   );
+  const response = yield* http
+    .execute(request)
+    .pipe(Effect.catch(() => Effect.sleep("500 millis").pipe(Effect.andThen(http.execute(request)))));
   if (response.status !== 200) return yield* new ChatGptCatalogError({ status: response.status });
   const catalog = yield* response.json.pipe(Effect.flatMap(Schema.decodeUnknownEffect(Catalog)));
   return catalog.models

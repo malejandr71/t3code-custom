@@ -12,6 +12,7 @@ import {
   ClientSettingsSchema,
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
+  isUnconfiguredDefaultInstanceEnabled,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
@@ -208,6 +209,14 @@ describe("provider enabled defaults", () => {
     expect(
       resolveProviderInstanceEnabled({ driver: codex, enabled: false, config: { enabled: true } }),
     ).toBe(false);
+    expect(isUnconfiguredDefaultInstanceEnabled(ProviderInstanceId.make("chatgptWeb"))).toBe(true);
+    expect(
+      resolveProjectProviderInstanceEnabled(
+        { providerInstances: {}, projectSettingsOverrides: {} },
+        null,
+        ProviderInstanceId.make("chatgptWeb"),
+      ),
+    ).toBe(true);
   });
 });
 

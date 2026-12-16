@@ -54,7 +54,6 @@ export function McpSignInAction({
   const turnedOff = settings != null && isAgentMcpServerOff(settings, server);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings);
   if (!allowed) return null;
-
   return (
     <>
       {signedIn ? (

@@ -1,18 +1,25 @@
 import {
   AntigravitySettings,
+  ChatGptWebSettings,
   ClaudeSettings,
   CodexSettings,
   isProviderDriverKind,
   ProviderDriverKind,
 } from "@t3tools/contracts";
-import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
+import { mSource, msg } from "gt-i18n";
+import {
+  acpRegistryClient,
+  googleFlowClient,
+  googleGeminiClient,
+  zcodeClient,
+} from "@t3tools/provider-acp-registry/client";
 import { makeProviderClientRegistry, type ProviderIcon } from "@t3tools/provider-core/client";
 import { modelShortName } from "@t3tools/provider-core/modelShortName";
 import { cursorClient } from "@t3tools/provider-cursor/client";
 import { fxClient } from "@t3tools/provider-fx/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
-import { openCodeClient } from "@t3tools/provider-opencode/client";
+import { openCode2Client, openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
 
 // OpenRouter's Ink and Cloud glyphs from https://openrouter.ai/brand.
@@ -56,6 +63,14 @@ export const providerClients = makeProviderClientRegistry([
     settingsSchema: CodexSettings,
   },
   {
+    driverKind: ProviderDriverKind.make("chatgptWeb"),
+    label: mSource(msg`ChatGPT Web`),
+    featured: true,
+    badgeLabel: mSource(msg`Web`),
+    modelFamilies: ["GPT-"],
+    settingsSchema: ChatGptWebSettings,
+  },
+  {
     driverKind: ProviderDriverKind.make("claudeAgent"),
     label: "Claude",
     modelFamilies: ["Claude "],
@@ -65,6 +80,10 @@ export const providerClients = makeProviderClientRegistry([
   cursorClient,
   fxClient,
   openCodeClient,
+  openCode2Client,
+  zcodeClient,
+  googleGeminiClient,
+  googleFlowClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",

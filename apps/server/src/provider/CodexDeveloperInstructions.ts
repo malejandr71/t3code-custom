@@ -33,6 +33,7 @@ const toolInstructions = (tools: T3CodeToolAvailability): string =>
     .join("\n\n");
 
 export interface CodexRuntimeInfo {
+  readonly harness?: string | undefined;
   readonly agentFeedback?: AgentFeedbackMode;
   readonly model: string;
   readonly modelName?: string | undefined;
@@ -59,7 +60,10 @@ export function buildCodexAdditionalContext(
     ),
     t3_code_runtime: {
       kind: "application",
-      value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
+      value: buildRuntimeInstructions({
+        ...runtime,
+        harness: runtime.harness ?? "Codex",
+      }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
   };
