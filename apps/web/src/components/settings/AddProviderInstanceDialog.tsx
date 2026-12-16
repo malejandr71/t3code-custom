@@ -200,10 +200,11 @@ export function AddProviderInstanceDialog({
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
 
-  // Reserve Codex/Claude default ids because they run before configuration; other unconfigured slots are
-  // available.
+  // Reserve Codex/ChatGPT Web/Claude default ids because they run before configuration; other unconfigured
+  // slots are available.
   const existingIds = new Set([
     "codex",
+    "chatgptWeb",
     "claudeAgent",
     ...Object.keys(settings.providerInstances ?? {}),
   ]);

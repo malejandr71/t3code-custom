@@ -15,6 +15,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   idleCompactionPatch,
+  isUnconfiguredDefaultInstanceEnabled,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
@@ -364,6 +365,14 @@ describe("provider enabled defaults", () => {
     expect(
       resolveProviderInstanceEnabled({ driver: codex, enabled: false, config: { enabled: true } }),
     ).toBe(false);
+    expect(isUnconfiguredDefaultInstanceEnabled(ProviderInstanceId.make("chatgptWeb"))).toBe(true);
+    expect(
+      resolveProjectProviderInstanceEnabled(
+        { providerInstances: {}, projectSettingsOverrides: {} },
+        null,
+        ProviderInstanceId.make("chatgptWeb"),
+      ),
+    ).toBe(true);
   });
 });
 

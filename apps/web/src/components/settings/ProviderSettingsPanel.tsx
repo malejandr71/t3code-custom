@@ -775,6 +775,7 @@ export function EnvironmentProviderSettings({
     if (
       hasDefaultSlot &&
       (driver === "codex" ||
+        driver === "chatgptWeb" ||
         driver === "claudeAgent" ||
         isDirty ||
         resolveProviderInstanceEnabled(explicitInstance ?? { driver }) ||
