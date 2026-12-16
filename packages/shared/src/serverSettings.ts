@@ -63,6 +63,7 @@ export function isModelSelectionProviderEnabled(
 
 const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "codex",
+  "chatgptWeb",
   "claudeAgent",
   "cursor",
   "grok",

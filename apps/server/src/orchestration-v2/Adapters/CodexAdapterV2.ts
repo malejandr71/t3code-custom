@@ -918,6 +918,10 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
+    readonly harnessName?: string | undefined;
+    readonly extraAdditionalContext?:
+      | Readonly<Record<string, CodexSchema.V2TurnStartParams__AdditionalContextEntry>>
+      | undefined;
     readonly hasT3Mcp?: boolean;
     readonly agentFeedback?: AgentFeedbackMode;
     readonly browserToolsAvailable?: boolean;
@@ -977,6 +981,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       input.hasT3Mcp === true
         ? buildCodexAdditionalContext(
             {
+              harness: input.harnessName,
               model: input.modelSelection.model,
               reasoningEffort: effort ?? undefined,
               agentFeedback: input.agentFeedback ?? "off",
@@ -993,12 +998,14 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       workspaceInstructions === ""
         ? undefined
         : { t3_code_workspace: { kind: "application" as const, value: workspaceInstructions } };
+    const extraContext = input.extraAdditionalContext;
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      extraContext === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : { ...extraContext, ...t3Context, ...workspaceContext, ...appContext };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -2050,7 +2057,13 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models"
+    | "onUsageLimits"
+    | "resolveRuntime"
+    | "compatibility"
+    | "models"
+    | "harnessName"
+    | "extraAdditionalContext"
+    | "environmentOverride"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2083,10 +2096,12 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     launchArgs: codexHomeLaunchArgs(yield* Path.Path, homeLayout, config.launchArgs),
   } satisfies CodexSettings;
 
+  const { environmentOverride, ...adapterHooks } = hooks;
   return yield* makeCodexAdapterV2({
     instanceId,
     settings,
-    environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    environment:
+      environmentOverride ?? (yield* mergeProviderInstanceEnvironment(environment, hostEnvironment)),
     clientFactory,
     digest,
     fileSystem,
@@ -2094,7 +2109,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     serverConfig,
     continuationRequests,
     watchCommandStops: portDiscovery.watchAgentCommandStops,
-    ...hooks,
+    ...adapterHooks,
   });
 });
 
@@ -2102,6 +2117,11 @@ export interface CodexAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly environmentOverride?: NodeJS.ProcessEnv | undefined;
+  readonly harnessName?: string | undefined;
+  readonly extraAdditionalContext?:
+    | Readonly<Record<string, CodexSchema.V2TurnStartParams__AdditionalContextEntry>>
+    | undefined;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   /** The provider's published models, read per turn for catalog defaults. */
@@ -8101,6 +8121,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               codexInput,
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
+              harnessName: adapterOptions.harnessName,
+              extraAdditionalContext: adapterOptions.extraAdditionalContext,
               hasT3Mcp: mcpSession !== undefined,
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,

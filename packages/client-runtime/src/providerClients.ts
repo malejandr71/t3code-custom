@@ -45,6 +45,8 @@ export const providerClients = makeProviderClientRegistry([
   {
     driverKind: ProviderDriverKind.make("chatgptWeb"),
     label: mFallback(msg("ChatGPT Web")),
+    featured: true,
+    badgeLabel: mFallback(msg("Web")),
     modelFamilies: ["GPT-"],
     settingsSchema: ChatGptWebSettings,
   },
