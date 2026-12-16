@@ -78,25 +78,37 @@ release_info_for_tag() {
   ' || echo "{}"
 }
 
+current_base_commit() {
+  "$GIT" rev-parse --verify --quiet "refs/tags/base-upstream^{commit}" 2>/dev/null \
+    || "$GIT" merge-base "$FORK_BRANCH" upstream/main 2>/dev/null \
+    || true
+}
+
 current_base_tag() {
-  "$GIT" tag --points-at "$("$GIT" merge-base "$FORK_BRANCH" upstream/main 2>/dev/null || echo HEAD)" 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true
+  local base_sha
+  base_sha="$(current_base_commit)"
+  if [[ -z "$base_sha" ]]; then
+    return 0
+  fi
+  "$GIT" tag --points-at "$base_sha" 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true
 }
 
 if [[ "$MODE" == "check" ]]; then
   echo "Fetching upstream metadata..."
-  "$GIT" fetch upstream main --no-tags --quiet || true
+  "$GIT" -c http.version=HTTP/1.1 fetch --depth=1 upstream main --no-tags --quiet || true
   INFO="$(latest_release_info)"
   LATEST_TAG="$(echo "$INFO" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).tag)')"
+  CUR_BASE="$(current_base_commit)"
   CUR_TAG="$(current_base_tag)"
-  CUR_CUSTOM_COUNT="$("$GIT" rev-list --count "${CUR_TAG:-base-v0.1.13}..${FORK_BRANCH}" 2>/dev/null || echo "?")"
+  CUR_CUSTOM_COUNT="$("$GIT" rev-list --count "${CUR_BASE:-base-upstream}..${FORK_BRANCH}" 2>/dev/null || echo "?")"
   echo "Fork branch:     $FORK_BRANCH ($CUR_CUSTOM_COUNT custom commits)"
-  echo "Current base:    ${CUR_TAG:-v0.1.13}"
+  echo "Current base:    ${CUR_TAG:-${CUR_BASE:0:9}}"
   echo "Latest release:  ${LATEST_TAG:-unknown}"
   echo "Upstream main:   $("$GIT" log -n 1 --oneline upstream/main 2>/dev/null || echo unknown)"
-  if [[ -n "$LATEST_TAG" && "$LATEST_TAG" != "${CUR_TAG:-v0.1.13}" ]]; then
+  if [[ -n "$LATEST_TAG" && "$LATEST_TAG" != "$CUR_TAG" ]]; then
     echo "-> New release available! Run 't3code-update' to update and reapply all custom patches."
   else
-    echo "-> You are already on the latest stable release (${LATEST_TAG:-v0.1.13})."
+    echo "-> You are already on the latest stable release (${LATEST_TAG:-${CUR_BASE:0:9}})."
   fi
   exit 0
 fi
@@ -134,7 +146,7 @@ elif [[ "$MODE" != "rebuild" ]]; then
     fi
     if ! "$GIT" rev-parse --verify --quiet "refs/tags/${TARGET_TAG}^{commit}" >/dev/null; then
       echo "==> Fetching tag $TARGET_TAG from upstream..."
-      "$GIT" fetch upstream --no-tags --shallow-since="2026-11-20" "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+      "$GIT" -c http.version=HTTP/1.1 fetch --depth=1 upstream --no-tags "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
     fi
     TARGET_REF="refs/tags/${TARGET_TAG}"
   elif [[ "$MODE" == "tag" ]]; then
@@ -144,7 +156,7 @@ elif [[ "$MODE" != "rebuild" ]]; then
     fi
     if ! "$GIT" rev-parse --verify --quiet "refs/tags/${TARGET_TAG}^{commit}" >/dev/null; then
       echo "==> Fetching tag $TARGET_TAG from upstream..."
-      "$GIT" fetch upstream --no-tags --shallow-since="2026-11-20" "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
+      "$GIT" -c http.version=HTTP/1.1 fetch --depth=1 upstream --no-tags "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}" --force
     fi
     TARGET_REF="refs/tags/${TARGET_TAG}"
     INFO="$(release_info_for_tag "$TARGET_TAG")"
@@ -152,7 +164,7 @@ elif [[ "$MODE" != "rebuild" ]]; then
     APPIMAGE_URL="$(echo "$INFO" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).appimageUrl || "")')"
   elif [[ "$MODE" == "main" ]]; then
     echo "==> Fetching upstream/main..."
-    "$GIT" fetch upstream main --no-tags
+    "$GIT" -c http.version=HTTP/1.1 fetch --depth=1 upstream main --no-tags
     TARGET_REF="upstream/main"
   fi
 
@@ -171,8 +183,9 @@ elif [[ "$MODE" != "rebuild" ]]; then
   fi
 
   TARGET_SHA="$("$GIT" rev-parse "${TARGET_REF}^{commit}")"
+  OLD_BASE="$(current_base_commit)"
   MERGE_BASE="$("$GIT" merge-base "$FORK_BRANCH" "$TARGET_SHA" 2>/dev/null || true)"
-  if [[ "$MERGE_BASE" == "$TARGET_SHA" ]]; then
+  if [[ "$MERGE_BASE" == "$TARGET_SHA" || "$OLD_BASE" == "$TARGET_SHA" ]]; then
     echo "==> Branch '$FORK_BRANCH' is already rebased on top of $TARGET_REF ($TARGET_SHA)."
     if [[ "$IF_NEEDED" == "1" ]]; then
       echo "==> Already up to date; nothing to rebuild."
@@ -180,7 +193,15 @@ elif [[ "$MODE" != "rebuild" ]]; then
     fi
   else
     echo "==> Rebasing '$FORK_BRANCH' onto $TARGET_REF ($TARGET_SHA)..."
-    if ! "$GIT" rebase --autostash "$TARGET_SHA"; then
+    REBASE_OK=0
+    if [[ -n "$OLD_BASE" ]] && "$GIT" merge-base --is-ancestor "$OLD_BASE" "$FORK_BRANCH" 2>/dev/null; then
+      if "$GIT" rebase --autostash --onto "$TARGET_SHA" "$OLD_BASE" "$FORK_BRANCH"; then
+        REBASE_OK=1
+      fi
+    elif "$GIT" rebase --autostash "$TARGET_SHA"; then
+      REBASE_OK=1
+    fi
+    if [[ "$REBASE_OK" != "1" ]]; then
       echo ""
       echo "!!! Rebase hit a conflict while applying your custom patches onto $TARGET_REF." >&2
       echo "Resolve the conflicted file(s), run 'git add <file>', then run:" >&2
@@ -189,6 +210,7 @@ elif [[ "$MODE" != "rebuild" ]]; then
       echo "  cd $REPO_DIR && git rebase --abort" >&2
       exit 2
     fi
+    "$GIT" tag -f "base-upstream" "$TARGET_SHA" >/dev/null 2>&1 || true
     if [[ -n "$TARGET_TAG" ]]; then
       "$GIT" tag -f "base-${TARGET_TAG}" "$TARGET_SHA" >/dev/null 2>&1 || true
     fi
@@ -198,7 +220,9 @@ fi
 LOCK_AFTER="$("$GIT" rev-parse HEAD:pnpm-lock.yaml 2>/dev/null || true)"
 if [[ "$FORCE_INSTALL_DEPS" == "1" || ( -n "$LOCK_BEFORE" && "$LOCK_BEFORE" != "$LOCK_AFTER" ) ]]; then
   echo "==> Lockfile changed; installing dependencies..."
-  ./node_modules/.bin/vp install || pnpm install
+  pnpm install --filter . --filter ./scripts --filter t3... --filter @t3tools/web... \
+    --network-concurrency 2 --fetch-timeout 300000 --config.fetch-retries=15 --prefer-offline \
+    || ./node_modules/.bin/vp install
 fi
 
 echo "==> Building @t3tools/web..."
@@ -223,8 +247,9 @@ mv -f "${APPIMAGE_LIVE}.new" "$APPIMAGE_LIVE"
 echo "==> Installed updated custom T3 Code AppImage: $APPIMAGE_LIVE"
 
 if [[ "$DO_PUSH" == "1" ]] && "$GIT" remote get-url origin >/dev/null 2>&1; then
-  echo "==> Pushing updated '$FORK_BRANCH' branch to origin..."
-  "$GIT" push origin "$FORK_BRANCH" --force-with-lease || echo "Warning: push to origin failed (check 'gh auth status')."
+  echo "==> Pushing updated '$FORK_BRANCH' branch and base-upstream tag to origin..."
+  "$GIT" -c http.version=HTTP/1.1 push origin "$FORK_BRANCH" --force-with-lease || echo "Warning: push to origin failed (check 'gh auth status')."
+  "$GIT" -c http.version=HTTP/1.1 push origin refs/tags/base-upstream --force || true
 fi
 
 echo ""
