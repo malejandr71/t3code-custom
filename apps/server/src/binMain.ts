@@ -36,6 +36,9 @@ export async function runCliCommand() {
       import("@t3tools/provider-cursor/server/worker"),
     ]);
     await runCursorSdkWorker(NodeServices.layer);
+  } else if (command === "__chatgpt-web-acp") {
+    const { runChatGptWebAcpServer } = await import("./provider/chatgptWeb/acpServer.ts");
+    await runChatGptWebAcpServer();
   } else {
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.

@@ -2,64 +2,32 @@ import * as NodeAssert from "node:assert/strict";
 
 import { describe, it } from "vite-plus/test";
 
-import { CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES } from "../CodexDeveloperInstructions.ts";
-import {
-  CHATGPT_WEB_ADDITIONAL_CONTEXT,
-  FALLBACK_CHATGPT_WEB_MODELS,
-  parseCachedWebModels,
-} from "./ChatGptWebDriver.ts";
+import { ChatGptWebDriver } from "./ChatGptWebDriver.ts";
+import { BUILTIN_CHATGPT_WEB_MODELS, modelsForCapabilities } from "../chatgptWeb/modelCatalog.ts";
 
 describe("ChatGptWebDriver", () => {
-  it("keeps additionalContext entries within Codex per-entry byte limits", () => {
-    for (const [key, entry] of Object.entries(CHATGPT_WEB_ADDITIONAL_CONTEXT)) {
-      const bytes = Buffer.byteLength(entry.value, "utf8");
-      NodeAssert.ok(
-        bytes <= CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
-        `${key} exceeded ${CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES} bytes (${bytes})`,
-      );
-    }
-    const combined = Object.values(CHATGPT_WEB_ADDITIONAL_CONTEXT)
-      .map((entry) => entry.value)
-      .join("\n");
-    NodeAssert.ok(combined.includes("request_secret"));
-    NodeAssert.ok(combined.includes("sudo"));
-    NodeAssert.ok(combined.includes("view_image"));
-    NodeAssert.ok(combined.includes("NEVER claim inability"));
+  it("exposes self-hosted metadata and default settings without external launcher fields", () => {
+    NodeAssert.equal(ChatGptWebDriver.driverKind, "chatgptWeb");
+    NodeAssert.equal(ChatGptWebDriver.metadata.displayName, "ChatGPT Web");
+    NodeAssert.equal(ChatGptWebDriver.metadata.hasDefaultInstance, true);
+    NodeAssert.equal(ChatGptWebDriver.metadata.supportsMultipleInstances, true);
+
+    const defaults = ChatGptWebDriver.defaultConfig();
+    NodeAssert.equal(defaults.enabled, true);
+    NodeAssert.equal(defaults.useTemporaryChats, false);
+    NodeAssert.equal(defaults.authMethodId, "chatgpt-browser-signin");
+    NodeAssert.equal(defaults.profileDir, "");
+    NodeAssert.equal(defaults.browserPath, "");
   });
 
-  it("provides fallback Web models with gpt-6.2-sol as default", () => {
-    NodeAssert.ok(FALLBACK_CHATGPT_WEB_MODELS.length >= 6);
-    NodeAssert.equal(
-      FALLBACK_CHATGPT_WEB_MODELS.find((model) => model.isDefault)?.slug,
-      "chatgpt-web/gpt-6.2-sol",
-    );
-  });
-
-  it("parses visible chatgpt-web/* models from models_cache.json", () => {
-    const raw = JSON.stringify({
-      models: [
-        { slug: "gpt-6.3-astra", display_name: "GPT-6.3 Astra", visibility: "list" },
-        {
-          slug: "chatgpt-web/gpt-6.2-sol",
-          display_name: "GPT-6.2 Sol (Web)",
-          visibility: "list",
-          supported_in_api: true,
-          default_reasoning_level: "high",
-          supported_reasoning_levels: [{ effort: "medium" }, { effort: "high" }],
-        },
-        {
-          slug: "chatgpt-web/light",
-          display_name: "Hidden",
-          visibility: "hide",
-          supported_in_api: true,
-        },
-      ],
+  it("provides ChatGPT Web model catalog defaulting to chatgpt-web/gpt-6.2-sol", () => {
+    const models = modelsForCapabilities({
+      solAvailable: true,
+      extraHighAvailable: true,
+      proAvailable: true,
     });
-    const parsed = parseCachedWebModels(raw);
-    NodeAssert.equal(parsed.length, 1);
-    NodeAssert.equal(parsed[0]?.slug, "chatgpt-web/gpt-6.2-sol");
-    NodeAssert.equal(parsed[0]?.name, "GPT-6.2 Sol (Web)");
-    NodeAssert.equal(parsed[0]?.isDefault, true);
-    NodeAssert.equal(parsed[0]?.capabilities?.optionDescriptors?.[0]?.id, "reasoningEffort");
+    NodeAssert.ok(BUILTIN_CHATGPT_WEB_MODELS.length >= 6);
+    NodeAssert.equal(models.find((model) => model.isDefault)?.slug, "chatgpt-web/gpt-6.2-sol");
+    NodeAssert.ok(models.some((model) => model.slug === "chatgpt-web/gpt-6-pro"));
   });
 });

@@ -224,6 +224,7 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
   if (
     provider.driver === ProviderDriverKind.make("acpRegistry") ||
     provider.driver === ProviderDriverKind.make("zcode") ||
+    provider.driver === ProviderDriverKind.make("chatgptWeb") ||
     provider.driver === ProviderDriverKind.make("googleGemini") ||
     provider.driver === ProviderDriverKind.make("googleFlow")
   ) {

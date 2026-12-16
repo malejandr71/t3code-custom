@@ -1442,6 +1442,7 @@ function ProviderInstanceRow({
           (liveProvider.setup?.canAuthenticate ||
             ((liveProvider.driver === "acpRegistry" ||
               liveProvider.driver === "zcode" ||
+              liveProvider.driver === "chatgptWeb" ||
               liveProvider.driver === "googleGemini" ||
               liveProvider.driver === "googleFlow") &&
               liveProvider.installed)) ? (
