@@ -77,7 +77,7 @@ const USER_TURN_SELECTOR = [
 ].join(", ");
 
 const ANSWER_ROOT_SELECTOR =
-  '.markdown, [data-message-author-role="assistant"] .puik-root.not-markdown > [class*="_DilResponseRoot"], [data-markdown-text-style="assistant-message"]';
+  '.markdown, .puik-root.not-markdown > [class*="_DilResponseRoot"], [class*="_DilResponseRoot"], [data-markdown-text-style="assistant-message"]';
 const COMPLETION_CONTROL_SELECTOR = [
   'button[data-testid="copy-turn-action-button"]',
   ".turn-action-controls button",
@@ -680,7 +680,7 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "  function isCandidateMessage(rec) {",
   '    if (!rec || rec.role !== "assistant" || rec.hidden) return false;',
   '    if (rec.recipient && rec.recipient !== "all") return false;',
-  '    if (rec.channel && rec.channel !== "final") return false;',
+  '    if (rec.channel === "analysis") return false;',
   '    return rec.contentType === "text" || rec.contentType === "multimodal_text";',
   "  }",
   "  function refreshFromCandidate(rec) {",
@@ -746,7 +746,18 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "    refreshFromCandidate(rec);",
   "  }",
   "  function applyPatchOp(op) {",
-  '    if (!op || typeof op !== "object" || !activeMsg) return;',
+  '    if (!op || typeof op !== "object") return;',
+  '    if (op.v && typeof op.v === "object" && !Array.isArray(op.v)) {',
+  '      if (op.v.message && typeof op.v.message === "object") {',
+  "        upsertMessagePacket(op.v.message);",
+  "        return;",
+  "      }",
+  '      if ((op.p === "/message" || op.p === "") && op.v.id && op.v.author) {',
+  "        upsertMessagePacket(op.v);",
+  "        return;",
+  "      }",
+  "    }",
+  "    if (!activeMsg) return;",
   '    var path = typeof op.p === "string" ? op.p : "";',
   '    var opName = typeof op.o === "string" ? op.o : "append";',
   '    if (typeof op.p === "string") {',
@@ -1129,6 +1140,16 @@ export function hasToolCallMarkup(text: string): boolean {
 
 export function hasDilMarkup(text: string): boolean {
   return /<(?:card|box|row|icon|text|caption)\b|\{#each\b/i.test(text);
+}
+
+export function stripDilMarkupToMarkdown(text: string): string {
+  return text
+    .replace(/<escape>([\s\S]*?)<\/escape>/gi, "$1")
+    .replace(/<\/?(?:card|box|row|icon|text|caption)(?:\s[^>]*)?>/gi, "")
+    .replace(/\{#each[\s\S]*?\}/g, "")
+    .replace(/\{\/each\}/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 export class ChatGptWebBrowserEngine {
@@ -1798,7 +1819,9 @@ export class ChatGptWebBrowserEngine {
           }
         }
 
-        const finalText = resolvedText || (domText.trim() ? domText : wireText);
+        const fallbackWireText =
+          wireText && hasDilMarkup(wireText) ? stripDilMarkupToMarkdown(wireText) : wireText;
+        const finalText = resolvedText || (domText.trim() ? domText : fallbackWireText);
         if (resolvedMsgId) {
           this.lastMsgIdByUrl.set(normalizeConversationUrl(this.lastUrl), resolvedMsgId);
         }
@@ -2840,7 +2863,7 @@ export async function fetchLatestServerAssistantMarkdown(
   const hasDil = hasDilMarkup(cleaned);
   return {
     id: payload.id,
-    markdown: hasDil ? null : cleaned,
+    markdown: hasDil ? stripDilMarkupToMarkdown(cleaned) : cleaned,
     isComplete: Boolean(payload.isComplete),
   };
 }

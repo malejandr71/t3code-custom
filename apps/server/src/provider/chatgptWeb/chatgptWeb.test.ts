@@ -21,6 +21,7 @@ import {
   resolveDesktopUserAgent,
   seedLegacyStorageStateIfNeeded,
   shouldUseHeadless,
+  stripDilMarkupToMarkdown,
   trimUnfinishedTailBlock,
   writeSessionState,
 } from "./browserEngine.ts";
@@ -1086,6 +1087,42 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
     NodeAssert.equal(parsed.toolCalls.length, 1);
     NodeAssert.equal(parsed.toolCalls[0]?.name, "bash");
     NodeAssert.deepEqual(parsed.toolCalls[0]?.arguments, { command: "git status" });
+
+    // Also verify messages arriving inside batched patch arrays on commentary channel & DIL fallback.
+    parser.reset(2);
+    parser.markFetchStarted(2);
+    parser.feedChunk(
+      [
+        `data: ${JSON.stringify({
+          v: [
+            {
+              p: "",
+              o: "add",
+              v: {
+                message: {
+                  id: "msg-commentary",
+                  author: { role: "assistant" },
+                  channel: "commentary",
+                  recipient: "all",
+                  content: { content_type: "text", parts: ["Synced PR #807."] },
+                  status: "finished_successfully",
+                  end_turn: true,
+                },
+              },
+            },
+          ],
+        })}`,
+        "data: [DONE]",
+        "",
+      ].join("\n"),
+      2,
+    );
+    parser.flush(2);
+    const snap2 = parser.snapshot();
+    NodeAssert.equal(snap2.finalMsgId, "msg-commentary");
+    NodeAssert.equal(snap2.finalText, "Synced PR #807.");
+    NodeAssert.equal(snap2.finalComplete, true);
+    NodeAssert.equal(stripDilMarkupToMarkdown("<card><text>Done</text></card>"), "Done");
   });
 });
 
