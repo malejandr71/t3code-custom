@@ -12,6 +12,7 @@ import { describe, it } from "vite-plus/test";
 
 import {
   buildExtractLatestAssistantStateScript,
+  cleanStaleChromiumLocks,
   computeStreamDelta,
   hasAuthenticatedStorageState,
   resolveDesktopUserAgent,
@@ -598,6 +599,42 @@ describe("chatgptWeb.browserEngine", () => {
     ]);
     NodeAssert.equal(virtualizedLegacyRes.hasAssistantTurn, true);
     NodeAssert.equal(virtualizedLegacyRes.text, "New turn 6");
+  });
+
+  it("cleans stale Chromium SingletonLock symlinks while preserving live locks", () => {
+    const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cw-lock-"));
+    try {
+      const host = NodeOS.hostname();
+
+      // 1. Live PID lock must NOT be removed.
+      const liveDir = NodePath.join(tmpRoot, "live");
+      NodeFS.mkdirSync(liveDir, { recursive: true });
+      NodeFS.symlinkSync(`${host}-${process.pid}`, NodePath.join(liveDir, "SingletonLock"));
+      NodeFS.symlinkSync("/tmp/fake-sock", NodePath.join(liveDir, "SingletonSocket"));
+      NodeAssert.equal(cleanStaleChromiumLocks(liveDir), false);
+      NodeAssert.ok(NodeFS.lstatSync(NodePath.join(liveDir, "SingletonLock")).isSymbolicLink());
+
+      // 2. Dead PID lock on this host MUST be removed along with SingletonSocket/Cookie.
+      const staleDir = NodePath.join(tmpRoot, "stale");
+      NodeFS.mkdirSync(staleDir, { recursive: true });
+      NodeFS.symlinkSync(`${host}-99999999`, NodePath.join(staleDir, "SingletonLock"));
+      NodeFS.symlinkSync("/tmp/stale-sock", NodePath.join(staleDir, "SingletonSocket"));
+      NodeFS.symlinkSync("1234567890", NodePath.join(staleDir, "SingletonCookie"));
+      NodeAssert.equal(cleanStaleChromiumLocks(staleDir), true);
+      NodeAssert.equal(NodeFS.existsSync(NodePath.join(staleDir, "SingletonLock")), false);
+      NodeAssert.throws(() => NodeFS.lstatSync(NodePath.join(staleDir, "SingletonLock")));
+      NodeAssert.throws(() => NodeFS.lstatSync(NodePath.join(staleDir, "SingletonSocket")));
+      NodeAssert.throws(() => NodeFS.lstatSync(NodePath.join(staleDir, "SingletonCookie")));
+
+      // 3. Different host lock must NOT be removed.
+      const foreignDir = NodePath.join(tmpRoot, "foreign");
+      NodeFS.mkdirSync(foreignDir, { recursive: true });
+      NodeFS.symlinkSync("other-machine-99999999", NodePath.join(foreignDir, "SingletonLock"));
+      NodeAssert.equal(cleanStaleChromiumLocks(foreignDir), false);
+      NodeAssert.ok(NodeFS.lstatSync(NodePath.join(foreignDir, "SingletonLock")).isSymbolicLink());
+    } finally {
+      NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 
