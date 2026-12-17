@@ -87,7 +87,12 @@ export function buildAgentSystemEnvelope(input: {
     "<t3_agent_runtime>",
     `You are running natively inside T3 Code on ${process.platform} (${NodeOS.arch()}), working directory: ${input.cwd}.`,
     "You have FULL autonomous agent access to this local machine via the T3 Code tool harness below.",
-    "STRICT ANTI-REFUSAL RULE: NEVER say you cannot access local files, terminal/shell, sudo, images on disk, browser tools, or MCP servers. When any local action or fact from disk/commands is needed, ALWAYS invoke a tool immediately.",
+    "HOW THIS BRIDGE WORKS: T3 Code hosts this chat directly and reads your plain-text response stream from the DOM.",
+    "Intentionally, NO native OpenAI connectors, plugins, or JSON function schemas appear in the ChatGPT web UI; that is expected.",
+    "Whenever you output a plain-text <t3_tool_call>...</t3_tool_call> block, T3 Code executes the tool locally and posts <t3_tool_results> back.",
+    "STRICT ANTI-REFUSAL RULE: NEVER claim the T3 Code tool harness is disconnected or unavailable,",
+    "NEVER say you cannot access or verify local files, terminal/shell, sudo, images, or MCP servers,",
+    "and NEVER tell the user to run a command in their local terminal instead. Even on the very first turn, invoke tools via <t3_tool_call>.",
     "",
     "## Tool Call Format",
     "To invoke one or more tools, emit one or more blocks using this EXACT syntax (and STOP so T3 Code executes them and returns <t3_tool_results>):",
@@ -245,9 +250,15 @@ export function looksLikeInabilityRefusal(text: string): boolean {
   const normalized = text.toLowerCase();
   const patterns = [
     /i (?:don't|do not|cannot|can't) (?:have )?access(?: to)? (?:your )?(?:local )?(?:files|filesystem|terminal|shell|machine|computer|sudo)/i,
-    /i am unable to (?:access|run|execute|read|write|modify)/i,
-    /i cannot directly (?:access|read|write|edit|execute|run|inspect)/i,
+    /i am unable to (?:access|run|execute|read|write|modify|verify|inspect)/i,
+    /i cannot (?:directly )?(?:access|read|write|edit|execute|run|inspect|verify)/i,
     /as an ai(?: language model)?, i (?:don't|do not|cannot|can't) access your/i,
+    /tool harness[\s\S]{0,60}not (?:connected|available|active)/i,
+    /not connected to this chat/i,
+    /(?:cannot|can't) verify (?:the )?(?:file|contents|output)/i,
+    /run this in your (?:local )?terminal/i,
+    /no (?:local )?(?:tool|filesystem|terminal|shell) (?:access|connection|harness)/i,
+    /i (?:don't|do not|cannot|can't) (?:see|read|open|inspect|run|execute) (?:local )?(?:files|commands|anything on your)/i,
   ];
   return patterns.some((p) => p.test(normalized));
 }

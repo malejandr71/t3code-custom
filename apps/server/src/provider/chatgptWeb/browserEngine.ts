@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date, effecttsgo/global-fetch, effecttsgo/extends-native-error -- Standalone Playwright worker process outside the Effect runtime.
 /* oxlint-disable t3code/no-global-process-runtime -- Standalone Playwright worker process outside the Effect runtime. */
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
@@ -98,6 +99,7 @@ export interface ChatGptSessionState {
   readonly logged_in: boolean;
   readonly email?: string | null;
   readonly label?: string | null;
+  readonly userAgent?: string;
   readonly capabilities?: ChatGptWebAccountCapabilities;
   readonly updatedAt?: string;
 }
@@ -273,7 +275,53 @@ export function hasAuthenticatedStorageState(
   }
 }
 
-function browserLaunchArgs(opts?: { readonly interactive?: boolean }): string[] {
+const browserMajorVersionCache = new Map<string, string>();
+
+function detectBrowserMajorVersion(executablePath: string | undefined): string {
+  const key = executablePath?.trim() || "default";
+  const cached = browserMajorVersionCache.get(key);
+  if (cached) return cached;
+  let major = "159";
+  if (executablePath && NodeFS.existsSync(executablePath)) {
+    try {
+      const out = NodeChildProcess.execFileSync(executablePath, ["--version"], {
+        encoding: "utf8",
+        timeout: 3_000,
+      });
+      const match = out.match(/(\d+)\.\d+\.\d+\.\d+/);
+      if (match?.[1]) {
+        major = match[1];
+      }
+    } catch {
+      // Fall back to default major version if --version fails.
+    }
+  }
+  browserMajorVersionCache.set(key, major);
+  return major;
+}
+
+export function resolveDesktopUserAgent(
+  executablePath: string | undefined,
+  profileDir: string,
+): string {
+  const savedUa = readSessionState(profileDir)?.userAgent?.trim();
+  if (savedUa) {
+    return savedUa.replace(/HeadlessChrome\//g, "Chrome/");
+  }
+  const major = detectBrowserMajorVersion(executablePath);
+  if (process.platform === "darwin") {
+    return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  }
+  if (process.platform === "win32") {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  }
+  return `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+}
+
+function browserLaunchArgs(opts?: {
+  readonly interactive?: boolean;
+  readonly headless?: boolean;
+}): string[] {
   const args = [
     "--disable-blink-features=AutomationControlled",
     "--no-default-browser-check",
@@ -283,19 +331,19 @@ function browserLaunchArgs(opts?: { readonly interactive?: boolean }): string[] 
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
   ];
-  if (!opts?.interactive && process.env.CHATGPT_WEB_SHOW_WINDOW !== "1") {
+  if (opts?.headless) {
+    args.unshift("--headless=new");
+  } else if (!opts?.interactive && process.env.CHATGPT_WEB_SHOW_WINDOW !== "1") {
     args.push("--window-position=-32000,-32000");
   }
   return args;
 }
 
-function shouldUseHeadless(): boolean {
-  if (process.env.CHATGPT_WEB_HEADLESS === "1") return true;
-  if (process.env.CHATGPT_WEB_HEADLESS === "0") return false;
-  if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-    return true;
+export function shouldUseHeadless(): boolean {
+  if (process.env.CHATGPT_WEB_HEADLESS === "0" || process.env.CHATGPT_WEB_SHOW_WINDOW === "1") {
+    return false;
   }
-  return false;
+  return true;
 }
 
 function buildBrowserLaunchEnv(): Record<string, string> | undefined {
@@ -492,13 +540,18 @@ export class ChatGptWebBrowserEngine {
       const profileExisted = NodeFS.existsSync(this.chromeUserDataDir);
       const executablePath = resolveBrowserExecutable(this.options.browserPath);
       const launchEnv = buildBrowserLaunchEnv();
+      const headless = shouldUseHeadless();
+      const userAgent = headless
+        ? resolveDesktopUserAgent(executablePath, this.options.profileDir)
+        : undefined;
 
       this.context = await chromium.launchPersistentContext(this.chromeUserDataDir, {
         ...(executablePath ? { executablePath } : {}),
         ...(launchEnv ? { env: launchEnv } : {}),
-        headless: shouldUseHeadless(),
+        headless,
+        ...(userAgent ? { userAgent } : {}),
         viewport: { width: 1120, height: 780 },
-        args: browserLaunchArgs({ interactive: false }),
+        args: browserLaunchArgs({ interactive: false, headless }),
       });
 
       const currentCookies = await this.context.cookies(CHATGPT_ORIGIN).catch(() => []);
@@ -573,7 +626,7 @@ export class ChatGptWebBrowserEngine {
       ...(launchEnv ? { env: launchEnv } : {}),
       headless: false,
       viewport: { width: 1120, height: 820 },
-      args: browserLaunchArgs({ interactive: true }),
+      args: browserLaunchArgs({ interactive: true, headless: false }),
     });
 
     try {
@@ -611,10 +664,17 @@ export class ChatGptWebBrowserEngine {
 
       this.hasConfirmedAuth = true;
       await loginContext.storageState({ path: this.storageStatePath });
+      const capturedUa = await page
+        .evaluate(() => navigator.userAgent)
+        .then((ua) =>
+          typeof ua === "string" ? ua.replace(/HeadlessChrome\//g, "Chrome/").trim() : undefined,
+        )
+        .catch(() => undefined);
       const nextState: ChatGptSessionState = {
         logged_in: true,
         email: authenticatedSession.email ?? null,
         label: "ChatGPT Web",
+        ...(capturedUa ? { userAgent: capturedUa } : {}),
         updatedAt: new Date().toISOString(),
       };
       writeSessionState(this.options.profileDir, nextState);
@@ -731,10 +791,19 @@ export class ChatGptWebBrowserEngine {
       const session = await fetchAuthSessionFromPage(page);
       if (session.loggedIn) {
         this.hasConfirmedAuth = true;
+        const existingState = readSessionState(this.options.profileDir);
+        const pageUa = await page
+          .evaluate(() => navigator.userAgent)
+          .then((ua) =>
+            typeof ua === "string" ? ua.replace(/HeadlessChrome\//g, "Chrome/").trim() : undefined,
+          )
+          .catch(() => undefined);
+        const resolvedUa = existingState?.userAgent?.trim() || pageUa;
         writeSessionState(this.options.profileDir, {
           logged_in: true,
-          email: session.email ?? readSessionState(this.options.profileDir)?.email ?? null,
+          email: session.email ?? existingState?.email ?? null,
           label: "ChatGPT Web",
+          ...(resolvedUa ? { userAgent: resolvedUa } : {}),
           updatedAt: new Date().toISOString(),
         });
       } else {
@@ -812,17 +881,10 @@ export class ChatGptWebBrowserEngine {
           turn.onThought(state.statusText);
         }
 
-        if (state.text.length > lastEmittedText.length && state.text.startsWith(lastEmittedText)) {
-          const delta = state.text.slice(lastEmittedText.length);
+        const delta = computeStreamDelta(lastEmittedText, state.text);
+        if (delta.length > 0) {
           lastEmittedText = state.text;
           turn.onDelta?.(delta);
-        } else if (
-          state.text !== lastObservedText &&
-          state.text.length > 0 &&
-          lastEmittedText === ""
-        ) {
-          lastEmittedText = state.text;
-          turn.onDelta?.(state.text);
         }
 
         const stopping = await page
@@ -844,7 +906,7 @@ export class ChatGptWebBrowserEngine {
         }
 
         if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
-          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 3;
+          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 6;
           if (state.text === lastObservedText) {
             stableTicks += 1;
             if (stableTicks >= requiredTicks) break;
@@ -1290,6 +1352,33 @@ async function checkInlineAlertError(page: Page): Promise<void> {
   }
 }
 
+/**
+ * Computes the newly appended text slice even if ChatGPT's DOM reflowed earlier markdown
+ * formatting or trimmed trailing whitespace between polling ticks.
+ */
+export function computeStreamDelta(emitted: string, next: string): string {
+  if (!next) return "";
+  if (!emitted) return next;
+  if (next.startsWith(emitted)) {
+    return next.slice(emitted.length);
+  }
+  const trimmedEmitted = emitted.trimEnd();
+  if (!trimmedEmitted) return next;
+  const minExpectedEnd = Math.floor(trimmedEmitted.length * 0.5);
+  for (const anchorLen of [48, 28, 16]) {
+    if (trimmedEmitted.length < anchorLen) continue;
+    const anchor = trimmedEmitted.slice(-anchorLen);
+    const idx = next.lastIndexOf(anchor);
+    if (idx !== -1 && idx + anchor.length >= minExpectedEnd) {
+      return next.slice(idx + anchor.length);
+    }
+  }
+  if (next.startsWith(trimmedEmitted) && next.length > trimmedEmitted.length) {
+    return next.slice(trimmedEmitted.length);
+  }
+  return "";
+}
+
 export function buildExtractLatestAssistantStateScript(previousAssistantCount: number): string {
   const args = {
     prevCount: previousAssistantCount,
@@ -1413,6 +1502,15 @@ export function buildExtractLatestAssistantStateScript(previousAssistantCount: n
         }
         const langMatch = codeEl?.className?.match(/language-([a-zA-Z0-9_+-]+)/);
         const lang = langMatch?.[1] ?? el.getAttribute("data-language") ?? "";
+        return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
+      }
+      if (el.classList?.contains?.("cm-content")) {
+        const lines = Array.from(el.querySelectorAll(".cm-line"));
+        const rawCode =
+          lines.length > 0
+            ? lines.map((l) => l.textContent ?? "").join("\\n")
+            : el.textContent ?? "";
+        const lang = el.getAttribute("data-language") ?? "";
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (tag === "code") {

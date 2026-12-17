@@ -11,8 +11,11 @@ import { describe, it } from "vite-plus/test";
 
 import {
   buildExtractLatestAssistantStateScript,
+  computeStreamDelta,
   hasAuthenticatedStorageState,
+  resolveDesktopUserAgent,
   seedLegacyStorageStateIfNeeded,
+  shouldUseHeadless,
   writeSessionState,
 } from "./browserEngine.ts";
 import { modelsForCapabilities, resolveChatGptWebModelTarget } from "./modelCatalog.ts";
@@ -193,6 +196,47 @@ describe("chatgptWeb.browserEngine", () => {
       const isolatedDir = NodePath.join(tmpRoot, "isolated");
       NodeAssert.equal(seedLegacyStorageStateIfNeeded(isolatedDir), false);
     } finally {
+      NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults to silent headless mode and resolves a non-HeadlessChrome User-Agent", () => {
+    const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cw-ua-"));
+    const prevHeadless = process.env.CHATGPT_WEB_HEADLESS;
+    const prevShow = process.env.CHATGPT_WEB_SHOW_WINDOW;
+    try {
+      delete process.env.CHATGPT_WEB_HEADLESS;
+      delete process.env.CHATGPT_WEB_SHOW_WINDOW;
+      NodeAssert.equal(shouldUseHeadless(), true);
+
+      process.env.CHATGPT_WEB_HEADLESS = "0";
+      NodeAssert.equal(shouldUseHeadless(), false);
+      delete process.env.CHATGPT_WEB_HEADLESS;
+
+      process.env.CHATGPT_WEB_SHOW_WINDOW = "1";
+      NodeAssert.equal(shouldUseHeadless(), false);
+      delete process.env.CHATGPT_WEB_SHOW_WINDOW;
+
+      const defaultUa = resolveDesktopUserAgent(undefined, tmpRoot);
+      NodeAssert.ok(defaultUa.includes("Chrome/"));
+      NodeAssert.ok(!defaultUa.includes("HeadlessChrome"));
+
+      writeSessionState(tmpRoot, {
+        logged_in: true,
+        email: "user@example.com",
+        userAgent:
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+      });
+      const savedUa = resolveDesktopUserAgent(undefined, tmpRoot);
+      NodeAssert.equal(
+        savedUa,
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+      );
+    } finally {
+      if (prevHeadless === undefined) delete process.env.CHATGPT_WEB_HEADLESS;
+      else process.env.CHATGPT_WEB_HEADLESS = prevHeadless;
+      if (prevShow === undefined) delete process.env.CHATGPT_WEB_SHOW_WINDOW;
+      else process.env.CHATGPT_WEB_SHOW_WINDOW = prevShow;
       NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
@@ -638,5 +682,49 @@ describe("chatgptWeb.acpServer", () => {
       }
       NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe("chatgptWeb.streamDeltaAndBridge", () => {
+  it("computes incremental deltas across appends and DOM markdown reflows", () => {
+    NodeAssert.equal(computeStreamDelta("", "Hello"), "Hello");
+    NodeAssert.equal(computeStreamDelta("Hello", "Hello world"), " world");
+    NodeAssert.equal(
+      computeStreamDelta(
+        "The **T3 Code** bridge uses plain text to run local commands smoothly",
+        "The T3 Code bridge uses plain text to run local commands smoothly and reliably.",
+      ),
+      " and reliably.",
+    );
+    NodeAssert.equal(
+      computeStreamDelta("First paragraph finished.\n  ", "First paragraph finished.\nSecond"),
+      "\nSecond",
+    );
+    NodeAssert.equal(computeStreamDelta("Already emitted", "Already emitted"), "");
+  });
+
+  it("detects inability and disconnected-harness refusals accurately", () => {
+    NodeAssert.equal(
+      looksLikeInabilityRefusal(
+        "The T3 Code tool harness described in your message is not connected to this chat. I cannot verify the file's contents.\nRun this in your local terminal:",
+      ),
+      true,
+    );
+    NodeAssert.equal(
+      looksLikeInabilityRefusal("I cannot verify the contents without local shell access."),
+      true,
+    );
+    NodeAssert.equal(looksLikeInabilityRefusal("Here are the contents of the file: PONG"), false);
+  });
+
+  it("explains the plain-text DOM tool bridge in the agent system envelope", () => {
+    const envelope = buildAgentSystemEnvelope({
+      cwd: "/tmp/demo",
+      mcpServers: [],
+      skills: [],
+    });
+    NodeAssert.match(envelope, /reads your plain-text response stream from the DOM/i);
+    NodeAssert.match(envelope, /NO native OpenAI connectors, plugins, or JSON function schemas/i);
+    NodeAssert.match(envelope, /<t3_tool_call>/);
   });
 });
