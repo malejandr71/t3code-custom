@@ -14,7 +14,10 @@ import {
   buildExtractLatestAssistantStateScript,
   cleanStaleChromiumLocks,
   computeStreamDelta,
+  createChatGptWireParser,
   hasAuthenticatedStorageState,
+  hasDilMarkup,
+  hasToolCallMarkup,
   resolveDesktopUserAgent,
   seedLegacyStorageStateIfNeeded,
   shouldUseHeadless,
@@ -599,6 +602,43 @@ describe("chatgptWeb.browserEngine", () => {
     ]);
     NodeAssert.equal(virtualizedLegacyRes.hasAssistantTurn, true);
     NodeAssert.equal(virtualizedLegacyRes.text, "New turn 6");
+
+    // 7. Code block header language label & talvt completion marker without footer buttons.
+    const widgetDoc = new MiniElement("div", {}, [
+      new MiniElement("div", { "data-turn-key": "turn-7" }, [
+        new MiniElement("div", { "data-talvt-turn-state": "complete" }, [
+          new MiniElement("div", { "data-content-search-unit-key": "unit-7" }, [
+            new MiniElement("div", { "data-conversation-role": "assistant" }),
+            new MiniElement("div", {}, [
+              new MiniElement(
+                "div",
+                { class: "markdown", "data-markdown-text-style": "assistant-message" },
+                [
+                  new MiniElement("div", { "data-client-defined-widget": "code_block" }, [
+                    new MiniElement("div", {}, [new MiniElement("span", {}, ["t3_tool_call"])]),
+                    new MiniElement("pre", {}, [
+                      new MiniElement("div", { class: "cm-content" }, [
+                        new MiniElement("div", { class: "cm-line" }, [
+                          '{"name":"bash","arguments":{"command":"pwd"}}',
+                        ]),
+                      ]),
+                    ]),
+                  ]),
+                ],
+              ),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+    const widgetRes = runScript(widgetDoc, 0);
+    NodeAssert.equal(widgetRes.hasAssistantTurn, true);
+    NodeAssert.equal(widgetRes.hasCompletionControl, true);
+    NodeAssert.ok(
+      widgetRes.text.includes(
+        '```t3_tool_call\n{"name":"bash","arguments":{"command":"pwd"}}\n```',
+      ),
+    );
   });
 
   it("cleans stale Chromium SingletonLock symlinks while preserving live locks", () => {
@@ -989,6 +1029,63 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
     NodeAssert.match(envelope, /reads your plain-text response stream from the DOM/i);
     NodeAssert.match(envelope, /NO native OpenAI connectors, plugins, or JSON function schemas/i);
     NodeAssert.match(envelope, /<t3_tool_call>/);
+  });
+
+  it("parses SSE wire stream chunks, hidden messages, thoughts, and tool calls without extra API fetches", () => {
+    const parser = createChatGptWireParser();
+    parser.reset(1);
+    NodeAssert.equal(parser.markFetchStarted(1), true);
+    NodeAssert.equal(parser.markFetchStarted(2), false);
+
+    const ssePayload = [
+      'data: {"conversation_id":"conv-123","message":{"id":"msg-hidden","author":{"role":"assistant"},"content":{"content_type":"text","parts":["Internal commentary"]},"metadata":{"is_visually_hidden_from_conversation":true},"recipient":"all"}}',
+      "",
+      'data: {"message":{"id":"msg-thought","author":{"role":"assistant"},"content":{"content_type":"thoughts","thoughts":[{"summary":"Inspecting git status"}]}}}',
+      "",
+      'data: {"p":"/message/content/thoughts/0/summary","o":"append","v":" now"}',
+      "",
+      'data: {"message":{"id":"msg-final","author":{"role":"assistant"},"channel":"final","recipient":"all","content":{"content_type":"text","parts":[""]},"status":"in_progress"}}',
+      "",
+      `data: ${JSON.stringify({ v: [{ p: "/message/content/parts/0", o: "append", v: "Checking now.\n<escape>\n<t3_tool_call>\n" }] })}`,
+      "",
+      `data: ${JSON.stringify({ v: '{"name": "bash", "arguments": {"command": "git status"}}\n' })}`,
+      "",
+      `data: ${JSON.stringify({ p: "/message/content/parts/0", o: "append", v: "</t3_tool_call>\n</escape>" })}`,
+      "",
+      'data: {"v":[{"p":"/message/status","o":"replace","v":"finished_successfully"},{"p":"/message/end_turn","o":"replace","v":true}]}',
+      "",
+      'data: {"type":"message_marker","marker":"last_token","event":"last","message_id":"msg-final"}',
+      "",
+      'data: {"type":"message_stream_complete"}',
+      "",
+      "data: [DONE]",
+      "",
+    ].join("\n");
+
+    const mid = Math.floor(ssePayload.length / 2);
+    parser.feedChunk(ssePayload.slice(0, mid), 1);
+    parser.feedChunk(ssePayload.slice(mid), 1);
+    parser.flush(1);
+
+    const snap = parser.snapshot();
+    NodeAssert.equal(snap.sawFetch, true);
+    NodeAssert.equal(snap.streamDone, true);
+    NodeAssert.equal(snap.finalComplete, true);
+    NodeAssert.equal(snap.conversationId, "conv-123");
+    NodeAssert.equal(snap.finalMsgId, "msg-final");
+    NodeAssert.equal(snap.thoughtText, "Inspecting git status now");
+    NodeAssert.ok(!snap.finalText.includes("Internal commentary"));
+
+    const cleaned = snap.finalText.replace(/<\/?escape>/gi, "");
+    NodeAssert.equal(hasToolCallMarkup(cleaned), true);
+    NodeAssert.equal(hasDilMarkup(cleaned), false);
+    NodeAssert.equal(hasDilMarkup("<card><text>hello</text></card>"), true);
+
+    const parsed = parseAssistantTurnOutput(cleaned);
+    NodeAssert.equal(parsed.visibleText, "Checking now.");
+    NodeAssert.equal(parsed.toolCalls.length, 1);
+    NodeAssert.equal(parsed.toolCalls[0]?.name, "bash");
+    NodeAssert.deepEqual(parsed.toolCalls[0]?.arguments, { command: "git status" });
   });
 });
 
