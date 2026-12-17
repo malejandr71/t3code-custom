@@ -78,8 +78,14 @@ const USER_TURN_SELECTOR = [
 
 const ANSWER_ROOT_SELECTOR =
   '.markdown, [data-message-author-role="assistant"] .puik-root.not-markdown > [class*="_DilResponseRoot"], [data-markdown-text-style="assistant-message"]';
-const COMPLETION_CONTROL_SELECTOR =
-  'button[data-testid="copy-turn-action-button"], .turn-action-controls button';
+const COMPLETION_CONTROL_SELECTOR = [
+  'button[data-testid="copy-turn-action-button"]',
+  ".turn-action-controls button",
+  'button[aria-label="Feedback"]',
+  'button[aria-label="Read aloud"]',
+  'button[aria-label="Good response" i]',
+  'button[aria-label="Bad response" i]',
+].join(", ");
 
 export class ChatGptAuthRequiredError extends Error {
   constructor(message: string) {
@@ -838,6 +844,11 @@ export class ChatGptWebBrowserEngine {
         await attachImagesToComposer(page, turn.imagePaths, turn.signal);
       }
 
+      const prevServerMsg = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
+        () => null,
+      );
+      const prevServerMsgId = prevServerMsg?.id ?? null;
+
       await insertPromptIntoComposer(page, turn.prompt);
       await triggerSend(page);
 
@@ -881,18 +892,20 @@ export class ChatGptWebBrowserEngine {
           turn.onThought(state.statusText);
         }
 
-        const delta = computeStreamDelta(lastEmittedText, state.text);
-        if (delta.length > 0) {
-          lastEmittedText = state.text;
-          turn.onDelta?.(delta);
-        }
-
         const stopping = await page
           .locator(STOP_BUTTON_SELECTOR)
           .first()
           .isVisible()
           .catch(() => false);
         const streamBusy = activeStreams.size > 0;
+        const streamCandidate =
+          stopping || streamBusy ? trimUnfinishedTailBlock(state.text) : state.text;
+
+        const delta = computeStreamDelta(lastEmittedText, streamCandidate);
+        if (delta.length > 0) {
+          lastEmittedText = streamCandidate;
+          turn.onDelta?.(delta);
+        }
 
         if (
           !sawConversationPost &&
@@ -906,7 +919,7 @@ export class ChatGptWebBrowserEngine {
         }
 
         if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
-          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 6;
+          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 15;
           if (state.text === lastObservedText) {
             stableTicks += 1;
             if (stableTicks >= requiredTicks) break;
@@ -922,7 +935,26 @@ export class ChatGptWebBrowserEngine {
       }
 
       const finalState = await extractLatestAssistantState(page, initialTurnCounts.assistant);
-      const finalText = finalState.text || lastObservedText || lastEmittedText;
+      const domText = finalState.text || lastObservedText || lastEmittedText;
+      this.lastUrl = page.url();
+      const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
+        () => null,
+      );
+      const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
+      const domHasAllContent =
+        lastEmittedText.trim().length > 0 &&
+        serverMsg?.markdown &&
+        stripMd(domText).length >= Math.floor(stripMd(serverMsg.markdown).length * 0.9);
+      const serverText =
+        serverMsg &&
+        serverMsg.id !== prevServerMsgId &&
+        serverMsg.markdown &&
+        (serverMsg.markdown.includes("<t3_tool_call>") ||
+          lastEmittedText.trim().length === 0 ||
+          (serverMsg.isComplete && !domHasAllContent))
+          ? serverMsg.markdown
+          : undefined;
+      const finalText = serverText ?? domText;
       if (!finalText.trim()) {
         await checkInlineAlertError(page);
         throw new Error("ChatGPT Web returned an empty response.");
@@ -930,7 +962,6 @@ export class ChatGptWebBrowserEngine {
 
       this.hasConfirmedAuth = true;
       await this.context?.storageState({ path: this.storageStatePath }).catch(() => {});
-      this.lastUrl = page.url();
       return {
         text: finalText,
         conversationUrl: this.lastUrl,
@@ -1353,6 +1384,29 @@ async function checkInlineAlertError(page: Page): Promise<void> {
 }
 
 /**
+ * Holds back an actively typing trailing line, unclosed code fence, or live Markdown table
+ * while ChatGPT is streaming so incomplete cells and partial fences are never emitted.
+ */
+export function trimUnfinishedTailBlock(text: string): string {
+  if (!text) return "";
+  let safe = text;
+  const fenceMatches = safe.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    const lastFenceIdx = safe.lastIndexOf("```");
+    if (lastFenceIdx <= 0) return "";
+    safe = safe.slice(0, lastFenceIdx).replace(/\n+$/, "\n");
+  }
+  const lines = safe.split("\n");
+  if (lines.length <= 1) return "";
+  let end = lines.length - 1;
+  while (end > 0 && /^\s*\|/.test(lines[end - 1] ?? "")) {
+    end -= 1;
+  }
+  if (end <= 0) return "";
+  return `${lines.slice(0, end).join("\n")}\n`;
+}
+
+/**
  * Computes the newly appended text slice even if ChatGPT's DOM reflowed earlier markdown
  * formatting or trimmed trailing whitespace between polling ticks.
  */
@@ -1364,13 +1418,29 @@ export function computeStreamDelta(emitted: string, next: string): string {
   }
   const trimmedEmitted = emitted.trimEnd();
   if (!trimmedEmitted) return next;
-  const minExpectedEnd = Math.floor(trimmedEmitted.length * 0.5);
+  const minExpectedEnd = Math.floor(trimmedEmitted.length * 0.4);
   for (const anchorLen of [48, 28, 16]) {
     if (trimmedEmitted.length < anchorLen) continue;
     const anchor = trimmedEmitted.slice(-anchorLen);
+    if (!/[^\s|`]/.test(anchor)) continue;
     const idx = next.lastIndexOf(anchor);
     if (idx !== -1 && idx + anchor.length >= minExpectedEnd) {
       return next.slice(idx + anchor.length);
+    }
+  }
+  const lines = trimmedEmitted
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length >= 6 && !/^\|[\s|:-]*\|$/.test(line) && !line.endsWith("|  |"));
+  const lastLine = lines[lines.length - 1];
+  if (lastLine) {
+    const idx = next.lastIndexOf(lastLine);
+    if (
+      idx !== -1 &&
+      idx + lastLine.length >= minExpectedEnd &&
+      idx + lastLine.length < next.length
+    ) {
+      return next.slice(idx + lastLine.length);
     }
   }
   if (next.startsWith(trimmedEmitted) && next.length > trimmedEmitted.length) {
@@ -1514,14 +1584,100 @@ export function buildExtractLatestAssistantStateScript(previousAssistantCount: n
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (tag === "code") {
-        return "\`" + (el.textContent ?? "") + "\`";
+        const rawCode = el.textContent ?? "";
+        if (rawCode.includes("\\n")) {
+          const langMatch = el.className?.match?.(/language-([a-zA-Z0-9_+-]+)/);
+          const lang = langMatch?.[1] ?? "";
+          return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
+        }
+        return "\`" + rawCode + "\`";
       }
       if (tag === "br") return "\\n";
+      if (tag === "hr") return "\\n---\\n";
+      if (tag === "table") {
+        const rows = Array.from(el.querySelectorAll("tr"));
+        if (rows.length === 0) return "";
+        const matrix = rows
+          .map((tr) =>
+            Array.from(tr.querySelectorAll("th, td")).map((cell) => {
+              let cellText = "";
+              for (const ch of cell.childNodes) cellText += serializeNode(ch);
+              return cellText.replace(/\\s+/g, " ").trim().split("|").join("\\\\|");
+            }),
+          )
+          .filter((r) => r.length > 0);
+        if (matrix.length === 0) return "";
+        const colCount = Math.max(...matrix.map((r) => r.length));
+        const padRow = (r) => {
+          const padded = r.slice();
+          while (padded.length < colCount) padded.push("");
+          return "| " + padded.join(" | ") + " |";
+        };
+        const out = [padRow(matrix[0]), "| " + Array(colCount).fill("---").join(" | ") + " |"];
+        for (let i = 1; i < matrix.length; i += 1) {
+          const row = matrix[i];
+          if (i === matrix.length - 1 && row.every((cell) => !cell)) continue;
+          if (i === matrix.length - 1 && row.some((cell) => !cell)) {
+            out.push("| " + row.filter((cell) => Boolean(cell)).join(" | "));
+          } else {
+            out.push(padRow(row));
+          }
+        }
+        return "\\n" + out.join("\\n") + "\\n\\n";
+      }
+      if (el.getAttribute && el.getAttribute("data-d-direction") === "row") {
+        const items = [];
+        for (const child of el.childNodes) {
+          const part = serializeNode(child).replace(/\\s+/g, " ").trim();
+          if (part) items.push(part);
+        }
+        return items.length > 0 ? items.join(" ") + "\\n" : "";
+      }
       let inner = "";
       for (const child of el.childNodes) {
         inner += serializeNode(child);
       }
-      if (tag === "p" || tag === "div" || tag === "li" || tag === "blockquote" || tag === "tr" || /^h[1-6]$/.test(tag)) {
+      const hMatch = /^h([1-6])$/.exec(tag);
+      if (hMatch) {
+        const clean = inner
+          .replace(/^\\*\\*([\\s\\S]*)\\*\\*$/, "$1")
+          .replace(/\\s+/g, " ")
+          .trim();
+        return clean ? "\\n" + "#".repeat(Number(hMatch[1])) + " " + clean + "\\n\\n" : "";
+      }
+      if (tag === "strong" || tag === "b") {
+        const clean = inner.trim();
+        return clean ? "**" + clean + "**" : inner;
+      }
+      if (tag === "em" || tag === "i") {
+        const clean = inner.trim();
+        return clean ? "*" + clean + "*" : inner;
+      }
+      if (tag === "a") {
+        const href = (el.getAttribute("href") || "").trim();
+        const clean = inner.trim();
+        if (
+          clean &&
+          (href.startsWith("http://") || href.startsWith("https://") || href.startsWith("file://")) &&
+          clean !== href
+        ) {
+          return "[" + clean + "](" + href + ")";
+        }
+        return inner;
+      }
+      if (tag === "li") {
+        const parentTag = (el.parentElement?.tagName || "").toLowerCase();
+        let prefix = "- ";
+        if (parentTag === "ol") {
+          const siblings = Array.from(el.parentElement.children).filter(
+            (c) => (c.tagName || "").toLowerCase() === "li",
+          );
+          const idx = siblings.indexOf(el);
+          prefix = (idx >= 0 ? idx + 1 : 1) + ". ";
+        }
+        return prefix + inner.replace(/^\\n+/, "").trimEnd() + "\\n";
+      }
+      if (tag === "p" || tag === "div" || tag === "blockquote" || tag === "tr") {
         return inner + "\\n";
       }
       return inner;
@@ -1533,7 +1689,7 @@ export function buildExtractLatestAssistantStateScript(previousAssistantCount: n
     const raw = parts.join("\\n\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
 
     const lastAnswerRoot = allRoots[allRoots.length - 1];
-    const hasCompletionControl = Array.from(root.querySelectorAll(cfg.completionSelector)).some((btn) => {
+    const hasFooterButton = Array.from(root.querySelectorAll(cfg.completionSelector)).some((btn) => {
       if (!isRendered(btn)) return false;
       if (
         btn.closest(
@@ -1542,11 +1698,22 @@ export function buildExtractLatestAssistantStateScript(previousAssistantCount: n
       ) {
         return false;
       }
+      if (btn.closest && btn.closest("pre, code, .cm-content")) {
+        return false;
+      }
+      if (
+        lastAnswerRoot &&
+        typeof lastAnswerRoot.contains === "function" &&
+        lastAnswerRoot.contains(btn)
+      ) {
+        return false;
+      }
       if (lastAnswerRoot && typeof lastAnswerRoot.compareDocumentPosition === "function") {
         return Boolean(lastAnswerRoot.compareDocumentPosition(btn) & 4);
       }
       return true;
     });
+    const hasCompletionControl = hasFooterButton;
 
     return {
       hasAssistantTurn: true,
@@ -1580,6 +1747,87 @@ async function extractLatestAssistantState(
     statusText: "",
     hasCompletionControl: false,
   }));
+}
+
+export async function fetchLatestServerAssistantMarkdown(
+  page: Page,
+  conversationUrl: string,
+): Promise<{
+  readonly id: string;
+  readonly markdown: string | null;
+  readonly isComplete: boolean;
+} | null> {
+  if (!conversationUrl || !conversationUrl.startsWith(CHATGPT_ORIGIN)) return null;
+  const convMatch = /\/c\/([a-f0-9-]{8,})/i.exec(conversationUrl);
+  if (!convMatch?.[1]) return null;
+  const convId = convMatch[1];
+
+  const payload = await (
+    page.evaluate(
+      `((id) => (async () => {
+        try {
+          const sess = await fetch("/api/auth/session", { credentials: "include" }).then((r) => r.json()).catch(() => null);
+          const token = sess && typeof sess.accessToken === "string" ? sess.accessToken : "";
+          if (!token) return null;
+          const res = await fetch("/backend-api/conversation/" + encodeURIComponent(id), {
+            credentials: "include",
+            headers: { authorization: "Bearer " + token },
+          });
+          if (!res.ok) return null;
+          const conv = await res.json();
+          const mapping = conv && typeof conv.mapping === "object" ? conv.mapping : null;
+          if (!mapping) return null;
+          let nodeId = conv.current_node;
+          const seen = new Set();
+          let chosen = null;
+          while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
+            seen.add(nodeId);
+            const node = mapping[nodeId];
+            const msg = node && node.message;
+            if (msg && msg.author && msg.author.role === "assistant" && msg.content && msg.content.content_type === "text" && Array.isArray(msg.content.parts)) {
+              const joined = msg.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
+              if (joined) {
+                chosen = msg;
+                break;
+              }
+            }
+            nodeId = node.parent;
+          }
+          if (!chosen) {
+            const allMsgs = Object.values(mapping)
+              .map((n) => n && n.message)
+              .filter((m) => m && m.author && m.author.role === "assistant" && m.content && m.content.content_type === "text" && Array.isArray(m.content.parts));
+            allMsgs.sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0));
+            for (const m of allMsgs) {
+              const joined = m.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
+              if (joined) {
+                chosen = m;
+                break;
+              }
+            }
+          }
+          if (!chosen) return null;
+          const rawText = chosen.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
+          return {
+            id: String(chosen.id || ""),
+            rawText,
+            isComplete: chosen.status === "finished_successfully",
+          };
+        } catch {
+          return null;
+        }
+      })())(${JSON.stringify(convId)})`,
+    ) as Promise<{ id: string; rawText: string; isComplete: boolean } | null>
+  ).catch(() => null);
+
+  if (!payload || !payload.id) return null;
+  const cleaned = payload.rawText.replace(/<\/?escape>/gi, "").trim();
+  const hasDilMarkup = /<(?:card|box|row|icon|text|caption)\b|\{#each\b/i.test(cleaned);
+  return {
+    id: payload.id,
+    markdown: hasDilMarkup ? null : cleaned,
+    isComplete: payload.isComplete,
+  };
 }
 
 function sleep(ms: number): Promise<void> {
