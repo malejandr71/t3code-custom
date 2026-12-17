@@ -33,6 +33,7 @@ import {
 const AUTH_METHOD_SIGNIN = "chatgpt-browser-signin";
 const AUTH_METHOD_FRESH = "chatgpt-browser-fresh";
 const MAX_TOOL_ROUNDS = 80;
+const AGENT_RUNTIME_PROMPT_VERSION = 2;
 
 const LEGACY_CHATGPT_MODEL_ALIASES: Readonly<Record<string, string>> = {
   "chatgpt-web/gpt-6.2-sol-instant": "chatgpt-web/gpt-6.2-instant",
@@ -64,6 +65,7 @@ interface AcpSessionState {
   mode: AgentMode;
   executor: ChatGptWebToolExecutor;
   hasStartedConversation: boolean;
+  runtimePromptVersion: number | undefined;
   conversationUrl: string | undefined;
   activeAbort: AbortController | null;
   activePromise: Promise<void> | null;
@@ -76,6 +78,7 @@ interface PersistedSessionRecord {
   readonly thoughtLevel: string;
   readonly mode: AgentMode;
   readonly hasStartedConversation: boolean;
+  readonly runtimePromptVersion?: number;
   readonly conversationUrl?: string;
   readonly updatedAt: string;
 }
@@ -112,6 +115,9 @@ function writePersistedSession(profileDir: string, session: AcpSessionState): vo
       thoughtLevel: session.thoughtLevel,
       mode: session.mode,
       hasStartedConversation: session.hasStartedConversation,
+      ...(typeof session.runtimePromptVersion === "number"
+        ? { runtimePromptVersion: session.runtimePromptVersion }
+        : {}),
       ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
       updatedAt: new Date().toISOString(),
     };
@@ -442,6 +448,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         mode: "auto",
         executor: createExecutor(sessionId, cwd, mcpServers),
         hasStartedConversation: false,
+        runtimePromptVersion: undefined,
         conversationUrl: undefined,
         activeAbort: null,
         activePromise: null,
@@ -518,6 +525,10 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           mode: resolvedMode,
           executor: createExecutor(sessionId, resolvedCwd, mcpServers),
           hasStartedConversation: Boolean(persisted?.hasStartedConversation && persistedUrl),
+          runtimePromptVersion:
+            typeof persisted?.runtimePromptVersion === "number"
+              ? persisted.runtimePromptVersion
+              : undefined,
           conversationUrl: persistedUrl,
           activeAbort: null,
           activePromise: null,
@@ -665,10 +676,17 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       const target = resolveChatGptWebModelTarget(session.model, session.thoughtLevel);
       const useTools = session.mode !== "chat";
       let systemHeader = "";
-      if (!session.hasStartedConversation && useTools) {
+      if (
+        useTools &&
+        (!session.hasStartedConversation ||
+          session.runtimePromptVersion !== AGENT_RUNTIME_PROMPT_VERSION)
+      ) {
         const index = discoverAllPluginsAndSkills(session.cwd);
         const t3ToolNames = await session.executor.listT3CodeToolNames().catch(() => []);
-        systemHeader = `${buildAgentSystemEnvelope({
+        const upgradeBanner = session.hasStartedConversation
+          ? "[T3 Code runtime upgraded: use these updated autonomous tools and clean Markdown rules for this turn and all following turns.]\n"
+          : "";
+        systemHeader = `${upgradeBanner}${buildAgentSystemEnvelope({
           cwd: session.cwd,
           mcpServers: session.executor.listServerSummaries(),
           skills: discoverSkillsForCwd(session.cwd),
@@ -740,6 +758,9 @@ export async function runChatGptWebAcpServer(): Promise<void> {
 
         // Mark conversation established and persist conversation URL for seamless resume across restarts.
         session.hasStartedConversation = true;
+        if (useTools) {
+          session.runtimePromptVersion = AGENT_RUNTIME_PROMPT_VERSION;
+        }
         if (result.conversationUrl.startsWith(`${CHATGPT_ORIGIN}/c/`)) {
           session.conversationUrl = result.conversationUrl;
         }

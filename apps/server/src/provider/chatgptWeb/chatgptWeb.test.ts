@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Standalone ChatGPT Web ACP integration and fixture tests.
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -409,8 +410,12 @@ describe("chatgptWeb.browserEngine", () => {
       return tokens.length > 0 && tokens.every((tok) => matchSimple(el, tok));
     };
 
-    const runScript = (rootEl: MiniElement, prevCount: number) => {
-      const script = buildExtractLatestAssistantStateScript(prevCount);
+    const runScript = (
+      rootEl: MiniElement,
+      prevCount: number,
+      knownIds: ReadonlyArray<string> = [],
+    ) => {
+      const script = buildExtractLatestAssistantStateScript(prevCount, knownIds);
       const getStyle = (el: MiniElement) => ({
         display: el.hasAttribute("data-hidden-style") ? "none" : "block",
         visibility: "visible",
@@ -527,6 +532,72 @@ describe("chatgptWeb.browserEngine", () => {
     NodeAssert.match(richResult.text, /\[Docs\]\(https:\/\/example\.com\/docs\)/);
     NodeAssert.match(richResult.text, /\| File \| Size \|/);
     NodeAssert.match(richResult.text, /\| calc\.js \| 1 KB \|/);
+
+    // 4. Virtualized grouped [data-turn-key] DOM where oldest turn was evicted so count stays 3.
+    const makeGroupedTurn = (key: string, body: string, withFooter = true) =>
+      new MiniElement("div", { "data-turn-key": key }, [
+        new MiniElement("div", { "data-content-search-unit-key": `unit-${key}` }, [
+          new MiniElement("div", { "data-conversation-role": "assistant" }),
+          new MiniElement("div", {}, [
+            new MiniElement(
+              "div",
+              { class: "markdown", "data-markdown-text-style": "assistant-message" },
+              [new MiniElement("p", {}, [body])],
+            ),
+          ]),
+        ]),
+        ...(withFooter
+          ? [
+              new MiniElement("div", {}, [
+                new MiniElement("button", { "aria-label": "Feedback" }, [""]),
+              ]),
+            ]
+          : []),
+      ]);
+
+    const virtualizedGroupedDoc = new MiniElement("div", {}, [
+      makeGroupedTurn("turn-2", "Second reply"),
+      makeGroupedTurn("turn-3", "Third reply"),
+      makeGroupedTurn("turn-4", "Fourth virtualized reply"),
+    ]);
+    const virtualizedGroupedRes = runScript(virtualizedGroupedDoc, 3, [
+      "tk:turn-1",
+      "tk:turn-2",
+      "tk:turn-3",
+    ]);
+    NodeAssert.equal(virtualizedGroupedRes.hasAssistantTurn, true);
+    NodeAssert.equal(virtualizedGroupedRes.hasCompletionControl, true);
+    NodeAssert.equal(virtualizedGroupedRes.text, "Fourth virtualized reply");
+
+    // 5. Stale-turn rejection when only previously known turns are mounted.
+    const staleGroupedDoc = new MiniElement("div", {}, [
+      makeGroupedTurn("turn-1", "First reply"),
+      makeGroupedTurn("turn-2", "Second reply"),
+      makeGroupedTurn("turn-3", "Third reply"),
+    ]);
+    const staleGroupedRes = runScript(staleGroupedDoc, 3, ["tk:turn-1", "tk:turn-2", "tk:turn-3"]);
+    NodeAssert.equal(staleGroupedRes.hasAssistantTurn, false);
+    NodeAssert.equal(staleGroupedRes.text, "");
+
+    // 6. Virtualized legacy conversation-turn-N DOM where count stays 2 after eviction.
+    const virtualizedLegacyDoc = new MiniElement("div", {}, [
+      new MiniElement("article", { "data-testid": "conversation-turn-4" }, [
+        new MiniElement("div", { "data-message-author-role": "assistant" }, [
+          new MiniElement("div", { class: "markdown" }, [new MiniElement("p", {}, ["Old turn 4"])]),
+        ]),
+      ]),
+      new MiniElement("article", { "data-testid": "conversation-turn-6" }, [
+        new MiniElement("div", { "data-message-author-role": "assistant" }, [
+          new MiniElement("div", { class: "markdown" }, [new MiniElement("p", {}, ["New turn 6"])]),
+        ]),
+      ]),
+    ]);
+    const virtualizedLegacyRes = runScript(virtualizedLegacyDoc, 2, [
+      "tid:conversation-turn-2",
+      "tid:conversation-turn-4",
+    ]);
+    NodeAssert.equal(virtualizedLegacyRes.hasAssistantTurn, true);
+    NodeAssert.equal(virtualizedLegacyRes.text, "New turn 6");
   });
 });
 
@@ -696,8 +767,9 @@ describe("chatgptWeb.acpServer", () => {
       );
       NodeAssert.equal(loadedResult.modes?.currentModeId, "auto");
 
+      const legacySessionId = "01a27fa4-37a5-7b00-9920-317f1f6e60f3";
       const legacyResumed = await secondClient.call("session/resume", {
-        sessionId: "01a27fa4-37a5-7b00-9920-317f1f6e60f3",
+        sessionId: legacySessionId,
         cwd: tmpRoot,
         mcpServers: [],
       });
@@ -710,6 +782,57 @@ describe("chatgptWeb.acpServer", () => {
         "chatgpt-web/gpt-6.2-sol",
       );
       NodeAssert.equal(legacyResult.modes?.currentModeId, "auto");
+
+      // Pre-upgrade persisted session without runtimePromptVersion stays backward-compatible.
+      const preUpgradeId = "pre-upgrade-session-0001";
+      const preUpgradeHash = NodeCrypto.createHash("sha256")
+        .update(preUpgradeId)
+        .digest("hex")
+        .slice(0, 32);
+      const preUpgradeFile = NodePath.join(profileDir, "sessions", `${preUpgradeHash}.json`);
+      NodeFS.mkdirSync(NodePath.dirname(preUpgradeFile), { recursive: true });
+      NodeFS.writeFileSync(
+        preUpgradeFile,
+        JSON.stringify({
+          id: preUpgradeId,
+          cwd: tmpRoot,
+          model: "chatgpt-web/gpt-6-sol",
+          thoughtLevel: "xhigh",
+          mode: "auto",
+          hasStartedConversation: true,
+          conversationUrl: "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
+          updatedAt: "2026-12-17T00:00:00.000Z",
+        }),
+      );
+      const preUpgradeLoaded = await secondClient.call("session/load", {
+        sessionId: preUpgradeId,
+        cwd: tmpRoot,
+        mcpServers: [],
+      });
+      const preUpgradeResult = preUpgradeLoaded.result as {
+        configOptions?: Array<{ id: string; currentValue: string }>;
+        modes?: { currentModeId?: string };
+      };
+      NodeAssert.equal(
+        preUpgradeResult.configOptions?.find((c) => c.id === "model")?.currentValue,
+        "chatgpt-web/gpt-6-sol",
+      );
+      NodeAssert.equal(
+        preUpgradeResult.configOptions?.find((c) => c.id === "thought_level")?.currentValue,
+        "xhigh",
+      );
+      NodeAssert.equal(preUpgradeResult.modes?.currentModeId, "auto");
+      const rePersistedPreUpgrade = JSON.parse(NodeFS.readFileSync(preUpgradeFile, "utf8")) as {
+        hasStartedConversation?: boolean;
+        conversationUrl?: string;
+        runtimePromptVersion?: number;
+      };
+      NodeAssert.equal(rePersistedPreUpgrade.hasStartedConversation, true);
+      NodeAssert.equal(
+        rePersistedPreUpgrade.conversationUrl,
+        "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
+      );
+      NodeAssert.equal(rePersistedPreUpgrade.runtimePromptVersion, undefined);
 
       const del = await secondClient.call("session/delete", { sessionId: sessResult.sessionId });
       NodeAssert.deepEqual(del.result, {});
