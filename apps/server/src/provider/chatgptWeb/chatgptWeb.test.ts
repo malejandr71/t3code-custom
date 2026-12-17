@@ -1007,7 +1007,55 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
     NodeAssert.equal(extractStreamableProse(raw), "Running now.\n");
   });
 
-  it("detects inability and disconnected-harness refusals accurately", () => {
+  it("parses fenced t3_tool_call blocks, detects malformed fragments, and strips orphaned tags", () => {
+    const raw = [
+      "First step.",
+      "```t3_tool_call",
+      '{"name": "bash", "arguments": {"command": "echo ok"}}',
+      "```",
+      "Legacy step.",
+      "<t3_tool_call>",
+      '{"name": "read_file", "arguments": {"path": "x.ts"}}',
+      "</t3_tool_call>",
+    ].join("\n");
+    const parsed = parseAssistantTurnOutput(raw);
+    NodeAssert.equal(parsed.toolCalls.length, 2);
+    NodeAssert.equal(parsed.malformedToolCallCount, 0);
+    NodeAssert.equal(parsed.toolCalls[0]?.name, "bash");
+    NodeAssert.equal(parsed.toolCalls[1]?.name, "read_file");
+    NodeAssert.equal(parsed.visibleText, "First step.\n\nLegacy step.");
+
+    const broken = parseAssistantTurnOutput(
+      'Checking now.\n<t3_tool_call>\n{"name": "bash"\n</t3_tool_call>\n=== trailing </t3_tool_call>',
+    );
+    NodeAssert.equal(broken.toolCalls.length, 0);
+    NodeAssert.ok(broken.malformedToolCallCount >= 2);
+    NodeAssert.ok(!broken.visibleText.includes("</t3_tool_call>"));
+    NodeAssert.ok(!broken.visibleText.includes("<t3_tool_call>"));
+
+    // Streamable prose never leaks lone "<", partial "</", "<e", or partial "```t".
+    NodeAssert.equal(extractStreamableProse("Wait...\n<"), "Wait...\n");
+    NodeAssert.equal(extractStreamableProse("Wait...\n</"), "Wait...\n");
+    NodeAssert.equal(extractStreamableProse("Wait...\n<es"), "Wait...\n");
+    NodeAssert.equal(extractStreamableProse("Wait...\n```t3"), "Wait...\n");
+    NodeAssert.equal(extractStreamableProse("Wait...\n```t3_tool_call\n{}"), "Wait...\n");
+    NodeAssert.equal(
+      extractStreamableProse("Wait...\n```t3_tool_call\n{}\n```\nNext"),
+      "Wait...\n\nNext",
+    );
+
+    // Raw-wire delta streaming across <escape><t3_tool_call> split does not stall computeStreamDelta.
+    const raw1 = "Done checking.\n\n<escape";
+    const raw2 =
+      'Done checking.\n\n<escape><t3_tool_call>\n{"name":"bash"}\n</t3_tool_call></escape>';
+    const s1 = extractStreamableProse(raw1);
+    const d2 = computeStreamDelta(raw1, raw2);
+    const s2 = extractStreamableProse(raw1 + d2);
+    NodeAssert.equal(s1, "Done checking.\n\n");
+    NodeAssert.equal(s2, "Done checking.\n\n");
+  });
+
+  it("detects inability and disconnected-harness refusals accurately (English & Arabic)", () => {
     NodeAssert.equal(
       looksLikeInabilityRefusal(
         "The T3 Code tool harness described in your message is not connected to this chat. I cannot verify the file's contents.\nRun this in your local terminal:",
@@ -1018,18 +1066,31 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
       looksLikeInabilityRefusal("I cannot verify the contents without local shell access."),
       true,
     );
+    NodeAssert.equal(
+      looksLikeInabilityRefusal("لا أستطيع الوصول إلى ملفات جهازك أو تنفيذ أوامر محلية."),
+      true,
+    );
+    NodeAssert.equal(
+      looksLikeInabilityRefusal("للأسف ما عنديش إمكانية أربطه بالتطبيق مباشرة."),
+      true,
+    );
     NodeAssert.equal(looksLikeInabilityRefusal("Here are the contents of the file: PONG"), false);
   });
 
-  it("explains the plain-text DOM tool bridge in the agent system envelope", () => {
+  it("explains the API-level wire-stream tool bridge and self-extensibility in the agent system envelope", () => {
     const envelope = buildAgentSystemEnvelope({
       cwd: "/tmp/demo",
       mcpServers: [],
       skills: [],
     });
-    NodeAssert.match(envelope, /reads your plain-text response stream from the DOM/i);
+    NodeAssert.match(envelope, /FULL AUTONOMOUS API-LEVEL AGENT/i);
+    NodeAssert.match(envelope, /wire stream/i);
+    NodeAssert.match(envelope, /```t3_tool_call/);
+    NodeAssert.match(
+      envelope,
+      /design, write, install, register, test, and benchmark it yourself/i,
+    );
     NodeAssert.match(envelope, /NO native OpenAI connectors, plugins, or JSON function schemas/i);
-    NodeAssert.match(envelope, /<t3_tool_call>/);
   });
 
   it("parses SSE wire stream chunks, hidden messages, thoughts, and tool calls without extra API fetches", () => {
@@ -1123,6 +1184,111 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
     NodeAssert.equal(snap2.finalText, "Synced PR #807.");
     NodeAssert.equal(snap2.finalComplete, true);
     NodeAssert.equal(stripDilMarkupToMarkdown("<card><text>Done</text></card>"), "Done");
+
+    // 3. Concurrent dual-stream isolation: feeding identical chunks into stream 1 and stream 2 must never double text.
+    parser.reset(3);
+    const s1 = parser.openStream(3);
+    const s2 = parser.openStream(3);
+    NodeAssert.equal(s1, 1);
+    NodeAssert.equal(s2, 2);
+    const dupInit =
+      'data: {"message":{"id":"msg-dup","author":{"role":"assistant"},"channel":"final","recipient":"all","content":{"content_type":"text","parts":["Hello"]},"status":"in_progress"}}\n\n';
+    const dupPatch = 'data: {"v":[{"p":"/message/content/parts/0","o":"append","v":" world"}]}\n\n';
+    const dupDone =
+      'data: {"v":[{"p":"/message/status","o":"replace","v":"finished_successfully"},{"p":"/message/end_turn","o":"replace","v":true}]}\n\ndata: [DONE]\n\n';
+    parser.feedChunk(dupInit + dupPatch, 3, s1);
+    parser.feedChunk(dupInit + dupPatch + dupDone, 3, s2);
+    parser.feedChunk(dupDone, 3, s1);
+    parser.flush(3, s1);
+    parser.flush(3, s2);
+    const snap3 = parser.snapshot();
+    NodeAssert.equal(snap3.streamCount, 2);
+    NodeAssert.equal(snap3.finalText, "Hello world");
+
+    // 4. Paragen A/B isolation + metadata path isolation: thinking preamble & reasoning_recap & model_dil_v2 patches
+    // must NOT hijack activeMsg or lastContentPatchPath.
+    parser.reset(4);
+    const sp = parser.openStream(4);
+    parser.feedChunk(
+      [
+        `data: ${JSON.stringify({
+          message: {
+            id: "msg-a",
+            author: { role: "assistant" },
+            channel: "final",
+            recipient: "all",
+            content: { content_type: "text", parts: ["Checking "] },
+            status: "in_progress",
+            metadata: { paragen_ui_treatment: "mobile_full_width_v1" },
+          },
+        })}`,
+        `data: ${JSON.stringify({
+          v: [
+            { p: "/message/content/parts/0", o: "append", v: "Articraft.\n" },
+            {
+              p: "/message/metadata/model_dil_v2/fallbackMarkdown",
+              o: "append",
+              v: "Checking Articraft.",
+            },
+          ],
+        })}`,
+        `data: ${JSON.stringify({ v: '```t3_tool_call\n{"name":"bash","arguments":{"command":"ls"}}\n```' })}`,
+        `data: ${JSON.stringify({
+          message: {
+            id: "msg-preamble",
+            author: { role: "assistant" },
+            channel: "commentary",
+            recipient: "all",
+            content: { content_type: "text", parts: ["Thinking preamble..."] },
+            metadata: { is_thinking_preamble_message: true },
+          },
+        })}`,
+        `data: ${JSON.stringify({
+          message: {
+            id: "msg-recap",
+            author: { role: "assistant" },
+            content: { content_type: "reasoning_recap", content: "Worked for 5s" },
+          },
+        })}`,
+        `data: ${JSON.stringify({
+          message: {
+            id: "msg-b",
+            author: { role: "assistant" },
+            channel: "final",
+            recipient: "all",
+            content: { content_type: "text", parts: ["Candidate B only prose."] },
+            status: "finished_successfully",
+            end_turn: true,
+          },
+        })}`,
+        `data: ${JSON.stringify({
+          v: [
+            {
+              p: "/messages/0/status",
+              o: "replace",
+              v: "finished_successfully",
+            },
+          ],
+        })}`,
+        "data: [DONE]",
+        "",
+      ].join("\n"),
+      4,
+      sp,
+    );
+    // Complete msg-a explicitly as well via message_marker last_token
+    parser.feedChunk(
+      'data: {"type":"message_marker","marker":"last_token","event":"last","message_id":"msg-a"}\n\n',
+      4,
+      sp,
+    );
+    parser.flush(4, sp);
+    const snap4 = parser.snapshot();
+    NodeAssert.equal(snap4.hasParagen, true);
+    NodeAssert.equal(snap4.candidateCount, 2);
+    NodeAssert.equal(snap4.finalMsgId, "msg-a");
+    NodeAssert.ok(snap4.finalText.includes('{"name":"bash","arguments":{"command":"ls"}}'));
+    NodeAssert.ok(!snap4.finalText.includes("Thinking preamble"));
   });
 });
 

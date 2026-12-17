@@ -12,6 +12,7 @@ import type {
   ChatGptWebEffort,
   ChatGptWebModelTarget,
 } from "./modelCatalog.ts";
+import { parseAssistantTurnOutput } from "./toolProtocol.ts";
 
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
@@ -609,13 +610,17 @@ export interface ChatGptWireStreamState {
   readonly thoughtText: string;
   readonly errorMessage: string;
   readonly eventCount: number;
+  readonly streamCount: number;
+  readonly candidateCount: number;
+  readonly hasParagen: boolean;
 }
 
 export interface ChatGptWireParser {
   reset(turnSeq: number): void;
   markFetchStarted(turnSeq: number): boolean;
-  feedChunk(text: string, expectedTurnSeq?: number): void;
-  flush(expectedTurnSeq?: number): void;
+  openStream(turnSeq: number): number;
+  feedChunk(text: string, expectedTurnSeq?: number, streamId?: number): void;
+  flush(expectedTurnSeq?: number, streamId?: number): void;
   snapshot(): ChatGptWireStreamState;
 }
 
@@ -637,24 +642,47 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   '      lastTokenMsgId: "",',
   '      thoughtText: "",',
   '      errorMessage: "",',
-  "      eventCount: 0",
+  "      eventCount: 0,",
+  "      streamCount: 0,",
+  "      candidateCount: 0,",
+  "      hasParagen: false",
   "    };",
   "  }",
-  "  var state = emptyState(0);",
-  "  var messagesById = Object.create(null);",
-  "  var activeMsg = null;",
-  '  var lineBuf = "";',
-  '  var lastPatchPath = "/message/content/parts/0";',
-  '  var lastPatchOp = "append";',
+  "  var currentTurnSeq = 0;",
+  "  var streams = Object.create(null);",
+  "  var streamOrder = [];",
+  "  var nextStreamId = 0;",
+  "  var defaultStreamId = 0;",
   "  var thoughtChunks = Object.create(null);",
   "  var thoughtKeys = [];",
-  "  function clearFinalCandidate() {",
-  '    state.finalMsgId = "";',
-  '    state.finalText = "";',
-  '    state.finalStatus = "";',
-  "    state.finalEndTurn = false;",
-  "    state.finalIsComplete = false;",
-  "    state.finalComplete = false;",
+  '  var thoughtText = "";',
+  "  function createStream(id) {",
+  "    return {",
+  "      id: id,",
+  '      lineBuf: "",',
+  "      messagesById: Object.create(null),",
+  "      messagesBySlot: Object.create(null),",
+  "      activeMsg: null,",
+  "      lastEventMsg: null,",
+  '      lastContentPatchPath: "/message/content/parts/0",',
+  '      lastContentPatchOp: "append",',
+  "      finalCandidates: Object.create(null),",
+  "      finalCandidateOrder: [],",
+  "      commentaryFallback: null,",
+  '      finalMsgId: "",',
+  '      finalText: "",',
+  '      finalStatus: "",',
+  "      finalEndTurn: false,",
+  "      finalIsComplete: false,",
+  "      finalComplete: false,",
+  '      lastTokenMsgId: "",',
+  "      active: true,",
+  "      streamDone: false,",
+  "      hasParagen: false,",
+  "      eventCount: 0,",
+  '      errorMessage: "",',
+  '      conversationId: ""',
+  "    };",
   "  }",
   "  function buildThoughtSummary() {",
   "    var parts = [];",
@@ -675,7 +703,10 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "    } else {",
   "      thoughtChunks[key] += val;",
   "    }",
-  "    state.thoughtText = buildThoughtSummary();",
+  "    thoughtText = buildThoughtSummary();",
+  "  }",
+  "  function hasToolCallLikeText(str) {",
+  "    return /<t3_tool_call>|```(?:t3_tool_call|t3-tool-call)\\b/i.test(str);",
   "  }",
   "  function isCandidateMessage(rec) {",
   '    if (!rec || rec.role !== "assistant" || rec.hidden) return false;',
@@ -683,29 +714,98 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   '    if (rec.channel === "analysis") return false;',
   '    return rec.contentType === "text" || rec.contentType === "multimodal_text";',
   "  }",
-  "  function refreshFromCandidate(rec) {",
-  "    if (!isCandidateMessage(rec)) return;",
+  "  function isRecComplete(stream, rec) {",
+  "    if (!rec) return false;",
   '    var joined = rec.parts.join("\\n");',
-  "    state.finalMsgId = rec.id;",
-  "    state.finalText = joined;",
-  '    state.finalStatus = rec.status || "";',
-  "    state.finalEndTurn = Boolean(rec.endTurn);",
-  "    state.finalIsComplete = Boolean(rec.isComplete);",
-  "    if (",
-  "      joined.trim().length > 0 &&",
-  '      ((rec.status === "finished_successfully" && (rec.endTurn || rec.isComplete)) ||',
-  "        (state.lastTokenMsgId && state.lastTokenMsgId === rec.id))",
-  "    ) {",
-  "      state.finalComplete = true;",
-  "    }",
+  "    if (!joined.trim()) return false;",
+  '    if (rec.status === "finished_successfully" && (rec.endTurn || rec.isComplete)) return true;',
+  "    return Boolean(stream.lastTokenMsgId && stream.lastTokenMsgId === rec.id);",
   "  }",
-  "  function upsertMessagePacket(msg) {",
+  "  function selectBestCandidate(stream) {",
+  "    var chosen = null;",
+  "    var i;",
+  "    for (i = stream.finalCandidateOrder.length - 1; i >= 0; i -= 1) {",
+  "      var cTool = stream.finalCandidates[stream.finalCandidateOrder[i]];",
+  '      if (cTool && isRecComplete(stream, cTool) && hasToolCallLikeText(cTool.parts.join("\\n"))) {',
+  "        chosen = cTool;",
+  "        break;",
+  "      }",
+  "    }",
+  "    if (!chosen) {",
+  "      for (i = stream.finalCandidateOrder.length - 1; i >= 0; i -= 1) {",
+  "        var cDone = stream.finalCandidates[stream.finalCandidateOrder[i]];",
+  "        if (cDone && isRecComplete(stream, cDone)) {",
+  "          chosen = cDone;",
+  "          break;",
+  "        }",
+  "      }",
+  "    }",
+  "    if (!chosen) {",
+  "      for (i = stream.finalCandidateOrder.length - 1; i >= 0; i -= 1) {",
+  "        var cNonEmpty = stream.finalCandidates[stream.finalCandidateOrder[i]];",
+  '        if (cNonEmpty && cNonEmpty.parts.join("\\n").trim().length > 0) {',
+  "          chosen = cNonEmpty;",
+  "          break;",
+  "        }",
+  "      }",
+  "    }",
+  "    if (!chosen && stream.finalCandidateOrder.length > 0) {",
+  "      chosen = stream.finalCandidates[stream.finalCandidateOrder[stream.finalCandidateOrder.length - 1]] || null;",
+  "    }",
+  "    if (!chosen && stream.finalCandidateOrder.length === 0 && stream.commentaryFallback) {",
+  "      chosen = stream.commentaryFallback;",
+  "    }",
+  "    if (!chosen) {",
+  '      stream.finalMsgId = "";',
+  '      stream.finalText = "";',
+  '      stream.finalStatus = "";',
+  "      stream.finalEndTurn = false;",
+  "      stream.finalIsComplete = false;",
+  "      stream.finalComplete = false;",
+  "      return;",
+  "    }",
+  '    var joined = chosen.parts.join("\\n");',
+  "    stream.finalMsgId = chosen.id;",
+  "    stream.finalText = joined;",
+  '    stream.finalStatus = chosen.status || "";',
+  "    stream.finalEndTurn = Boolean(chosen.endTurn);",
+  "    stream.finalIsComplete = Boolean(chosen.isComplete);",
+  "    stream.finalComplete = isRecComplete(stream, chosen);",
+  "  }",
+  "  function refreshFromCandidate(stream, rec) {",
+  "    if (rec && rec.hidden) {",
+  "      if (Object.prototype.hasOwnProperty.call(stream.finalCandidates, rec.id)) {",
+  "        delete stream.finalCandidates[rec.id];",
+  "      }",
+  "      if (stream.commentaryFallback && stream.commentaryFallback.id === rec.id) {",
+  "        stream.commentaryFallback = null;",
+  "      }",
+  "      selectBestCandidate(stream);",
+  "      return;",
+  "    }",
+  "    if (!isCandidateMessage(rec)) return;",
+  '    if (rec.channel === "commentary") {',
+  "      stream.commentaryFallback = rec;",
+  "    } else {",
+  "      if (!Object.prototype.hasOwnProperty.call(stream.finalCandidates, rec.id)) {",
+  "        stream.finalCandidateOrder.push(rec.id);",
+  "      }",
+  "      stream.finalCandidates[rec.id] = rec;",
+  "      if (stream.finalCandidateOrder.length > 1) {",
+  "        stream.hasParagen = true;",
+  "      }",
+  "    }",
+  "    selectBestCandidate(stream);",
+  "  }",
+  "  function upsertMessagePacket(stream, msg, slotIdx) {",
   '    if (!msg || typeof msg !== "object" || !msg.id) return;',
   "    var id = String(msg.id);",
   '    var role = msg.author && msg.author.role ? String(msg.author.role) : "";',
   '    var content = msg.content && typeof msg.content === "object" ? msg.content : {};',
   '    var contentType = typeof content.content_type === "string" ? content.content_type : "text";',
   '    var meta = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {};',
+  "    if (meta.paragen_ui_treatment) stream.hasParagen = true;",
+  "    var isThinkingPreamble = Boolean(meta.is_thinking_preamble_message);",
   "    var rawParts = Array.isArray(content.parts) ? content.parts : [];",
   "    var parts = [];",
   "    for (var i = 0; i < rawParts.length; i += 1) {",
@@ -717,16 +817,23 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   '      recipient: typeof msg.recipient === "string" ? msg.recipient : "all",',
   '      channel: typeof msg.channel === "string" ? msg.channel : null,',
   "      contentType: contentType,",
-  "      hidden: Boolean(meta.is_visually_hidden_from_conversation),",
+  "      hidden: Boolean(meta.is_visually_hidden_from_conversation) || isThinkingPreamble,",
   "      parts: parts,",
   '      status: typeof msg.status === "string" ? msg.status : "",',
   "      endTurn: Boolean(msg.end_turn),",
   "      isComplete: Boolean(meta.is_complete)",
   "    };",
-  "    messagesById[id] = rec;",
-  "    activeMsg = rec;",
-  '    lastPatchPath = "/message/content/parts/0";',
-  '    lastPatchOp = "append";',
+  "    stream.messagesById[id] = rec;",
+  "    if (slotIdx !== undefined && slotIdx !== null) {",
+  "      stream.messagesBySlot[slotIdx] = rec;",
+  "    }",
+  "    stream.lastEventMsg = rec;",
+  "    if (isThinkingPreamble) {",
+  '      var preambleText = parts.join(" ").trim();',
+  "      if (preambleText) {",
+  '        recordThought("preamble:" + id, "replace", preambleText);',
+  "      }",
+  "    }",
   '    if ((contentType === "thoughts" || contentType === "reasoning_recap") && role === "assistant") {',
   "      if (Array.isArray(content.thoughts)) {",
   "        for (var ti = 0; ti < content.thoughts.length; ti += 1) {",
@@ -740,114 +847,131 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   '        recordThought("recap:" + id, "replace", content.content);',
   "      }",
   "    }",
-  "    if (rec.hidden && state.finalMsgId === rec.id) {",
-  "      clearFinalCandidate();",
+  "    if (isCandidateMessage(rec)) {",
+  "      stream.activeMsg = rec;",
+  '      stream.lastContentPatchPath = "/message/content/parts/0";',
+  '      stream.lastContentPatchOp = "append";',
+  '    } else if (role !== "user" && (!stream.activeMsg || !isCandidateMessage(stream.activeMsg))) {',
+  "      stream.activeMsg = rec;",
   "    }",
-  "    refreshFromCandidate(rec);",
+  "    refreshFromCandidate(stream, rec);",
   "  }",
-  "  function applyPatchOp(op) {",
+  "  function applyPatchOp(stream, op) {",
   '    if (!op || typeof op !== "object") return;',
+  '    var rawPath = typeof op.p === "string" ? op.p : "";',
+  '    var opName = typeof op.o === "string" ? op.o : "append";',
+  "    var targetMsg = stream.activeMsg;",
+  "    var path = rawPath;",
+  "    var slotMatch = /^\\/messages\\/(\\d+)(\\/.*)?$/.exec(rawPath);",
+  "    if (slotMatch) {",
+  "      var slotIdx = Number(slotMatch[1]);",
+  '      var restPath = slotMatch[2] || "";',
+  '      if (!restPath && op.v && typeof op.v === "object") {',
+  "        upsertMessagePacket(stream, op.v.message ? op.v.message : op.v, slotIdx);",
+  "        return;",
+  "      }",
+  '      path = "/message" + restPath;',
+  "      if (stream.messagesBySlot[slotIdx]) {",
+  "        targetMsg = stream.messagesBySlot[slotIdx];",
+  "      }",
+  "    }",
   '    if (op.v && typeof op.v === "object" && !Array.isArray(op.v)) {',
   '      if (op.v.message && typeof op.v.message === "object") {',
-  "        upsertMessagePacket(op.v.message);",
+  "        upsertMessagePacket(stream, op.v.message, slotMatch ? Number(slotMatch[1]) : undefined);",
   "        return;",
   "      }",
-  '      if ((op.p === "/message" || op.p === "") && op.v.id && op.v.author) {',
-  "        upsertMessagePacket(op.v);",
+  '      if ((path === "/message" || path === "") && op.v.id && op.v.author) {',
+  "        upsertMessagePacket(stream, op.v, slotMatch ? Number(slotMatch[1]) : undefined);",
   "        return;",
   "      }",
-  "    }",
-  "    if (!activeMsg) return;",
-  '    var path = typeof op.p === "string" ? op.p : "";',
-  '    var opName = typeof op.o === "string" ? op.o : "append";',
-  '    if (typeof op.p === "string") {',
-  "      lastPatchPath = path;",
-  "      lastPatchOp = opName;",
   "    }",
   "    var val = op.v;",
-  "    var partMatch = /^\\/message\\/content\\/parts\\/(\\d+)$/.exec(path);",
-  "    if (partMatch) {",
-  "      var idx = Number(partMatch[1]);",
-  '      while (activeMsg.parts.length <= idx) activeMsg.parts.push("");',
-  '      var sVal = typeof val === "string" ? val : "";',
-  '      if (opName === "replace" || opName === "add") {',
-  "        activeMsg.parts[idx] = sVal;",
-  "      } else {",
-  '        activeMsg.parts[idx] = (activeMsg.parts[idx] || "") + sVal;',
-  "      }",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/content/parts" && Array.isArray(val)) {',
-  '      if (opName === "replace" || opName === "add") {',
-  '        activeMsg.parts = val.map(function (item) { return typeof item === "string" ? item : ""; });',
-  "      } else {",
-  "        for (var pi = 0; pi < val.length; pi += 1) {",
-  '          activeMsg.parts.push(typeof val[pi] === "string" ? val[pi] : "");',
-  "        }",
-  "      }",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/status" && typeof val === "string") {',
-  "      activeMsg.status = val;",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/end_turn") {',
-  "      activeMsg.endTurn = Boolean(val);",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/channel") {',
-  '      activeMsg.channel = typeof val === "string" ? val : null;',
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/recipient") {',
-  '      activeMsg.recipient = typeof val === "string" ? val : "all";',
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/metadata" && val && typeof val === "object") {',
-  "      if (val.is_complete === true) activeMsg.isComplete = true;",
-  "      if (val.is_visually_hidden_from_conversation === true) {",
-  "        activeMsg.hidden = true;",
-  "        if (state.finalMsgId === activeMsg.id) clearFinalCandidate();",
-  "      }",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/metadata/is_complete") {',
-  "      activeMsg.isComplete = Boolean(val);",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
-  '    if (path === "/message/metadata/is_visually_hidden_from_conversation") {',
-  "      activeMsg.hidden = Boolean(val);",
-  "      if (activeMsg.hidden && state.finalMsgId === activeMsg.id) clearFinalCandidate();",
-  "      refreshFromCandidate(activeMsg);",
-  "      return;",
-  "    }",
+  "    var thoughtTarget = stream.lastEventMsg || targetMsg;",
   "    var thMatch = /^\\/message\\/content\\/thoughts\\/(\\d+)\\/(summary|content)$/.exec(path);",
   '    if (thMatch && typeof val === "string") {',
   '      recordThought(thMatch[2] + ":" + thMatch[1], opName, val);',
   "      return;",
   "    }",
-  '    if (path === "/message/content/content" && typeof val === "string") {',
-  '      recordThought("content:" + activeMsg.id, opName, val);',
+  '    if (path === "/message/content/content" && typeof val === "string" && thoughtTarget) {',
+  '      recordThought("content:" + thoughtTarget.id, opName, val);',
+  "      return;",
+  "    }",
+  "    if (!targetMsg) return;",
+  "    var partMatch = /^\\/message\\/content\\/parts\\/(\\d+)$/.exec(path);",
+  "    if (partMatch) {",
+  "      stream.lastContentPatchPath = path;",
+  '      stream.lastContentPatchOp = "append";',
+  "      var idx = Number(partMatch[1]);",
+  '      while (targetMsg.parts.length <= idx) targetMsg.parts.push("");',
+  '      var sVal = typeof val === "string" ? val : "";',
+  '      if (opName === "replace" || opName === "add") {',
+  "        targetMsg.parts[idx] = sVal;",
+  "      } else {",
+  '        targetMsg.parts[idx] = (targetMsg.parts[idx] || "") + sVal;',
+  "      }",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/content/parts" && Array.isArray(val)) {',
+  '      if (opName === "replace" || opName === "add") {',
+  '        targetMsg.parts = val.map(function (item) { return typeof item === "string" ? item : ""; });',
+  "      } else {",
+  "        for (var pi = 0; pi < val.length; pi += 1) {",
+  '          targetMsg.parts.push(typeof val[pi] === "string" ? val[pi] : "");',
+  "        }",
+  "      }",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/status" && typeof val === "string") {',
+  "      targetMsg.status = val;",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/end_turn") {',
+  "      targetMsg.endTurn = Boolean(val);",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/channel") {',
+  '      targetMsg.channel = typeof val === "string" ? val : null;',
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/recipient") {',
+  '      targetMsg.recipient = typeof val === "string" ? val : "all";',
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata" && val && typeof val === "object") {',
+  "      if (val.is_complete === true) targetMsg.isComplete = true;",
+  "      if (val.paragen_ui_treatment) stream.hasParagen = true;",
+  "      if (val.is_visually_hidden_from_conversation === true || val.is_thinking_preamble_message === true) {",
+  "        targetMsg.hidden = true;",
+  "      }",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata/is_complete") {',
+  "      targetMsg.isComplete = Boolean(val);",
+  "      refreshFromCandidate(stream, targetMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata/is_visually_hidden_from_conversation") {',
+  "      targetMsg.hidden = Boolean(val);",
+  "      refreshFromCandidate(stream, targetMsg);",
   "    }",
   "  }",
-  "  function handleJson(payload) {",
+  "  function handleJson(stream, payload) {",
   '    if (!payload || typeof payload !== "object") return;',
-  "    state.eventCount += 1;",
+  "    stream.eventCount += 1;",
   '    if (typeof payload.conversation_id === "string" && payload.conversation_id) {',
-  "      state.conversationId = payload.conversation_id;",
+  "      stream.conversationId = payload.conversation_id;",
   "    }",
   '    if (payload.type === "resume_conversation_token") return;',
   '    if (payload.type === "message_stream_complete") {',
-  "      state.streamDone = true;",
-  "      state.active = false;",
+  "      stream.streamDone = true;",
+  "      stream.active = false;",
   "      return;",
   "    }",
   '    if (payload.type === "message_marker") {',
@@ -856,115 +980,169 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   '        payload.event === "last" &&',
   '        typeof payload.message_id === "string"',
   "      ) {",
-  "        state.lastTokenMsgId = payload.message_id;",
-  "        if (state.finalMsgId && state.finalMsgId === payload.message_id && state.finalText.trim().length > 0) {",
-  "          state.finalComplete = true;",
-  "        }",
+  "        stream.lastTokenMsgId = payload.message_id;",
+  "        selectBestCandidate(stream);",
   "      }",
   "      return;",
   "    }",
   "    if (payload.error) {",
-  '      state.errorMessage = typeof payload.error === "string" ? payload.error : String((payload.error && payload.error.message) || "ChatGPT Web stream error");',
+  '      stream.errorMessage = typeof payload.error === "string" ? payload.error : String((payload.error && payload.error.message) || "ChatGPT Web stream error");',
   "      return;",
   "    }",
   '    if (payload.type === "error" && typeof payload.message === "string") {',
-  "      state.errorMessage = payload.message;",
+  "      stream.errorMessage = payload.message;",
   "      return;",
   "    }",
   '    if (payload.message && typeof payload.message === "object") {',
-  "      upsertMessagePacket(payload.message);",
+  "      upsertMessagePacket(stream, payload.message);",
   "      return;",
   "    }",
   "    if (",
   '      payload.v && typeof payload.v === "object" && !Array.isArray(payload.v) &&',
   '      payload.v.message && typeof payload.v.message === "object"',
   "    ) {",
-  "      upsertMessagePacket(payload.v.message);",
+  "      upsertMessagePacket(stream, payload.v.message);",
   "      return;",
   "    }",
   "    if (Array.isArray(payload.v)) {",
   "      for (var i = 0; i < payload.v.length; i += 1) {",
-  "        applyPatchOp(payload.v[i]);",
+  "        applyPatchOp(stream, payload.v[i]);",
   "      }",
   "      return;",
   "    }",
   '    if (typeof payload.p === "string") {',
-  "      applyPatchOp({ p: payload.p, o: payload.o, v: payload.v });",
+  "      applyPatchOp(stream, { p: payload.p, o: payload.o, v: payload.v });",
   "      return;",
   "    }",
-  '    if (typeof payload.v === "string" && activeMsg) {',
-  "      applyPatchOp({ p: lastPatchPath, o: lastPatchOp, v: payload.v });",
+  '    if (typeof payload.v === "string" && stream.activeMsg) {',
+  "      applyPatchOp(stream, { p: stream.lastContentPatchPath, o: stream.lastContentPatchOp, v: payload.v });",
   "    }",
   "  }",
-  "  function processLine(rawLine) {",
+  "  function processLine(stream, rawLine) {",
   "    var trimmed = rawLine.trim();",
   '    if (!trimmed || !trimmed.startsWith("data:")) return;',
   "    var data = trimmed.slice(5).trim();",
   "    if (!data) return;",
   '    if (data === "[DONE]") {',
-  "      state.streamDone = true;",
-  "      state.active = false;",
+  "      stream.streamDone = true;",
+  "      stream.active = false;",
   "      return;",
   "    }",
   "    try {",
-  "      handleJson(JSON.parse(data));",
+  "      handleJson(stream, JSON.parse(data));",
   "    } catch (e) {",
   "      void e;",
   "    }",
   "  }",
+  "  function resolveStream(expectedTurnSeq, streamId) {",
+  "    if (expectedTurnSeq !== undefined && expectedTurnSeq !== currentTurnSeq) return null;",
+  "    var sid = streamId || defaultStreamId;",
+  "    if (!sid || !streams[sid]) return null;",
+  "    return streams[sid];",
+  "  }",
+  "  function openStreamInternal(turnSeq) {",
+  "    if (turnSeq && currentTurnSeq && turnSeq !== currentTurnSeq) return 0;",
+  "    if (!currentTurnSeq && turnSeq) currentTurnSeq = turnSeq;",
+  "    nextStreamId += 1;",
+  "    var sid = nextStreamId;",
+  "    streams[sid] = createStream(sid);",
+  "    streamOrder.push(sid);",
+  "    if (!defaultStreamId) defaultStreamId = sid;",
+  "    return sid;",
+  "  }",
   "  return {",
   "    reset: function (turnSeq) {",
-  "      state = emptyState(turnSeq);",
-  "      messagesById = Object.create(null);",
-  "      activeMsg = null;",
-  '      lineBuf = "";',
-  '      lastPatchPath = "/message/content/parts/0";',
-  '      lastPatchOp = "append";',
+  "      currentTurnSeq = turnSeq || 0;",
+  "      streams = Object.create(null);",
+  "      streamOrder = [];",
+  "      nextStreamId = 0;",
+  "      defaultStreamId = 0;",
   "      thoughtChunks = Object.create(null);",
   "      thoughtKeys = [];",
+  '      thoughtText = "";',
+  "    },",
+  "    openStream: function (turnSeq) {",
+  "      return openStreamInternal(turnSeq);",
   "    },",
   "    markFetchStarted: function (turnSeq) {",
-  "      if (turnSeq && state.turnSeq && turnSeq !== state.turnSeq) return false;",
-  "      state.sawFetch = true;",
-  "      state.active = true;",
-  "      state.streamDone = false;",
-  "      return true;",
+  "      if (turnSeq && currentTurnSeq && turnSeq !== currentTurnSeq) return false;",
+  "      if (defaultStreamId && streams[defaultStreamId]) {",
+  "        streams[defaultStreamId].active = true;",
+  "        streams[defaultStreamId].streamDone = false;",
+  "        return true;",
+  "      }",
+  "      return openStreamInternal(turnSeq) > 0;",
   "    },",
-  "    feedChunk: function (text, expectedTurnSeq) {",
-  "      if (expectedTurnSeq !== undefined && expectedTurnSeq !== state.turnSeq) return;",
-  "      if (!text) return;",
-  "      lineBuf += text;",
+  "    feedChunk: function (text, expectedTurnSeq, streamId) {",
+  "      var stream = resolveStream(expectedTurnSeq, streamId);",
+  "      if (!stream || !text) return;",
+  "      stream.lineBuf += text;",
   "      var nlIdx;",
-  '      while ((nlIdx = lineBuf.indexOf("\\n")) !== -1) {',
-  "        var line = lineBuf.slice(0, nlIdx);",
-  "        lineBuf = lineBuf.slice(nlIdx + 1);",
-  "        processLine(line);",
+  '      while ((nlIdx = stream.lineBuf.indexOf("\\n")) !== -1) {',
+  "        var line = stream.lineBuf.slice(0, nlIdx);",
+  "        stream.lineBuf = stream.lineBuf.slice(nlIdx + 1);",
+  "        processLine(stream, line);",
   "      }",
   "    },",
-  "    flush: function (expectedTurnSeq) {",
-  "      if (expectedTurnSeq !== undefined && expectedTurnSeq !== state.turnSeq) return;",
-  "      if (lineBuf.trim()) processLine(lineBuf);",
-  '      lineBuf = "";',
-  "      state.streamDone = true;",
-  "      state.active = false;",
+  "    flush: function (expectedTurnSeq, streamId) {",
+  "      var stream = resolveStream(expectedTurnSeq, streamId);",
+  "      if (!stream) return;",
+  "      if (stream.lineBuf.trim()) processLine(stream, stream.lineBuf);",
+  '      stream.lineBuf = "";',
+  "      stream.streamDone = true;",
+  "      stream.active = false;",
   "    },",
   "    snapshot: function () {",
+  "      var best = null;",
+  "      var anyActive = false;",
+  "      var allDone = streamOrder.length > 0;",
+  "      var maxCandidates = 0;",
+  "      var anyParagen = false;",
+  "      var totalEvents = 0;",
+  '      var lastErr = "";',
+  '      var convId = "";',
+  "      for (var i = 0; i < streamOrder.length; i += 1) {",
+  "        var st = streams[streamOrder[i]];",
+  "        if (!st) continue;",
+  "        if (st.active) anyActive = true;",
+  "        if (!st.streamDone) allDone = false;",
+  "        if (st.finalCandidateOrder.length > maxCandidates) maxCandidates = st.finalCandidateOrder.length;",
+  "        if (st.hasParagen) anyParagen = true;",
+  "        totalEvents += st.eventCount;",
+  "        if (st.errorMessage) lastErr = st.errorMessage;",
+  "        if (st.conversationId) convId = st.conversationId;",
+  "        if (st.finalComplete && st.finalText.trim().length > 0) {",
+  "          best = st;",
+  "        } else if (st.finalText.trim().length > 0 && (!best || !best.finalComplete)) {",
+  "          best = st;",
+  "        } else if (!best) {",
+  "          best = st;",
+  "        }",
+  "      }",
+  "      if (!best) {",
+  "        var empty = emptyState(currentTurnSeq);",
+  "        empty.thoughtText = thoughtText;",
+  "        return empty;",
+  "      }",
   "      return {",
-  "        turnSeq: state.turnSeq,",
-  "        sawFetch: state.sawFetch,",
-  "        active: state.active,",
-  "        streamDone: state.streamDone,",
-  "        conversationId: state.conversationId,",
-  "        finalMsgId: state.finalMsgId,",
-  "        finalText: state.finalText,",
-  "        finalStatus: state.finalStatus,",
-  "        finalEndTurn: state.finalEndTurn,",
-  "        finalIsComplete: state.finalIsComplete,",
-  "        finalComplete: state.finalComplete,",
-  "        lastTokenMsgId: state.lastTokenMsgId,",
-  "        thoughtText: state.thoughtText,",
-  "        errorMessage: state.errorMessage,",
-  "        eventCount: state.eventCount",
+  "        turnSeq: currentTurnSeq,",
+  "        sawFetch: streamOrder.length > 0,",
+  "        active: anyActive,",
+  "        streamDone: allDone,",
+  "        conversationId: best.conversationId || convId,",
+  "        finalMsgId: best.finalMsgId,",
+  "        finalText: best.finalText,",
+  "        finalStatus: best.finalStatus,",
+  "        finalEndTurn: best.finalEndTurn,",
+  "        finalIsComplete: best.finalIsComplete,",
+  "        finalComplete: best.finalComplete,",
+  "        lastTokenMsgId: best.lastTokenMsgId,",
+  "        thoughtText: thoughtText,",
+  "        errorMessage: best.errorMessage || lastErr,",
+  "        eventCount: totalEvents,",
+  "        streamCount: streamOrder.length,",
+  "        candidateCount: maxCandidates,",
+  "        hasParagen: anyParagen",
   "      };",
   "    }",
   "  };",
@@ -1008,7 +1186,8 @@ export function buildConversationStreamTapScript(): string {
     '        var ct = (res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "") || "";',
     '        if (ct.toLowerCase().indexOf("text/event-stream") !== -1 && res.body) {',
     "          var streamSeq = parser.snapshot().turnSeq;",
-    "          if (parser.markFetchStarted(streamSeq)) {",
+    "          var sid = parser.openStream(streamSeq);",
+    "          if (sid > 0) {",
     "            var origBody = res.body;",
     '            if (typeof origBody.pipeThrough === "function" && typeof TransformStream === "function") {',
     "              var dec = new TextDecoder();",
@@ -1019,7 +1198,7 @@ export function buildConversationStreamTapScript(): string {
     "                  transform: function (chunk, controller) {",
     "                    try {",
     '                      var text = typeof chunk === "string" ? chunk : dec.decode(chunk, { stream: true });',
-    "                      parser.feedChunk(text, streamSeq);",
+    "                      parser.feedChunk(text, streamSeq, sid);",
     "                    } catch (e) {",
     "                      void e;",
     "                    }",
@@ -1028,8 +1207,8 @@ export function buildConversationStreamTapScript(): string {
     "                  flush: function () {",
     "                    try {",
     "                      var rem = dec.decode();",
-    "                      if (rem) parser.feedChunk(rem, streamSeq);",
-    "                      parser.flush(streamSeq);",
+    "                      if (rem) parser.feedChunk(rem, streamSeq, sid);",
+    "                      parser.flush(streamSeq, sid);",
     "                    } catch (e) {",
     "                      void e;",
     "                    }",
@@ -1060,11 +1239,11 @@ export function buildConversationStreamTapScript(): string {
     "                    try {",
     "                      if (step && step.done) {",
     "                        var tail = readerDec.decode();",
-    "                        if (tail) parser.feedChunk(tail, streamSeq);",
-    "                        parser.flush(streamSeq);",
+    "                        if (tail) parser.feedChunk(tail, streamSeq, sid);",
+    "                        parser.flush(streamSeq, sid);",
     "                      } else if (step && step.value) {",
     '                        var chunkText = typeof step.value === "string" ? step.value : readerDec.decode(step.value, { stream: true });',
-    "                        parser.feedChunk(chunkText, streamSeq);",
+    "                        parser.feedChunk(chunkText, streamSeq, sid);",
     "                      }",
     "                    } catch (e) {",
     "                      void e;",
@@ -1104,6 +1283,9 @@ function emptyWireStreamState(turnSeq = 0): ChatGptWireStreamState {
     thoughtText: "",
     errorMessage: "",
     eventCount: 0,
+    streamCount: 0,
+    candidateCount: 0,
+    hasParagen: false,
   };
 }
 
@@ -1135,7 +1317,7 @@ async function readWireStreamState(page: Page, turnSeq: number): Promise<ChatGpt
 }
 
 export function hasToolCallMarkup(text: string): boolean {
-  return /<t3_tool_call>|```t3_tool_call\b/i.test(text);
+  return /<t3_tool_call>|```(?:t3_tool_call|t3-tool-call)\b/i.test(text);
 }
 
 export function hasDilMarkup(text: string): boolean {
@@ -1620,6 +1802,9 @@ export class ChatGptWebBrowserEngine {
 
         const initialSnapshot = await readTurnSnapshot(page);
 
+        if (turn.newConversation === false) {
+          await dismissParagenChooserIfPresent(page);
+        }
         if (turn.imagePaths && turn.imagePaths.length > 0) {
           await attachImagesToComposer(page, turn.imagePaths, turn.signal);
         }
@@ -1702,13 +1887,12 @@ export class ChatGptWebBrowserEngine {
             .isVisible()
             .catch(() => false);
           const streamBusy = activeStreams.size > 0;
-          const wireCleaned = wire.finalText.replace(/<\/?escape>/gi, "");
           const useWireForStream =
-            wireCleaned.trim().length > 0 &&
-            (hasToolCallMarkup(wireCleaned) || !hasDilMarkup(wireCleaned));
-          const effectiveText = useWireForStream ? wireCleaned : state.text;
+            wire.finalText.trim().length > 0 &&
+            (hasToolCallMarkup(wire.finalText) || !hasDilMarkup(wire.finalText));
+          const effectiveText = useWireForStream ? wire.finalText : state.text;
           const streamCandidate = useWireForStream
-            ? wireCleaned
+            ? wire.finalText
             : stopping || streamBusy
               ? trimUnfinishedTailBlock(state.text)
               : state.text;
@@ -1731,7 +1915,7 @@ export class ChatGptWebBrowserEngine {
             throw new Error("ChatGPT Web did not start a response after prompt submission.");
           }
 
-          if (wire.finalComplete && wireCleaned.trim().length > 0) {
+          if (wire.finalComplete && wire.finalText.trim().length > 0) {
             if (stopping) {
               await waitForStopGone(page, 4_000, turn.signal);
             }
@@ -1794,6 +1978,7 @@ export class ChatGptWebBrowserEngine {
         }
 
         const wireText = finalWire.finalText.replace(/<\/?escape>/gi, "").trim();
+        const parsedWire = parseAssistantTurnOutput(wireText);
         let resolvedText = "";
         let resolvedMsgId = finalWire.finalMsgId;
 
@@ -1804,18 +1989,30 @@ export class ChatGptWebBrowserEngine {
           (wireText.length > 0 || finalState.hasCompletionControl)
         ) {
           resolvedText = domText;
-        } else if (
-          (!domText.trim() || (!wireText && !finalState.hasCompletionControl)) &&
-          Date.now() >= this.serverApiRateLimitedUntil
-        ) {
+        }
+
+        const needsServerRecovery =
+          finalWire.hasParagen ||
+          finalWire.candidateCount > 1 ||
+          (parsedWire.malformedToolCallCount > 0 && parsedWire.toolCalls.length === 0) ||
+          !resolvedText.trim();
+
+        if (needsServerRecovery && Date.now() >= this.serverApiRateLimitedUntil) {
           const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
             () => null,
           );
           if (serverMsg?.rateLimited) {
             this.serverApiRateLimitedUntil = Date.now() + 60_000;
           } else if (serverMsg && serverMsg.id !== prevServerMsgId && serverMsg.markdown) {
-            resolvedText = serverMsg.markdown;
-            resolvedMsgId = serverMsg.id;
+            if (
+              finalWire.hasParagen ||
+              finalWire.candidateCount > 1 ||
+              (parsedWire.malformedToolCallCount > 0 && parsedWire.toolCalls.length === 0) ||
+              !resolvedText.trim()
+            ) {
+              resolvedText = serverMsg.markdown;
+              resolvedMsgId = serverMsg.id;
+            }
           }
         }
 
@@ -2118,6 +2315,19 @@ async function setSliderEffortInMenu(
   for (let step = 0; step < Math.abs(delta); step += 1) {
     await page.keyboard.press(key);
     await sleep(60);
+  }
+}
+
+async function dismissParagenChooserIfPresent(page: Page): Promise<void> {
+  const chooser = page
+    .locator(
+      'button:has-text("I prefer this response"), button:has-text("Prefer this response"), button[data-testid*="paragen-prefer"]',
+    )
+    .filter({ visible: true })
+    .first();
+  if ((await chooser.count().catch(() => 0)) > 0) {
+    await chooser.click({ force: true, timeout: 2_000 }).catch(() => {});
+    await sleep(250);
   }
 }
 
@@ -2813,7 +3023,15 @@ export async function fetchLatestServerAssistantMarkdown(
             seen.add(nodeId);
             const node = mapping[nodeId];
             const msg = node && node.message;
-            if (msg && msg.author && msg.author.role === "assistant" && msg.content && msg.content.content_type === "text" && Array.isArray(msg.content.parts)) {
+            if (
+              msg &&
+              msg.author &&
+              msg.author.role === "assistant" &&
+              !(msg.metadata && (msg.metadata.is_thinking_preamble_message || msg.metadata.is_visually_hidden_from_conversation)) &&
+              msg.content &&
+              msg.content.content_type === "text" &&
+              Array.isArray(msg.content.parts)
+            ) {
               const joined = msg.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
               if (joined) {
                 chosen = msg;
@@ -2825,7 +3043,16 @@ export async function fetchLatestServerAssistantMarkdown(
           if (!chosen) {
             const allMsgs = Object.values(mapping)
               .map((n) => n && n.message)
-              .filter((m) => m && m.author && m.author.role === "assistant" && m.content && m.content.content_type === "text" && Array.isArray(m.content.parts));
+              .filter(
+                (m) =>
+                  m &&
+                  m.author &&
+                  m.author.role === "assistant" &&
+                  !(m.metadata && (m.metadata.is_thinking_preamble_message || m.metadata.is_visually_hidden_from_conversation)) &&
+                  m.content &&
+                  m.content.content_type === "text" &&
+                  Array.isArray(m.content.parts),
+              );
             allMsgs.sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0));
             for (const m of allMsgs) {
               const joined = m.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
