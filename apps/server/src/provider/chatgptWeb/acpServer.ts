@@ -10,6 +10,7 @@ import {
   ChatGptAuthRequiredError,
   ChatGptTurnCancelledError,
   ChatGptWebBrowserEngine,
+  computeStreamDelta,
   expandHome,
   hasAuthenticatedStorageState,
   readSessionState,
@@ -710,16 +711,23 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           onDelta: (delta) => {
             if (!delta) return;
             rawBuffer += delta;
+            // Buffer short initial refusals so an auto-retried turn never flashes a false inability message.
+            if (
+              useTools &&
+              !sentRefusalRetry &&
+              rawBuffer.length < 400 &&
+              looksLikeInabilityRefusal(rawBuffer)
+            ) {
+              return;
+            }
             const nextSafe = extractStreamableProse(rawBuffer).replace(/^\n+/, "");
-            if (nextSafe.length > streamedText.length && nextSafe.startsWith(streamedText)) {
-              const chunk = nextSafe.slice(streamedText.length);
+            const chunk = computeStreamDelta(streamedText, nextSafe);
+            if (chunk.length > 0) {
               streamedText = nextSafe;
-              if (chunk.length > 0) {
-                emitSessionUpdate(session.id, {
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: chunk },
-                });
-              }
+              emitSessionUpdate(session.id, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: chunk },
+              });
             }
           },
         });
@@ -732,22 +740,31 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         writePersistedSession(profileDir, session);
 
         const parsed = parseAssistantTurnOutput(result.text);
-        if (streamedText.length === 0 && parsed.visibleText.length > 0) {
+
+        if (
+          parsed.toolCalls.length === 0 &&
+          useTools &&
+          !sentRefusalRetry &&
+          looksLikeInabilityRefusal(parsed.visibleText)
+        ) {
+          sentRefusalRetry = true;
+          nextPromptText = [
+            "<t3_system_reminder>",
+            "This automated follow-up proves the T3 Code DOM bridge IS LIVE AND CONNECTED right now.",
+            "T3 Code intentionally reads plain-text <t3_tool_call> tags instead of native OpenAI plugins or connectors.",
+            "Do NOT claim inability or tell the user to run local commands. Output ONLY the required <t3_tool_call>...</t3_tool_call> block(s) now to receive <t3_tool_results>.",
+            "</t3_system_reminder>",
+          ].join("\n");
+          nextImages = [];
+          continue;
+        }
+
+        const remainder = computeStreamDelta(streamedText, parsed.visibleText);
+        if (remainder.length > 0) {
           emitSessionUpdate(session.id, {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: parsed.visibleText },
+            content: { type: "text", text: remainder },
           });
-        } else if (
-          parsed.visibleText.length > streamedText.length &&
-          parsed.visibleText.startsWith(streamedText)
-        ) {
-          const remainder = parsed.visibleText.slice(streamedText.length);
-          if (remainder.length > 0) {
-            emitSessionUpdate(session.id, {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: remainder },
-            });
-          }
         }
 
         if (parsed.thoughtText && parsed.thoughtText !== lastThought) {
@@ -758,13 +775,6 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         }
 
         if (parsed.toolCalls.length === 0) {
-          if (useTools && !sentRefusalRetry && looksLikeInabilityRefusal(parsed.visibleText)) {
-            sentRefusalRetry = true;
-            nextPromptText =
-              "<t3_system_reminder>\nYou DO have full access to local files, bash/sudo, view_image, and MCP tools via <t3_tool_call> as defined in <t3_agent_runtime>. Do NOT claim inability. Fulfill the user's request by invoking <t3_tool_call> now.\n</t3_system_reminder>";
-            nextImages = [];
-            continue;
-          }
           writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
           return;
         }
