@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "..", "..");
+const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
+const REPO_ROOT = NodePath.resolve(__dirname, "..", "..");
 const HOME_DIR = process.env.T3CODE_REAL_HOME || process.env.HOME || "/home/okaab";
-const T3_OPT_DIR = path.join(HOME_DIR, ".local", "opt", "t3code");
+const T3_OPT_DIR = NodePath.join(HOME_DIR, ".local", "opt", "t3code");
 
 function parseArgs(argv) {
   const args = {};
@@ -22,15 +22,15 @@ function parseArgs(argv) {
 }
 
 function findLatestBaseAppImage() {
-  if (!fs.existsSync(T3_OPT_DIR)) {
+  if (!NodeFS.existsSync(T3_OPT_DIR)) {
     throw new Error(`T3 Code opt directory not found: ${T3_OPT_DIR}`);
   }
   const candidates = fs
     .readdirSync(T3_OPT_DIR)
     .filter((f) => /^T3-Code-.*-original\.AppImage\.bak$/.test(f))
     .map((f) => {
-      const full = path.join(T3_OPT_DIR, f);
-      return { full, mtimeMs: fs.statSync(full).mtimeMs };
+      const full = NodePath.join(T3_OPT_DIR, f);
+      return { full, mtimeMs: NodeFS.statSync(full).mtimeMs };
     })
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   if (candidates.length === 0) {
@@ -41,7 +41,7 @@ function findLatestBaseAppImage() {
 
 function detectSquashfsOffset(appImagePath) {
   try {
-    const out = execFileSync(appImagePath, ["--appimage-offset"], {
+    const out = NodeChildProcess.execFileSync(appImagePath, ["--appimage-offset"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -54,11 +54,11 @@ function detectSquashfsOffset(appImagePath) {
   }
 
   const magic = Buffer.from("hsqs", "ascii");
-  const fd = fs.openSync(appImagePath, "r");
+  const fd = NodeFS.openSync(appImagePath, "r");
   try {
-    const maxScan = Math.min(fs.fstatSync(fd).size, 4 * 1024 * 1024);
+    const maxScan = Math.min(NodeFS.fstatSync(fd).size, 4 * 1024 * 1024);
     const buf = Buffer.alloc(maxScan);
-    fs.readSync(fd, buf, 0, maxScan, 0);
+    NodeFS.readSync(fd, buf, 0, maxScan, 0);
     let idx = 0;
     while ((idx = buf.indexOf(magic, idx)) !== -1) {
       // SquashFS v4 superblock has s_major == 4 at offset +28 (little-endian uint16)
@@ -68,40 +68,45 @@ function detectSquashfsOffset(appImagePath) {
       idx += 1;
     }
   } finally {
-    fs.closeSync(fd);
+    NodeFS.closeSync(fd);
   }
   throw new Error(`Could not detect SquashFS offset in ${appImagePath}`);
 }
 
 const cli = parseArgs(process.argv.slice(2));
 const ORIG_APPIMAGE = cli.base || findLatestBaseAppImage();
-const OUT_APPIMAGE = cli.out || path.join(T3_OPT_DIR, "T3-Code-x86_64.AppImage.new");
-const NEW_SERVER_DIST = cli.dist || path.join(REPO_ROOT, "apps", "server", "dist");
+const OUT_APPIMAGE = cli.out || NodePath.join(T3_OPT_DIR, "T3-Code-x86_64.AppImage.new");
+const NEW_SERVER_DIST = cli.dist || NodePath.join(REPO_ROOT, "apps", "server", "dist");
+const NEW_WEB_DIST = NodePath.join(REPO_ROOT, "apps", "web", "dist");
 const BLOCK_SIZE = 4 * 1024 * 1024;
 const WORK_DIR = `/tmp/t3-repack-${Date.now()}`;
 
-if (!fs.existsSync(ORIG_APPIMAGE)) {
+if (!NodeFS.existsSync(ORIG_APPIMAGE)) {
   throw new Error(`Base AppImage not found: ${ORIG_APPIMAGE}`);
 }
-if (!fs.existsSync(NEW_SERVER_DIST)) {
+if (!NodeFS.existsSync(NEW_SERVER_DIST)) {
   throw new Error(`Built server dist not found: ${NEW_SERVER_DIST}`);
 }
 
 const ELF_OFFSET = detectSquashfsOffset(ORIG_APPIMAGE);
 console.log(`Base AppImage: ${ORIG_APPIMAGE} (SquashFS offset: ${ELF_OFFSET})`);
 
-fs.mkdirSync(WORK_DIR, { recursive: true });
-const squashDir = path.join(WORK_DIR, "squashfs-root");
+NodeFS.mkdirSync(WORK_DIR, { recursive: true });
+const squashDir = NodePath.join(WORK_DIR, "squashfs-root");
 
 try {
   console.log("[1/5] Extracting original AppImage squashfs...");
-  execFileSync("unsquashfs", ["-o", String(ELF_OFFSET), "-d", squashDir, ORIG_APPIMAGE], {
-    stdio: "inherit",
-  });
+  NodeChildProcess.execFileSync(
+    "unsquashfs",
+    ["-o", String(ELF_OFFSET), "-d", squashDir, ORIG_APPIMAGE],
+    {
+      stdio: "inherit",
+    },
+  );
 
   console.log("[2/5] Surgically replacing apps/server/dist inside resources/app.asar...");
-  const asarPath = path.join(squashDir, "resources", "app.asar");
-  const origAsar = fs.readFileSync(asarPath);
+  const asarPath = NodePath.join(squashDir, "resources", "app.asar");
+  const origAsar = NodeFS.readFileSync(asarPath);
 
   const headerSize = origAsar.readUInt32LE(4);
   const headerStrLen = origAsar.readUInt32LE(12);
@@ -109,7 +114,7 @@ try {
   const origDataOffset = 8 + headerSize;
 
   function sha256(buf) {
-    return crypto.createHash("sha256").update(buf).digest("hex");
+    return NodeCrypto.createHash("sha256").update(buf).digest("hex");
   }
 
   function makeIntegrity(buf) {
@@ -159,12 +164,12 @@ try {
       .sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       if (e.name.endsWith(".map")) continue;
-      const full = path.join(dir, e.name);
+      const full = NodePath.join(dir, e.name);
       if (e.isDirectory()) {
         files[e.name] = buildTreeFromDisk(full);
       } else if (e.isFile()) {
-        const buf = fs.readFileSync(full);
-        const st = fs.statSync(full);
+        const buf = NodeFS.readFileSync(full);
+        const st = NodeFS.statSync(full);
         const { offset, size } = appendData(buf);
         const entry = {
           size,
@@ -183,7 +188,13 @@ try {
   function rebuildNode(node, relParts) {
     const rel = relParts.join("/");
     if (rel === "apps/server/dist") {
-      return buildTreeFromDisk(NEW_SERVER_DIST);
+      const serverTree = buildTreeFromDisk(NEW_SERVER_DIST);
+      if (NodeFS.existsSync(NodePath.join(NEW_WEB_DIST, "index.html"))) {
+        serverTree.files.client = buildTreeFromDisk(NEW_WEB_DIST);
+      } else if (node.files?.client) {
+        serverTree.files.client = copyTreeFromOrig(node.files.client);
+      }
+      return serverTree;
     }
     if (node.files) {
       const files = {};
@@ -206,45 +217,57 @@ try {
   headerBuf.writeUInt32LE(4 + newHeaderStrPadded.length, 8);
   headerBuf.writeUInt32LE(newHeaderStr.length, 12);
 
-  const outFd = fs.openSync(asarPath, "w");
-  fs.writeSync(outFd, headerBuf);
-  fs.writeSync(outFd, newHeaderStrPadded);
+  const outFd = NodeFS.openSync(asarPath, "w");
+  NodeFS.writeSync(outFd, headerBuf);
+  NodeFS.writeSync(outFd, newHeaderStrPadded);
   for (const chunk of dataChunks) {
-    fs.writeSync(outFd, chunk);
+    NodeFS.writeSync(outFd, chunk);
   }
-  fs.closeSync(outFd);
-  console.log(`  Wrote new app.asar (${(fs.statSync(asarPath).size / (1024 * 1024)).toFixed(1)} MB)`);
+  NodeFS.closeSync(outFd);
+  console.log(
+    `  Wrote new app.asar (${(NodeFS.statSync(asarPath).size / (1024 * 1024)).toFixed(1)} MB)`,
+  );
 
   console.log("[3/5] Clearing stale server-compile-cache...");
-  fs.rmSync(path.join(squashDir, "resources", "server-compile-cache"), {
+  NodeFS.rmSync(NodePath.join(squashDir, "resources", "server-compile-cache"), {
     recursive: true,
     force: true,
   });
 
   console.log("[4/5] Building new zstd squashfs...");
-  const newSqfs = path.join(WORK_DIR, "new.sqfs");
-  execFileSync(
+  const newSqfs = NodePath.join(WORK_DIR, "new.sqfs");
+  NodeChildProcess.execFileSync(
     "mksquashfs",
-    [squashDir, newSqfs, "-comp", "zstd", "-b", "131072", "-noappend", "-root-owned", "-no-progress"],
+    [
+      squashDir,
+      newSqfs,
+      "-comp",
+      "zstd",
+      "-b",
+      "131072",
+      "-noappend",
+      "-root-owned",
+      "-no-progress",
+    ],
     { stdio: "inherit" },
   );
 
   console.log("[5/5] Prepending original ELF runtime header...");
-  const origFd = fs.openSync(ORIG_APPIMAGE, "r");
+  const origFd = NodeFS.openSync(ORIG_APPIMAGE, "r");
   const elfHeader = Buffer.alloc(ELF_OFFSET);
-  fs.readSync(origFd, elfHeader, 0, ELF_OFFSET, 0);
-  fs.closeSync(origFd);
+  NodeFS.readSync(origFd, elfHeader, 0, ELF_OFFSET, 0);
+  NodeFS.closeSync(origFd);
 
-  const appOut = fs.openSync(OUT_APPIMAGE, "w");
-  fs.writeSync(appOut, elfHeader);
-  const sqfsBuf = fs.readFileSync(newSqfs);
-  fs.writeSync(appOut, sqfsBuf);
-  fs.closeSync(appOut);
-  fs.chmodSync(OUT_APPIMAGE, 0o755);
+  const appOut = NodeFS.openSync(OUT_APPIMAGE, "w");
+  NodeFS.writeSync(appOut, elfHeader);
+  const sqfsBuf = NodeFS.readFileSync(newSqfs);
+  NodeFS.writeSync(appOut, sqfsBuf);
+  NodeFS.closeSync(appOut);
+  NodeFS.chmodSync(OUT_APPIMAGE, 0o755);
 
   console.log(
-    `DONE! Wrote ${OUT_APPIMAGE} (${(fs.statSync(OUT_APPIMAGE).size / (1024 * 1024)).toFixed(1)} MB)`,
+    `DONE! Wrote ${OUT_APPIMAGE} (${(NodeFS.statSync(OUT_APPIMAGE).size / (1024 * 1024)).toFixed(1)} MB)`,
   );
 } finally {
-  fs.rmSync(WORK_DIR, { recursive: true, force: true });
+  NodeFS.rmSync(WORK_DIR, { recursive: true, force: true });
 }
