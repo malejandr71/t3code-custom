@@ -23,6 +23,7 @@ import {
 import { ChatGptWebToolExecutor, type SessionMcpServerConfig } from "./toolExecutor.ts";
 import {
   buildAgentSystemEnvelope,
+  discoverAllPluginsAndSkills,
   discoverSkillsForCwd,
   extractStreamableProse,
   looksLikeInabilityRefusal,
@@ -31,7 +32,7 @@ import {
 
 const AUTH_METHOD_SIGNIN = "chatgpt-browser-signin";
 const AUTH_METHOD_FRESH = "chatgpt-browser-fresh";
-const MAX_TOOL_ROUNDS = 25;
+const MAX_TOOL_ROUNDS = 80;
 
 const LEGACY_CHATGPT_MODEL_ALIASES: Readonly<Record<string, string>> = {
   "chatgpt-web/gpt-6.2-sol-instant": "chatgpt-web/gpt-6.2-instant",
@@ -663,14 +664,19 @@ export async function runChatGptWebAcpServer(): Promise<void> {
 
       const target = resolveChatGptWebModelTarget(session.model, session.thoughtLevel);
       const useTools = session.mode !== "chat";
-      const systemHeader =
-        !session.hasStartedConversation && useTools
-          ? `${buildAgentSystemEnvelope({
-              cwd: session.cwd,
-              mcpServers: session.executor.listServerSummaries(),
-              skills: discoverSkillsForCwd(session.cwd),
-            })}\n\n`
-          : "";
+      let systemHeader = "";
+      if (!session.hasStartedConversation && useTools) {
+        const index = discoverAllPluginsAndSkills(session.cwd);
+        const t3ToolNames = await session.executor.listT3CodeToolNames().catch(() => []);
+        systemHeader = `${buildAgentSystemEnvelope({
+          cwd: session.cwd,
+          mcpServers: session.executor.listServerSummaries(),
+          skills: discoverSkillsForCwd(session.cwd),
+          pluginCount: index.pluginCount,
+          skillCount: index.skillCount,
+          t3CodeToolCount: t3ToolNames.length,
+        })}\n\n`;
+      }
 
       let nextPromptText = `${systemHeader}${userText}`;
       let nextImages: ReadonlyArray<string> = initialImages;
@@ -759,7 +765,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           continue;
         }
 
-        const remainder = computeStreamDelta(streamedText, parsed.visibleText);
+        const remainder = computeUnstreamedRemainder(streamedText, parsed.visibleText);
         if (remainder.length > 0) {
           emitSessionUpdate(session.id, {
             sessionUpdate: "agent_message_chunk",
@@ -792,8 +798,11 @@ export async function runChatGptWebAcpServer(): Promise<void> {
             session.mode === "plan" &&
             (call.name === "bash" ||
               call.name === "shell" ||
+              call.name === "run_command" ||
               call.name === "write_file" ||
-              call.name === "edit_file")
+              call.name === "edit_file" ||
+              call.name === "delete_file" ||
+              call.name === "move_file")
           ) {
             resultBlocks.push(
               `<tool_result name="${call.name}" status="error">\nSession is in Read-Only Plan mode; mutating tools (${call.name}) are disabled.\n</tool_result>`,
@@ -809,7 +818,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           }
         }
 
-        nextPromptText = `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task. If more tools are needed, emit <t3_tool_call>; otherwise provide the final concise answer.`;
+        nextPromptText = `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task. If more tools are needed, emit <t3_tool_call>; otherwise provide a thorough, verified answer using clean GitHub-Flavored Markdown only (no <card>, <box>, <row>, <icon>, <text>, <caption>, or <escape> tags).`;
         nextImages = attachedImages;
       }
 
@@ -920,6 +929,44 @@ export async function runChatGptWebAcpServer(): Promise<void> {
   }
 
   await cleanup();
+}
+
+function computeUnstreamedRemainder(streamedText: string, finalVisible: string): string {
+  const direct = computeStreamDelta(streamedText, finalVisible);
+  if (direct.length > 0 || finalVisible.length <= streamedText.length + 32) {
+    return direct;
+  }
+  const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
+  const normStreamed = stripMd(streamedText);
+  if (normStreamed.length < 10) {
+    return `\n\n${finalVisible}`;
+  }
+  const normChars: Array<{ readonly ch: string; readonly idx: number }> = [];
+  for (let i = 0; i < finalVisible.length; i += 1) {
+    const ch = finalVisible[i]!;
+    if (!/[#*`|>_\-\s]/.test(ch)) {
+      normChars.push({ ch, idx: i });
+    }
+  }
+  const normFinal = normChars.map((x) => x.ch).join("");
+  for (const tailLen of [40, 16, 10]) {
+    if (normStreamed.length < tailLen) continue;
+    const tail = normStreamed.slice(-tailLen);
+    const matchPos = normFinal.lastIndexOf(tail);
+    if (matchPos !== -1) {
+      const afterCharIdx = matchPos + tail.length;
+      return afterCharIdx < normChars.length
+        ? finalVisible.slice(normChars[afterCharIdx]!.idx)
+        : "";
+    }
+  }
+  // If substantial prefix of finalVisible was already streamed under slightly different markdown,
+  // avoid duplicating the entire message.
+  const headSlice = normStreamed.slice(0, Math.min(36, normStreamed.length));
+  if (headSlice.length >= 12 && normFinal.includes(headSlice)) {
+    return "";
+  }
+  return `\n\n${finalVisible}`;
 }
 
 function extractPromptBlocks(

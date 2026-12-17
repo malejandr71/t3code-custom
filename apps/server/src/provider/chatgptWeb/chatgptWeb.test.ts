@@ -16,6 +16,7 @@ import {
   resolveDesktopUserAgent,
   seedLegacyStorageStateIfNeeded,
   shouldUseHeadless,
+  trimUnfinishedTailBlock,
   writeSessionState,
 } from "./browserEngine.ts";
 import { modelsForCapabilities, resolveChatGptWebModelTarget } from "./modelCatalog.ts";
@@ -25,6 +26,7 @@ import {
   looksLikeInabilityRefusal,
   parseAssistantTurnOutput,
 } from "./toolProtocol.ts";
+import { ChatGptWebToolExecutor } from "./toolExecutor.ts";
 
 describe("chatgptWeb.modelCatalog", () => {
   it("filters catalog based on Sol and Pro account capabilities", () => {
@@ -482,6 +484,49 @@ describe("chatgptWeb.browserEngine", () => {
     const legacyResult = runScript(legacyDoc, 0);
     NodeAssert.equal(legacyResult.hasAssistantTurn, true);
     NodeAssert.equal(legacyResult.text, "Legacy reply");
+
+    // 3. Rich GFM serialization (headings, bold, lists, links, tables) and aria-label Copy control.
+    const richDoc = new MiniElement("div", {}, [
+      new MiniElement("div", { "data-turn-key": "turn-3" }, [
+        new MiniElement("div", { "data-content-search-unit-key": "unit-3" }, [
+          new MiniElement("div", { "data-conversation-role": "assistant" }),
+          new MiniElement("div", {}, [
+            new MiniElement(
+              "div",
+              { class: "markdown", "data-markdown-text-style": "assistant-message" },
+              [
+                new MiniElement("h2", {}, ["2. Main Files"]),
+                new MiniElement("ul", {}, [
+                  new MiniElement("li", {}, [
+                    new MiniElement("strong", {}, ["main.py"]),
+                    ": entry",
+                  ]),
+                ]),
+                new MiniElement("a", { href: "https://example.com/docs" }, ["Docs"]),
+                new MiniElement("table", {}, [
+                  new MiniElement("tr", {}, [
+                    new MiniElement("th", {}, ["File"]),
+                    new MiniElement("th", {}, ["Size"]),
+                  ]),
+                  new MiniElement("tr", {}, [
+                    new MiniElement("td", {}, ["calc.js"]),
+                    new MiniElement("td", {}, ["1 KB"]),
+                  ]),
+                ]),
+              ],
+            ),
+          ]),
+        ]),
+        new MiniElement("div", {}, [new MiniElement("button", { "aria-label": "Feedback" }, [""])]),
+      ]),
+    ]);
+    const richResult = runScript(richDoc, 0);
+    NodeAssert.equal(richResult.hasCompletionControl, true);
+    NodeAssert.match(richResult.text, /## 2\. Main Files/);
+    NodeAssert.match(richResult.text, /- \*\*main\.py\*\*: entry/);
+    NodeAssert.match(richResult.text, /\[Docs\]\(https:\/\/example\.com\/docs\)/);
+    NodeAssert.match(richResult.text, /\| File \| Size \|/);
+    NodeAssert.match(richResult.text, /\| calc\.js \| 1 KB \|/);
   });
 });
 
@@ -700,7 +745,65 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
       computeStreamDelta("First paragraph finished.\n  ", "First paragraph finished.\nSecond"),
       "\nSecond",
     );
+    NodeAssert.equal(
+      computeStreamDelta(
+        [
+          "1. المجلدات الرئيسية",
+          "google-ai",
+          "assets",
+          "runlogs",
+          "eplus-android16-tools",
+          "__pycache__",
+        ].join("\n\n"),
+        [
+          "1. المجلدات الرئيسية",
+          "google-ai 225 MB",
+          "assets 137 MB",
+          "runlogs 3.9 MB",
+          "eplus-android16-tools 2.6 MB",
+          "__pycache__ 0.24 MB",
+          "## 2. الملفات الموجودة",
+          "| calc.js | 1 KB |",
+        ].join("\n\n"),
+      ),
+      " 0.24 MB\n\n## 2. الملفات الموجودة\n\n| calc.js | 1 KB |",
+    );
+    NodeAssert.equal(
+      computeStreamDelta(
+        "| File | Status |\n| --- | --- |\n| `calc.js` | ✅ Fixed",
+        "| File | Status |\n| --- | --- |\n| `calc.js` | ✅ Fixed | Changed",
+      ),
+      " | Changed",
+    );
     NodeAssert.equal(computeStreamDelta("Already emitted", "Already emitted"), "");
+  });
+
+  it("holds back active tables, unclosed code fences, and partial typing lines during streaming", () => {
+    NodeAssert.equal(trimUnfinishedTailBlock("Still typing"), "");
+    NodeAssert.equal(trimUnfinishedTailBlock("Intro done.\nSecond line typing"), "Intro done.\n");
+    NodeAssert.equal(
+      trimUnfinishedTailBlock("Intro done.\n\n| A | B |\n| --- | --- |\n| 1 | partial"),
+      "Intro done.\n\n",
+    );
+    NodeAssert.equal(
+      trimUnfinishedTailBlock("Intro done.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nSummary"),
+      "Intro done.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n",
+    );
+    NodeAssert.equal(
+      trimUnfinishedTailBlock("Done paragraph.\n\n```js\nexports.add = "),
+      "Done paragraph.\n",
+    );
+  });
+
+  it("strips <escape> wrappers around <t3_tool_call> during parse and streaming", () => {
+    const raw =
+      'Running now.\n<escape>\n<t3_tool_call>\n{"name": "bash", "arguments": {"command": "pwd"}}\n</t3_tool_call>\n</escape>';
+    const parsed = parseAssistantTurnOutput(raw);
+    NodeAssert.equal(parsed.visibleText, "Running now.");
+    NodeAssert.equal(parsed.toolCalls.length, 1);
+    NodeAssert.equal(parsed.toolCalls[0]?.name, "bash");
+    NodeAssert.equal(extractStreamableProse("Wait...\n<escape><t3_tool"), "Wait...\n");
+    NodeAssert.equal(extractStreamableProse(raw), "Running now.\n");
   });
 
   it("detects inability and disconnected-harness refusals accurately", () => {
@@ -726,5 +829,154 @@ describe("chatgptWeb.streamDeltaAndBridge", () => {
     NodeAssert.match(envelope, /reads your plain-text response stream from the DOM/i);
     NodeAssert.match(envelope, /NO native OpenAI connectors, plugins, or JSON function schemas/i);
     NodeAssert.match(envelope, /<t3_tool_call>/);
+  });
+});
+
+describe("chatgptWeb.toolExecutor", () => {
+  it("executes full coding, file lifecycle, plan checklist, plugin search, and background task tools", async () => {
+    const tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cw-exec-"));
+    const updates: Array<Record<string, unknown>> = [];
+    const executor = new ChatGptWebToolExecutor({
+      sessionId: "sess-exec-1",
+      cwd: tmpRoot,
+      env: process.env,
+      supportsClientFsRead: false,
+      supportsClientFsWrite: false,
+      supportsClientTerminal: false,
+      mcpServers: [],
+      rpcCall: async () => ({}),
+      emitUpdate: (update) => {
+        updates.push(update);
+      },
+    });
+
+    try {
+      const w1 = await executor.execute({
+        id: "t1",
+        name: "write_file",
+        arguments: { path: "script.sh", content: "#!/bin/bash\n", executable: true },
+      });
+      NodeAssert.equal(w1.ok, true);
+
+      const w2 = await executor.execute({
+        id: "t2",
+        name: "write_file",
+        arguments: { path: "script.sh", content: "echo SECOND_LINE\n", append: true },
+      });
+      NodeAssert.equal(w2.ok, true);
+      const scriptPath = NodePath.join(tmpRoot, "script.sh");
+      NodeAssert.equal(NodeFS.readFileSync(scriptPath, "utf8"), "#!/bin/bash\necho SECOND_LINE\n");
+      NodeAssert.ok(Boolean(NodeFS.statSync(scriptPath).mode & 0o111));
+
+      const ed = await executor.execute({
+        id: "t3",
+        name: "edit_file",
+        arguments: {
+          path: "script.sh",
+          edits: [{ target: "SECOND_LINE", replacement: "THIRD_LINE" }],
+        },
+      });
+      NodeAssert.equal(ed.ok, true);
+      NodeAssert.ok(NodeFS.readFileSync(scriptPath, "utf8").includes("THIRD_LINE"));
+
+      const mv = await executor.execute({
+        id: "t4",
+        name: "move_file",
+        arguments: { source: "script.sh", destination: "sub/moved.sh" },
+      });
+      NodeAssert.equal(mv.ok, true);
+      NodeAssert.equal(NodeFS.existsSync(scriptPath), false);
+      NodeAssert.equal(NodeFS.existsSync(NodePath.join(tmpRoot, "sub/moved.sh")), true);
+
+      const ls = await executor.execute({
+        id: "t5",
+        name: "list_files",
+        arguments: { path: ".", max_depth: 3 },
+      });
+      NodeAssert.equal(ls.ok, true);
+      NodeAssert.ok(ls.outputText.includes("sub/moved.sh"));
+
+      const plan = await executor.execute({
+        id: "t6",
+        name: "update_plan",
+        arguments: {
+          steps: [
+            { title: "Inspect workspace", status: "done" },
+            { title: "Run tests", status: "in_progress" },
+            { title: "Summarize", status: "pending" },
+          ],
+        },
+      });
+      NodeAssert.equal(plan.ok, true);
+      const planEvt = updates.find((u) => u.sessionUpdate === "plan") as
+        | { entries?: Array<{ status: string; content: string }> }
+        | undefined;
+      NodeAssert.equal(planEvt?.entries?.[0]?.status, "completed");
+      NodeAssert.equal(planEvt?.entries?.[1]?.status, "in_progress");
+
+      const plug = await executor.execute({
+        id: "t7",
+        name: "search_plugins_skills",
+        arguments: { query: "android" },
+      });
+      NodeAssert.equal(plug.ok, true);
+      NodeAssert.ok(plug.outputText.includes("plugins"));
+
+      const bgStart = await executor.execute({
+        id: "t8",
+        name: "run_command",
+        arguments: {
+          command: 'read line; echo "GOT:$line"; sleep 5',
+          background: true,
+        },
+      });
+      NodeAssert.equal(bgStart.ok, true);
+      const bgInfo = JSON.parse(bgStart.outputText) as { task_id: string };
+
+      const bgList = await executor.execute({
+        id: "t9",
+        name: "manage_task",
+        arguments: { action: "list" },
+      });
+      NodeAssert.ok(bgList.outputText.includes(bgInfo.task_id));
+
+      const bgSend = await executor.execute({
+        id: "t10",
+        name: "manage_task",
+        arguments: {
+          action: "send_input",
+          task_id: bgInfo.task_id,
+          input: "hello\n",
+          wait_sec: 0.4,
+        },
+      });
+      NodeAssert.equal(bgSend.ok, true);
+      NodeAssert.ok(bgSend.outputText.includes("GOT:hello"));
+
+      const bgStatus = await executor.execute({
+        id: "t11",
+        name: "manage_task",
+        arguments: { action: "status", task_id: bgInfo.task_id },
+      });
+      NodeAssert.equal(bgStatus.ok, true);
+
+      const bgKill = await executor.execute({
+        id: "t12",
+        name: "manage_task",
+        arguments: { action: "kill", task_id: bgInfo.task_id },
+      });
+      NodeAssert.equal(bgKill.ok, true);
+
+      const del = await executor.execute({
+        id: "t13",
+        name: "delete_file",
+        arguments: { path: "sub/moved.sh" },
+      });
+      NodeAssert.equal(del.ok, true);
+      NodeAssert.equal(NodeFS.existsSync(NodePath.join(tmpRoot, "sub/moved.sh")), false);
+    } finally {
+      executor.close();
+      NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
