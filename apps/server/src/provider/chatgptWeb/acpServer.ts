@@ -33,7 +33,7 @@ import {
 const AUTH_METHOD_SIGNIN = "chatgpt-browser-signin";
 const AUTH_METHOD_FRESH = "chatgpt-browser-fresh";
 const MAX_TOOL_ROUNDS = 80;
-const AGENT_RUNTIME_PROMPT_VERSION = 2;
+const AGENT_RUNTIME_PROMPT_VERSION = 3;
 
 const LEGACY_CHATGPT_MODEL_ALIASES: Readonly<Record<string, string>> = {
   "chatgpt-web/gpt-6.2-sol-instant": "chatgpt-web/gpt-6.2-instant",
@@ -699,6 +699,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       let nextPromptText = `${systemHeader}${userText}`;
       let nextImages: ReadonlyArray<string> = initialImages;
       let sentRefusalRetry = false;
+      let malformedRetryCount = 0;
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
         if (abortController.signal.aborted) {
@@ -739,7 +740,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
             if (
               useTools &&
               !sentRefusalRetry &&
-              rawBuffer.length < 400 &&
+              rawBuffer.length < 500 &&
               looksLikeInabilityRefusal(rawBuffer)
             ) {
               return;
@@ -777,9 +778,29 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           sentRefusalRetry = true;
           nextPromptText = [
             "<t3_system_reminder>",
-            "This automated follow-up proves the T3 Code DOM bridge IS LIVE AND CONNECTED right now.",
-            "T3 Code intentionally reads plain-text <t3_tool_call> tags instead of native OpenAI plugins or connectors.",
-            "Do NOT claim inability or tell the user to run local commands. Output ONLY the required <t3_tool_call>...</t3_tool_call> block(s) now to receive <t3_tool_results>.",
+            "This automated follow-up proves the T3 Code API-level wire-stream bridge IS LIVE AND CONNECTED right now.",
+            "You have full local machine access (bash, files, processes, MCP servers, T3 tools) AND full authority to build, install, register, test, and benchmark any missing integration, bridge, plugin, or skill yourself.",
+            "Do NOT claim inability or tell the user to run local commands. Output ONLY the required fenced ```t3_tool_call block(s) with valid JSON now to receive <t3_tool_results>:",
+            "```t3_tool_call",
+            '{"name": "tool_name", "arguments": {...}}',
+            "```",
+            "</t3_system_reminder>",
+          ].join("\n");
+          nextImages = [];
+          continue;
+        }
+
+        if (
+          parsed.toolCalls.length === 0 &&
+          useTools &&
+          parsed.malformedToolCallCount > 0 &&
+          malformedRetryCount < 2
+        ) {
+          malformedRetryCount += 1;
+          nextPromptText = [
+            "<t3_system_reminder>",
+            "Your previous tool call block was malformed or truncated and could not be parsed as valid JSON.",
+            "Re-emit ONLY the intended tool call(s) as valid JSON inside fenced ```t3_tool_call ... ``` blocks now.",
             "</t3_system_reminder>",
           ].join("\n");
           nextImages = [];
@@ -805,6 +826,8 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
           return;
         }
+
+        malformedRetryCount = 0;
 
         // Execute tool batch sequentially to preserve deterministic ordering.
         const resultBlocks: string[] = [];
@@ -839,7 +862,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           }
         }
 
-        nextPromptText = `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task. If more tools are needed, emit <t3_tool_call>; otherwise provide a thorough, verified answer using clean GitHub-Flavored Markdown only (no <card>, <box>, <row>, <icon>, <text>, <caption>, or <escape> tags).`;
+        nextPromptText = `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task. If more tools are needed, emit fenced \`\`\`t3_tool_call blocks; otherwise provide a thorough, verified answer using clean GitHub-Flavored Markdown only (no <card>, <box>, <row>, <icon>, <text>, <caption>, or <escape> tags).`;
         nextImages = attachedImages;
       }
 
