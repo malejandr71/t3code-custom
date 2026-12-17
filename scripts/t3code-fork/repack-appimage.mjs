@@ -25,8 +25,7 @@ function findLatestBaseAppImage() {
   if (!NodeFS.existsSync(T3_OPT_DIR)) {
     throw new Error(`T3 Code opt directory not found: ${T3_OPT_DIR}`);
   }
-  const candidates = fs
-    .readdirSync(T3_OPT_DIR)
+  const candidates = NodeFS.readdirSync(T3_OPT_DIR)
     .filter((f) => /^T3-Code-.*-original\.AppImage\.bak$/.test(f))
     .map((f) => {
       const full = NodePath.join(T3_OPT_DIR, f);
@@ -159,9 +158,9 @@ try {
 
   function buildTreeFromDisk(dir) {
     const files = {};
-    const entries = fs
-      .readdirSync(dir, { withFileTypes: true })
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const entries = NodeFS.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
     for (const e of entries) {
       if (e.name.endsWith(".map")) continue;
       const full = NodePath.join(dir, e.name);

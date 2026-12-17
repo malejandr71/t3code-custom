@@ -593,6 +593,544 @@ function isProcessSingletonError(error: unknown): boolean {
   return /ProcessSingleton|SingletonLock|already in use by another instance/i.test(msg);
 }
 
+export interface ChatGptWireStreamState {
+  readonly turnSeq: number;
+  readonly sawFetch: boolean;
+  readonly active: boolean;
+  readonly streamDone: boolean;
+  readonly conversationId: string;
+  readonly finalMsgId: string;
+  readonly finalText: string;
+  readonly finalStatus: string;
+  readonly finalEndTurn: boolean;
+  readonly finalIsComplete: boolean;
+  readonly finalComplete: boolean;
+  readonly lastTokenMsgId: string;
+  readonly thoughtText: string;
+  readonly errorMessage: string;
+  readonly eventCount: number;
+}
+
+export interface ChatGptWireParser {
+  reset(turnSeq: number): void;
+  markFetchStarted(turnSeq: number): boolean;
+  feedChunk(text: string, expectedTurnSeq?: number): void;
+  flush(expectedTurnSeq?: number): void;
+  snapshot(): ChatGptWireStreamState;
+}
+
+const WIRE_PARSER_FACTORY_SOURCE = [
+  "(function createT3ChatGptWireParser() {",
+  "  function emptyState(seq) {",
+  "    return {",
+  "      turnSeq: seq || 0,",
+  "      sawFetch: false,",
+  "      active: false,",
+  "      streamDone: false,",
+  '      conversationId: "",',
+  '      finalMsgId: "",',
+  '      finalText: "",',
+  '      finalStatus: "",',
+  "      finalEndTurn: false,",
+  "      finalIsComplete: false,",
+  "      finalComplete: false,",
+  '      lastTokenMsgId: "",',
+  '      thoughtText: "",',
+  '      errorMessage: "",',
+  "      eventCount: 0",
+  "    };",
+  "  }",
+  "  var state = emptyState(0);",
+  "  var messagesById = Object.create(null);",
+  "  var activeMsg = null;",
+  '  var lineBuf = "";',
+  '  var lastPatchPath = "/message/content/parts/0";',
+  '  var lastPatchOp = "append";',
+  "  var thoughtChunks = Object.create(null);",
+  "  var thoughtKeys = [];",
+  "  function clearFinalCandidate() {",
+  '    state.finalMsgId = "";',
+  '    state.finalText = "";',
+  '    state.finalStatus = "";',
+  "    state.finalEndTurn = false;",
+  "    state.finalIsComplete = false;",
+  "    state.finalComplete = false;",
+  "  }",
+  "  function buildThoughtSummary() {",
+  "    var parts = [];",
+  "    for (var i = 0; i < thoughtKeys.length; i += 1) {",
+  '      var val = String(thoughtChunks[thoughtKeys[i]] || "").replace(/\\s+/g, " ").trim();',
+  "      if (val) parts.push(val);",
+  "    }",
+  '    return parts.slice(-3).join(" | ");',
+  "  }",
+  "  function recordThought(key, opName, val) {",
+  '    if (typeof val !== "string") return;',
+  "    if (!Object.prototype.hasOwnProperty.call(thoughtChunks, key)) {",
+  '      thoughtChunks[key] = "";',
+  "      thoughtKeys.push(key);",
+  "    }",
+  '    if (opName === "replace" || opName === "add") {',
+  "      thoughtChunks[key] = val;",
+  "    } else {",
+  "      thoughtChunks[key] += val;",
+  "    }",
+  "    state.thoughtText = buildThoughtSummary();",
+  "  }",
+  "  function isCandidateMessage(rec) {",
+  '    if (!rec || rec.role !== "assistant" || rec.hidden) return false;',
+  '    if (rec.recipient && rec.recipient !== "all") return false;',
+  '    if (rec.channel && rec.channel !== "final") return false;',
+  '    return rec.contentType === "text" || rec.contentType === "multimodal_text";',
+  "  }",
+  "  function refreshFromCandidate(rec) {",
+  "    if (!isCandidateMessage(rec)) return;",
+  '    var joined = rec.parts.join("\\n");',
+  "    state.finalMsgId = rec.id;",
+  "    state.finalText = joined;",
+  '    state.finalStatus = rec.status || "";',
+  "    state.finalEndTurn = Boolean(rec.endTurn);",
+  "    state.finalIsComplete = Boolean(rec.isComplete);",
+  "    if (",
+  "      joined.trim().length > 0 &&",
+  '      ((rec.status === "finished_successfully" && (rec.endTurn || rec.isComplete)) ||',
+  "        (state.lastTokenMsgId && state.lastTokenMsgId === rec.id))",
+  "    ) {",
+  "      state.finalComplete = true;",
+  "    }",
+  "  }",
+  "  function upsertMessagePacket(msg) {",
+  '    if (!msg || typeof msg !== "object" || !msg.id) return;',
+  "    var id = String(msg.id);",
+  '    var role = msg.author && msg.author.role ? String(msg.author.role) : "";',
+  '    var content = msg.content && typeof msg.content === "object" ? msg.content : {};',
+  '    var contentType = typeof content.content_type === "string" ? content.content_type : "text";',
+  '    var meta = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {};',
+  "    var rawParts = Array.isArray(content.parts) ? content.parts : [];",
+  "    var parts = [];",
+  "    for (var i = 0; i < rawParts.length; i += 1) {",
+  '      parts.push(typeof rawParts[i] === "string" ? rawParts[i] : "");',
+  "    }",
+  "    var rec = {",
+  "      id: id,",
+  "      role: role,",
+  '      recipient: typeof msg.recipient === "string" ? msg.recipient : "all",',
+  '      channel: typeof msg.channel === "string" ? msg.channel : null,',
+  "      contentType: contentType,",
+  "      hidden: Boolean(meta.is_visually_hidden_from_conversation),",
+  "      parts: parts,",
+  '      status: typeof msg.status === "string" ? msg.status : "",',
+  "      endTurn: Boolean(msg.end_turn),",
+  "      isComplete: Boolean(meta.is_complete)",
+  "    };",
+  "    messagesById[id] = rec;",
+  "    activeMsg = rec;",
+  '    lastPatchPath = "/message/content/parts/0";',
+  '    lastPatchOp = "append";',
+  '    if ((contentType === "thoughts" || contentType === "reasoning_recap") && role === "assistant") {',
+  "      if (Array.isArray(content.thoughts)) {",
+  "        for (var ti = 0; ti < content.thoughts.length; ti += 1) {",
+  "          var item = content.thoughts[ti];",
+  '          if (item && typeof item.summary === "string" && item.summary.trim()) {',
+  '            recordThought("summary:" + ti, "replace", item.summary);',
+  "          }",
+  "        }",
+  "      }",
+  '      if (typeof content.content === "string" && content.content.trim()) {',
+  '        recordThought("recap:" + id, "replace", content.content);',
+  "      }",
+  "    }",
+  "    if (rec.hidden && state.finalMsgId === rec.id) {",
+  "      clearFinalCandidate();",
+  "    }",
+  "    refreshFromCandidate(rec);",
+  "  }",
+  "  function applyPatchOp(op) {",
+  '    if (!op || typeof op !== "object" || !activeMsg) return;',
+  '    var path = typeof op.p === "string" ? op.p : "";',
+  '    var opName = typeof op.o === "string" ? op.o : "append";',
+  '    if (typeof op.p === "string") {',
+  "      lastPatchPath = path;",
+  "      lastPatchOp = opName;",
+  "    }",
+  "    var val = op.v;",
+  "    var partMatch = /^\\/message\\/content\\/parts\\/(\\d+)$/.exec(path);",
+  "    if (partMatch) {",
+  "      var idx = Number(partMatch[1]);",
+  '      while (activeMsg.parts.length <= idx) activeMsg.parts.push("");',
+  '      var sVal = typeof val === "string" ? val : "";',
+  '      if (opName === "replace" || opName === "add") {',
+  "        activeMsg.parts[idx] = sVal;",
+  "      } else {",
+  '        activeMsg.parts[idx] = (activeMsg.parts[idx] || "") + sVal;',
+  "      }",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/content/parts" && Array.isArray(val)) {',
+  '      if (opName === "replace" || opName === "add") {',
+  '        activeMsg.parts = val.map(function (item) { return typeof item === "string" ? item : ""; });',
+  "      } else {",
+  "        for (var pi = 0; pi < val.length; pi += 1) {",
+  '          activeMsg.parts.push(typeof val[pi] === "string" ? val[pi] : "");',
+  "        }",
+  "      }",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/status" && typeof val === "string") {',
+  "      activeMsg.status = val;",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/end_turn") {',
+  "      activeMsg.endTurn = Boolean(val);",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/channel") {',
+  '      activeMsg.channel = typeof val === "string" ? val : null;',
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/recipient") {',
+  '      activeMsg.recipient = typeof val === "string" ? val : "all";',
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata" && val && typeof val === "object") {',
+  "      if (val.is_complete === true) activeMsg.isComplete = true;",
+  "      if (val.is_visually_hidden_from_conversation === true) {",
+  "        activeMsg.hidden = true;",
+  "        if (state.finalMsgId === activeMsg.id) clearFinalCandidate();",
+  "      }",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata/is_complete") {',
+  "      activeMsg.isComplete = Boolean(val);",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  '    if (path === "/message/metadata/is_visually_hidden_from_conversation") {',
+  "      activeMsg.hidden = Boolean(val);",
+  "      if (activeMsg.hidden && state.finalMsgId === activeMsg.id) clearFinalCandidate();",
+  "      refreshFromCandidate(activeMsg);",
+  "      return;",
+  "    }",
+  "    var thMatch = /^\\/message\\/content\\/thoughts\\/(\\d+)\\/(summary|content)$/.exec(path);",
+  '    if (thMatch && typeof val === "string") {',
+  '      recordThought(thMatch[2] + ":" + thMatch[1], opName, val);',
+  "      return;",
+  "    }",
+  '    if (path === "/message/content/content" && typeof val === "string") {',
+  '      recordThought("content:" + activeMsg.id, opName, val);',
+  "    }",
+  "  }",
+  "  function handleJson(payload) {",
+  '    if (!payload || typeof payload !== "object") return;',
+  "    state.eventCount += 1;",
+  '    if (typeof payload.conversation_id === "string" && payload.conversation_id) {',
+  "      state.conversationId = payload.conversation_id;",
+  "    }",
+  '    if (payload.type === "resume_conversation_token") return;',
+  '    if (payload.type === "message_stream_complete") {',
+  "      state.streamDone = true;",
+  "      state.active = false;",
+  "      return;",
+  "    }",
+  '    if (payload.type === "message_marker") {',
+  "      if (",
+  '        payload.marker === "last_token" &&',
+  '        payload.event === "last" &&',
+  '        typeof payload.message_id === "string"',
+  "      ) {",
+  "        state.lastTokenMsgId = payload.message_id;",
+  "        if (state.finalMsgId && state.finalMsgId === payload.message_id && state.finalText.trim().length > 0) {",
+  "          state.finalComplete = true;",
+  "        }",
+  "      }",
+  "      return;",
+  "    }",
+  "    if (payload.error) {",
+  '      state.errorMessage = typeof payload.error === "string" ? payload.error : String((payload.error && payload.error.message) || "ChatGPT Web stream error");',
+  "      return;",
+  "    }",
+  '    if (payload.type === "error" && typeof payload.message === "string") {',
+  "      state.errorMessage = payload.message;",
+  "      return;",
+  "    }",
+  '    if (payload.message && typeof payload.message === "object") {',
+  "      upsertMessagePacket(payload.message);",
+  "      return;",
+  "    }",
+  "    if (",
+  '      payload.v && typeof payload.v === "object" && !Array.isArray(payload.v) &&',
+  '      payload.v.message && typeof payload.v.message === "object"',
+  "    ) {",
+  "      upsertMessagePacket(payload.v.message);",
+  "      return;",
+  "    }",
+  "    if (Array.isArray(payload.v)) {",
+  "      for (var i = 0; i < payload.v.length; i += 1) {",
+  "        applyPatchOp(payload.v[i]);",
+  "      }",
+  "      return;",
+  "    }",
+  '    if (typeof payload.p === "string") {',
+  "      applyPatchOp({ p: payload.p, o: payload.o, v: payload.v });",
+  "      return;",
+  "    }",
+  '    if (typeof payload.v === "string" && activeMsg) {',
+  "      applyPatchOp({ p: lastPatchPath, o: lastPatchOp, v: payload.v });",
+  "    }",
+  "  }",
+  "  function processLine(rawLine) {",
+  "    var trimmed = rawLine.trim();",
+  '    if (!trimmed || !trimmed.startsWith("data:")) return;',
+  "    var data = trimmed.slice(5).trim();",
+  "    if (!data) return;",
+  '    if (data === "[DONE]") {',
+  "      state.streamDone = true;",
+  "      state.active = false;",
+  "      return;",
+  "    }",
+  "    try {",
+  "      handleJson(JSON.parse(data));",
+  "    } catch (e) {",
+  "      void e;",
+  "    }",
+  "  }",
+  "  return {",
+  "    reset: function (turnSeq) {",
+  "      state = emptyState(turnSeq);",
+  "      messagesById = Object.create(null);",
+  "      activeMsg = null;",
+  '      lineBuf = "";',
+  '      lastPatchPath = "/message/content/parts/0";',
+  '      lastPatchOp = "append";',
+  "      thoughtChunks = Object.create(null);",
+  "      thoughtKeys = [];",
+  "    },",
+  "    markFetchStarted: function (turnSeq) {",
+  "      if (turnSeq && state.turnSeq && turnSeq !== state.turnSeq) return false;",
+  "      state.sawFetch = true;",
+  "      state.active = true;",
+  "      state.streamDone = false;",
+  "      return true;",
+  "    },",
+  "    feedChunk: function (text, expectedTurnSeq) {",
+  "      if (expectedTurnSeq !== undefined && expectedTurnSeq !== state.turnSeq) return;",
+  "      if (!text) return;",
+  "      lineBuf += text;",
+  "      var nlIdx;",
+  '      while ((nlIdx = lineBuf.indexOf("\\n")) !== -1) {',
+  "        var line = lineBuf.slice(0, nlIdx);",
+  "        lineBuf = lineBuf.slice(nlIdx + 1);",
+  "        processLine(line);",
+  "      }",
+  "    },",
+  "    flush: function (expectedTurnSeq) {",
+  "      if (expectedTurnSeq !== undefined && expectedTurnSeq !== state.turnSeq) return;",
+  "      if (lineBuf.trim()) processLine(lineBuf);",
+  '      lineBuf = "";',
+  "      state.streamDone = true;",
+  "      state.active = false;",
+  "    },",
+  "    snapshot: function () {",
+  "      return {",
+  "        turnSeq: state.turnSeq,",
+  "        sawFetch: state.sawFetch,",
+  "        active: state.active,",
+  "        streamDone: state.streamDone,",
+  "        conversationId: state.conversationId,",
+  "        finalMsgId: state.finalMsgId,",
+  "        finalText: state.finalText,",
+  "        finalStatus: state.finalStatus,",
+  "        finalEndTurn: state.finalEndTurn,",
+  "        finalIsComplete: state.finalIsComplete,",
+  "        finalComplete: state.finalComplete,",
+  "        lastTokenMsgId: state.lastTokenMsgId,",
+  "        thoughtText: state.thoughtText,",
+  "        errorMessage: state.errorMessage,",
+  "        eventCount: state.eventCount",
+  "      };",
+  "    }",
+  "  };",
+  "})",
+].join("\n");
+
+export function createChatGptWireParser(): ChatGptWireParser {
+  const factory = new Function(
+    `return ${WIRE_PARSER_FACTORY_SOURCE}`,
+  ) as () => () => ChatGptWireParser;
+  return factory()();
+}
+
+export function buildConversationStreamTapScript(): string {
+  return [
+    "(() => {",
+    "  if (window.__t3ConvStream && window.__t3ConvStream.installed) return;",
+    `  var parser = (${WIRE_PARSER_FACTORY_SOURCE})();`,
+    "  var tap = {",
+    "    installed: true,",
+    "    reset: function (turnSeq) { parser.reset(turnSeq); },",
+    "    snapshot: function () { return parser.snapshot(); }",
+    "  };",
+    "  window.__t3ConvStream = tap;",
+    '  var origFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;',
+    "  if (!origFetch) return;",
+    "  function isTargetConversationPost(url, method) {",
+    '    if (String(method || "GET").toUpperCase() !== "POST") return false;',
+    '    if (url.indexOf("/backend-api/f/conversation") === -1 && url.indexOf("/backend-api/conversation") === -1) return false;',
+    '    if (url.indexOf("/prepare") !== -1 || url.indexOf("/init") !== -1 || url.indexOf("/gen_title") !== -1 || url.indexOf("/textdocs") !== -1) return false;',
+    "    return true;",
+    "  }",
+    "  window.fetch = async function () {",
+    "    var input = arguments[0];",
+    "    var init = arguments[1];",
+    '    var url = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");',
+    '    var method = (init && init.method) || (input && typeof input.method === "string" ? input.method : "GET");',
+    "    var res = await origFetch.apply(this, arguments);",
+    "    try {",
+    "      if (res && res.ok && isTargetConversationPost(url, method)) {",
+    '        var ct = (res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "") || "";',
+    '        if (ct.toLowerCase().indexOf("text/event-stream") !== -1 && res.body) {',
+    "          var streamSeq = parser.snapshot().turnSeq;",
+    "          if (parser.markFetchStarted(streamSeq)) {",
+    "            var origBody = res.body;",
+    '            if (typeof origBody.pipeThrough === "function" && typeof TransformStream === "function") {',
+    "              var dec = new TextDecoder();",
+    "              var cachedBody = null;",
+    "              var makeTappedBody = function () {",
+    "                if (cachedBody) return cachedBody;",
+    "                var ts = new TransformStream({",
+    "                  transform: function (chunk, controller) {",
+    "                    try {",
+    '                      var text = typeof chunk === "string" ? chunk : dec.decode(chunk, { stream: true });',
+    "                      parser.feedChunk(text, streamSeq);",
+    "                    } catch (e) {",
+    "                      void e;",
+    "                    }",
+    "                    controller.enqueue(chunk);",
+    "                  },",
+    "                  flush: function () {",
+    "                    try {",
+    "                      var rem = dec.decode();",
+    "                      if (rem) parser.feedChunk(rem, streamSeq);",
+    "                      parser.flush(streamSeq);",
+    "                    } catch (e) {",
+    "                      void e;",
+    "                    }",
+    "                  }",
+    "                });",
+    "                cachedBody = origBody.pipeThrough(ts);",
+    "                return cachedBody;",
+    "              };",
+    "              var defined = false;",
+    "              try {",
+    '                Object.defineProperty(res, "body", {',
+    "                  configurable: true,",
+    "                  enumerable: true,",
+    "                  get: makeTappedBody",
+    "                });",
+    "                defined = true;",
+    "              } catch (e) {",
+    "                void e;",
+    "              }",
+    '              if (!defined && typeof origBody.getReader === "function") {',
+    "                var origGetReader = origBody.getReader.bind(origBody);",
+    "                var readerDec = new TextDecoder();",
+    "                origBody.getReader = function () {",
+    "                  var reader = origGetReader.apply(origBody, arguments);",
+    "                  var origRead = reader.read.bind(reader);",
+    "                  reader.read = async function () {",
+    "                    var step = await origRead();",
+    "                    try {",
+    "                      if (step && step.done) {",
+    "                        var tail = readerDec.decode();",
+    "                        if (tail) parser.feedChunk(tail, streamSeq);",
+    "                        parser.flush(streamSeq);",
+    "                      } else if (step && step.value) {",
+    '                        var chunkText = typeof step.value === "string" ? step.value : readerDec.decode(step.value, { stream: true });',
+    "                        parser.feedChunk(chunkText, streamSeq);",
+    "                      }",
+    "                    } catch (e) {",
+    "                      void e;",
+    "                    }",
+    "                    return step;",
+    "                  };",
+    "                  return reader;",
+    "                };",
+    "              }",
+    "            }",
+    "          }",
+    "        }",
+    "      }",
+    "    } catch (e) {",
+    "      void e;",
+    "    }",
+    "    return res;",
+    "  };",
+    "})();",
+  ].join("\n");
+}
+
+function emptyWireStreamState(turnSeq = 0): ChatGptWireStreamState {
+  return {
+    turnSeq,
+    sawFetch: false,
+    active: false,
+    streamDone: false,
+    conversationId: "",
+    finalMsgId: "",
+    finalText: "",
+    finalStatus: "",
+    finalEndTurn: false,
+    finalIsComplete: false,
+    finalComplete: false,
+    lastTokenMsgId: "",
+    thoughtText: "",
+    errorMessage: "",
+    eventCount: 0,
+  };
+}
+
+async function ensureConversationStreamTapInstalled(page: Page): Promise<void> {
+  const script = buildConversationStreamTapScript();
+  await page.evaluate(script).catch(() => {});
+}
+
+async function resetWireStreamTurn(page: Page, turnSeq: number): Promise<void> {
+  const script = `((cfg) => {
+    ${buildConversationStreamTapScript()}
+    if (window.__t3ConvStream && typeof window.__t3ConvStream.reset === "function") {
+      window.__t3ConvStream.reset(cfg.turnSeq);
+    }
+  })(${JSON.stringify({ turnSeq })})`;
+  await page.evaluate(script).catch(() => {});
+}
+
+async function readWireStreamState(page: Page, turnSeq: number): Promise<ChatGptWireStreamState> {
+  const snap = await (
+    page.evaluate(
+      `(() => (window.__t3ConvStream && typeof window.__t3ConvStream.snapshot === "function" ? window.__t3ConvStream.snapshot() : null))()`,
+    ) as Promise<ChatGptWireStreamState | null>
+  ).catch(() => null);
+  if (!snap || snap.turnSeq !== turnSeq) {
+    return emptyWireStreamState(turnSeq);
+  }
+  return snap;
+}
+
+export function hasToolCallMarkup(text: string): boolean {
+  return /<t3_tool_call>|```t3_tool_call\b/i.test(text);
+}
+
+export function hasDilMarkup(text: string): boolean {
+  return /<(?:card|box|row|icon|text|caption)\b|\{#each\b/i.test(text);
+}
+
 export class ChatGptWebBrowserEngine {
   private readonly options: {
     readonly profileDir: string;
@@ -608,6 +1146,9 @@ export class ChatGptWebBrowserEngine {
   private hasConfirmedAuth = false;
   private activeTurnCount = 0;
   private loadedStorageMtimeMs = 0;
+  private turnSeq = 0;
+  private serverApiRateLimitedUntil = 0;
+  private readonly lastMsgIdByUrl = new Map<string, string>();
 
   constructor(options: {
     readonly profileDir: string;
@@ -706,6 +1247,7 @@ export class ChatGptWebBrowserEngine {
             ...(userAgent ? { userAgent } : {}),
             viewport: { width: 1120, height: 780 },
           });
+          await context.addInitScript(buildConversationStreamTapScript());
           this.browser = browser;
           this.context = context;
           this.loadedStorageMtimeMs = storageExists ? getFileMtimeMs(this.storageStatePath) : 0;
@@ -747,6 +1289,7 @@ export class ChatGptWebBrowserEngine {
             args: browserLaunchArgs({ interactive: false, headless }),
           });
           this.context = persistent;
+          await persistent.addInitScript(buildConversationStreamTapScript());
           this.loadedStorageMtimeMs = getFileMtimeMs(this.storageStatePath);
           persistent.on("close", () => {
             if (this.context === persistent) {
@@ -791,6 +1334,7 @@ export class ChatGptWebBrowserEngine {
       this.lastUrl = targetUrl;
     }
 
+    await ensureConversationStreamTapInstalled(this.page);
     return this.page;
   }
 
@@ -1037,13 +1581,11 @@ export class ChatGptWebBrowserEngine {
           await selectModelAndEffort(page, turn.model, turn.signal);
         }
 
-        const prevServerMsg = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
-          () => null,
-        );
-        const prevServerMsgId = prevServerMsg?.id ?? null;
+        const normalizedCurrentUrl = normalizeConversationUrl(page.url());
+        const prevServerMsgId = this.lastMsgIdByUrl.get(normalizedCurrentUrl) ?? null;
 
         if (turn.newConversation === false && page.url().includes("/c/")) {
-          await waitForConversationHydrated(page, Boolean(prevServerMsg), turn.signal);
+          await waitForConversationHydrated(page, true, turn.signal);
         }
 
         const existingStopVisible = await page
@@ -1061,6 +1603,10 @@ export class ChatGptWebBrowserEngine {
           await attachImagesToComposer(page, turn.imagePaths, turn.signal);
         }
 
+        this.turnSeq += 1;
+        const currentTurnSeq = this.turnSeq;
+        await resetWireStreamTurn(page, currentTurnSeq);
+
         await insertPromptIntoComposer(page, turn.prompt);
         await triggerSend(page);
 
@@ -1069,13 +1615,19 @@ export class ChatGptWebBrowserEngine {
         while (Date.now() < startDeadline) {
           if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
           if (httpFailure) throw httpFailure;
+          const wireStart = await readWireStreamState(page, currentTurnSeq);
           const currentSnap = await readTurnSnapshot(page);
           const stopping = await page
             .locator(STOP_BUTTON_SELECTOR)
             .first()
             .isVisible()
             .catch(() => false);
-          if (sawConversationPost || stopping || hasNewTurnStarted(currentSnap, initialSnapshot)) {
+          if (
+            wireStart.sawFetch ||
+            sawConversationPost ||
+            stopping ||
+            hasNewTurnStarted(currentSnap, initialSnapshot)
+          ) {
             break;
           }
           await checkInlineAlertError(page);
@@ -1084,9 +1636,9 @@ export class ChatGptWebBrowserEngine {
 
         let lastEmittedText = "";
         let lastObservedText = "";
+        let lastEmittedThought = "";
         let stableTicks = 0;
-        let lastServerFallbackCheckAt = 0;
-        let earlyServerFallbackText: string | undefined;
+        let wireDoneAt: number | null = null;
         const turnStartedAt = Date.now();
         const streamDeadline = turnStartedAt + 10 * 60_000;
 
@@ -1099,13 +1651,28 @@ export class ChatGptWebBrowserEngine {
 
           await checkInlineAlertError(page);
 
-          const state = await extractLatestAssistantState(
-            page,
-            initialSnapshot.assistantCount,
-            initialSnapshot.assistantIds,
-          );
-          if (state.statusText && turn.onThought) {
-            turn.onThought(state.statusText);
+          const [wire, state] = await Promise.all([
+            readWireStreamState(page, currentTurnSeq),
+            extractLatestAssistantState(
+              page,
+              initialSnapshot.assistantCount,
+              initialSnapshot.assistantIds,
+            ),
+          ]);
+
+          if (
+            wire.errorMessage &&
+            !wire.finalText.trim() &&
+            !state.text.trim() &&
+            wire.streamDone
+          ) {
+            throw new Error(`ChatGPT Web error: ${wire.errorMessage}`);
+          }
+
+          const activeThought = wire.thoughtText || state.statusText;
+          if (activeThought && activeThought !== lastEmittedThought && turn.onThought) {
+            lastEmittedThought = activeThought;
+            turn.onThought(activeThought);
           }
 
           const stopping = await page
@@ -1114,8 +1681,16 @@ export class ChatGptWebBrowserEngine {
             .isVisible()
             .catch(() => false);
           const streamBusy = activeStreams.size > 0;
-          const streamCandidate =
-            stopping || streamBusy ? trimUnfinishedTailBlock(state.text) : state.text;
+          const wireCleaned = wire.finalText.replace(/<\/?escape>/gi, "");
+          const useWireForStream =
+            wireCleaned.trim().length > 0 &&
+            (hasToolCallMarkup(wireCleaned) || !hasDilMarkup(wireCleaned));
+          const effectiveText = useWireForStream ? wireCleaned : state.text;
+          const streamCandidate = useWireForStream
+            ? wireCleaned
+            : stopping || streamBusy
+              ? trimUnfinishedTailBlock(state.text)
+              : state.text;
 
           const delta = computeStreamDelta(lastEmittedText, streamCandidate);
           if (delta.length > 0) {
@@ -1124,88 +1699,109 @@ export class ChatGptWebBrowserEngine {
           }
 
           if (
+            !wire.sawFetch &&
             !sawConversationPost &&
             !stopping &&
             !streamBusy &&
             !state.hasAssistantTurn &&
-            !state.text.trim() &&
+            !effectiveText.trim() &&
             Date.now() - turnStartedAt > 35_000
           ) {
             throw new Error("ChatGPT Web did not start a response after prompt submission.");
           }
 
-          if (
-            sawConversationPost &&
-            !stopping &&
-            !streamBusy &&
-            !state.hasAssistantTurn &&
-            !state.text.trim() &&
-            streamFinishedAt !== null
-          ) {
-            const sinceFinished = Date.now() - streamFinishedAt;
-            if (sinceFinished > 4_000 && Date.now() - lastServerFallbackCheckAt > 3_000) {
-              lastServerFallbackCheckAt = Date.now();
-              const fallback = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
-                () => null,
-              );
-              if (
-                fallback &&
-                fallback.id !== prevServerMsgId &&
-                fallback.isComplete &&
-                fallback.markdown
-              ) {
-                earlyServerFallbackText = fallback.markdown;
-                break;
-              }
+          if (wire.finalComplete && wireCleaned.trim().length > 0) {
+            if (stopping) {
+              await waitForStopGone(page, 4_000, turn.signal);
             }
-            if (sinceFinished > 30_000) {
-              break;
-            }
+            break;
           }
 
-          if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
-            const requiredTicks =
-              state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 15;
-            if (state.text === lastObservedText) {
+          if (wire.streamDone) {
+            if (wireDoneAt === null) {
+              wireDoneAt = Date.now();
+            }
+            if (effectiveText.trim().length > 0) {
+              if (!useWireForStream) {
+                await sleep(250);
+              }
+              break;
+            }
+            if (Date.now() - wireDoneAt > 2_500) {
+              break;
+            }
+          } else if (effectiveText.trim().length > 0 && !stopping && !streamBusy && !wire.active) {
+            const requiredTicks = state.hasCompletionControl ? 2 : 15;
+            if (effectiveText === lastObservedText) {
               stableTicks += 1;
               if (stableTicks >= requiredTicks) break;
             } else {
               stableTicks = 0;
             }
+          } else if (
+            !effectiveText.trim() &&
+            !wire.active &&
+            !stopping &&
+            !streamBusy &&
+            streamFinishedAt !== null &&
+            Date.now() - streamFinishedAt > 15_000
+          ) {
+            break;
           } else {
             stableTicks = 0;
           }
 
-          lastObservedText = state.text;
+          lastObservedText = effectiveText;
           await sleep(180);
         }
 
-        const finalState = await extractLatestAssistantState(
-          page,
-          initialSnapshot.assistantCount,
-          initialSnapshot.assistantIds,
-        );
-        const domText = finalState.text || lastObservedText || lastEmittedText;
+        const [finalWire, finalState] = await Promise.all([
+          readWireStreamState(page, currentTurnSeq),
+          extractLatestAssistantState(
+            page,
+            initialSnapshot.assistantCount,
+            initialSnapshot.assistantIds,
+          ),
+        ]);
+        const domText =
+          finalState.text ||
+          (lastObservedText !== finalWire.finalText ? lastObservedText : "") ||
+          lastEmittedText;
         this.lastUrl = page.url();
-        const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
-          () => null,
-        );
-        const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
-        const domHasAllContent =
-          lastEmittedText.trim().length > 0 &&
-          serverMsg?.markdown &&
-          stripMd(domText).length >= Math.floor(stripMd(serverMsg.markdown).length * 0.9);
-        const resolvedServerText =
-          serverMsg &&
-          serverMsg.id !== prevServerMsgId &&
-          serverMsg.markdown &&
-          (serverMsg.markdown.includes("<t3_tool_call>") ||
-            lastEmittedText.trim().length === 0 ||
-            (serverMsg.isComplete && !domHasAllContent))
-            ? serverMsg.markdown
-            : undefined;
-        const finalText =
-          resolvedServerText ?? (domText.trim() ? domText : (earlyServerFallbackText ?? ""));
+        if (!turn.useTemporaryChats && !this.lastUrl.includes("/c/") && finalWire.conversationId) {
+          this.lastUrl = `${CHATGPT_ORIGIN}/c/${finalWire.conversationId}`;
+        }
+
+        const wireText = finalWire.finalText.replace(/<\/?escape>/gi, "").trim();
+        let resolvedText = "";
+        let resolvedMsgId = finalWire.finalMsgId;
+
+        if (wireText.length > 0 && (hasToolCallMarkup(wireText) || !hasDilMarkup(wireText))) {
+          resolvedText = wireText;
+        } else if (
+          domText.trim().length > 0 &&
+          (wireText.length > 0 || finalState.hasCompletionControl)
+        ) {
+          resolvedText = domText;
+        } else if (
+          (!domText.trim() || (!wireText && !finalState.hasCompletionControl)) &&
+          Date.now() >= this.serverApiRateLimitedUntil
+        ) {
+          const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
+            () => null,
+          );
+          if (serverMsg?.rateLimited) {
+            this.serverApiRateLimitedUntil = Date.now() + 60_000;
+          } else if (serverMsg && serverMsg.id !== prevServerMsgId && serverMsg.markdown) {
+            resolvedText = serverMsg.markdown;
+            resolvedMsgId = serverMsg.id;
+          }
+        }
+
+        const finalText = resolvedText || (domText.trim() ? domText : wireText);
+        if (resolvedMsgId) {
+          this.lastMsgIdByUrl.set(normalizeConversationUrl(this.lastUrl), resolvedMsgId);
+        }
         if (!finalText.trim()) {
           await checkInlineAlertError(page);
           throw new Error("ChatGPT Web returned an empty response.");
@@ -1663,7 +2259,7 @@ export async function waitForConversationHydrated(
   signal?: AbortSignal,
 ): Promise<void> {
   if (hasServerAssistantHistory) {
-    const deadline = Date.now() + 12_000;
+    const deadline = Date.now() + 8_000;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new ChatGptTurnCancelledError();
       const snap = await readTurnSnapshot(page);
@@ -1945,6 +2541,20 @@ export function buildExtractLatestAssistantStateScript(
       ) {
         return "";
       }
+      const readCodeBlockHeaderLang = (nodeEl) => {
+        const widget = nodeEl.closest && nodeEl.closest('[data-client-defined-widget="code_block"]');
+        if (!widget || !widget.querySelectorAll) return "";
+        const candidates = Array.from(widget.querySelectorAll("span, div"));
+        for (const cand of candidates) {
+          if (cand.closest && cand.closest("pre, .cm-content, button")) continue;
+          if (cand.querySelector && cand.querySelector("pre, .cm-content")) continue;
+          const label = (cand.textContent ?? "").trim();
+          if (/^[a-zA-Z0-9_+-]{1,32}$/.test(label)) {
+            return label;
+          }
+        }
+        return "";
+      };
       if (tag === "pre") {
         const cmContent = el.querySelector(".cm-content");
         const codeEl = el.querySelector("code");
@@ -1960,7 +2570,7 @@ export function buildExtractLatestAssistantStateScript(
           rawCode = buf;
         }
         const langMatch = codeEl?.className?.match(/language-([a-zA-Z0-9_+-]+)/);
-        const lang = langMatch?.[1] ?? el.getAttribute("data-language") ?? "";
+        const lang = langMatch?.[1] ?? el.getAttribute("data-language") ?? readCodeBlockHeaderLang(el);
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (el.classList?.contains?.("cm-content")) {
@@ -1969,7 +2579,7 @@ export function buildExtractLatestAssistantStateScript(
           lines.length > 0
             ? lines.map((l) => l.textContent ?? "").join("\\n")
             : el.textContent ?? "";
-        const lang = el.getAttribute("data-language") ?? "";
+        const lang = el.getAttribute("data-language") ?? readCodeBlockHeaderLang(el);
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (tag === "code") {
@@ -2102,7 +2712,11 @@ export function buildExtractLatestAssistantStateScript(
       }
       return true;
     });
-    const hasCompletionControl = hasFooterButton;
+    const talvtComplete =
+      raw.length > 0 &&
+      Boolean(root.querySelector('[data-talvt-turn-state="complete"]')) &&
+      !root.querySelector('[data-talvt-turn-state="in_progress"]');
+    const hasCompletionControl = hasFooterButton || talvtComplete;
 
     return {
       hasAssistantTurn: true,
@@ -2146,6 +2760,7 @@ export async function fetchLatestServerAssistantMarkdown(
   readonly id: string;
   readonly markdown: string | null;
   readonly isComplete: boolean;
+  readonly rateLimited?: boolean;
 } | null> {
   if (!conversationUrl || !conversationUrl.startsWith(CHATGPT_ORIGIN)) return null;
   const convMatch = /\/c\/([a-f0-9-]{8,})/i.exec(conversationUrl);
@@ -2163,6 +2778,7 @@ export async function fetchLatestServerAssistantMarkdown(
             credentials: "include",
             headers: { authorization: "Bearer " + token },
           });
+          if (res.status === 429) return { rateLimited: true };
           if (!res.ok) return null;
           const conv = await res.json();
           const mapping = conv && typeof conv.mapping === "object" ? conv.mapping : null;
@@ -2207,16 +2823,25 @@ export async function fetchLatestServerAssistantMarkdown(
           return null;
         }
       })())(${JSON.stringify(convId)})`,
-    ) as Promise<{ id: string; rawText: string; isComplete: boolean } | null>
+    ) as Promise<{
+      id?: string;
+      rawText?: string;
+      isComplete?: boolean;
+      rateLimited?: boolean;
+    } | null>
   ).catch(() => null);
 
-  if (!payload || !payload.id) return null;
+  if (!payload) return null;
+  if (payload.rateLimited) {
+    return { id: "", markdown: null, isComplete: false, rateLimited: true };
+  }
+  if (!payload.id || typeof payload.rawText !== "string") return null;
   const cleaned = payload.rawText.replace(/<\/?escape>/gi, "").trim();
-  const hasDilMarkup = /<(?:card|box|row|icon|text|caption)\b|\{#each\b/i.test(cleaned);
+  const hasDil = hasDilMarkup(cleaned);
   return {
     id: payload.id,
-    markdown: hasDilMarkup ? null : cleaned,
-    isComplete: payload.isComplete,
+    markdown: hasDil ? null : cleaned,
+    isComplete: Boolean(payload.isComplete),
   };
 }
 
