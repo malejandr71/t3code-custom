@@ -5,7 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type { BrowserContext, Locator, Page, Request, Response } from "playwright-core";
+import type { Browser, BrowserContext, Locator, Page, Request, Response } from "playwright-core";
 
 import type {
   ChatGptWebAccountCapabilities,
@@ -20,7 +20,7 @@ const loadPlaywright = () =>
 export const CHATGPT_ORIGIN =
   process.env.CHATGPT_WEB_ORIGIN?.trim().replace(/\/+$/, "") || "https://chatgpt.com";
 const CHATGPT_HOME_URL = `${CHATGPT_ORIGIN}/`;
-const DEFAULT_IDLE_CLOSE_MS = 10 * 60 * 1_000;
+const DEFAULT_IDLE_CLOSE_MS = 5 * 60 * 1_000;
 
 const COMPOSER_SELECTOR = [
   'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]',
@@ -483,12 +483,123 @@ async function fetchAuthSessionFromPage(
     .catch(() => ({ loggedIn: false }));
 }
 
+function getFileMtimeMs(filePath: string): number {
+  try {
+    return NodeFS.statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EPERM";
+  }
+}
+
+export function cleanStaleChromiumLocks(userDataDir: string): boolean {
+  const lockPath = NodePath.join(userDataDir, "SingletonLock");
+  let target: string;
+  try {
+    const stat = NodeFS.lstatSync(lockPath);
+    if (!stat.isSymbolicLink()) return false;
+    target = NodeFS.readlinkSync(lockPath);
+  } catch {
+    return false;
+  }
+  const match = /^(.*)-(\d+)$/.exec(target);
+  if (!match) return false;
+  const lockHost = match[1];
+  const lockPid = Number.parseInt(match[2] ?? "", 10);
+  if (lockHost !== NodeOS.hostname() || isPidAlive(lockPid)) {
+    return false;
+  }
+  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    try {
+      NodeFS.unlinkSync(NodePath.join(userDataDir, name));
+    } catch {
+      // Ignore already-removed singleton files.
+    }
+  }
+  return true;
+}
+
+function hasValidStorageStateFile(storagePath: string): boolean {
+  if (!NodeFS.existsSync(storagePath)) return false;
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(storagePath, "utf8")) as { cookies?: unknown };
+    return typeof parsed === "object" && parsed !== null && Array.isArray(parsed.cookies);
+  } catch {
+    return false;
+  }
+}
+
+function storageFileHasAuthCookies(storagePath: string): boolean {
+  if (!NodeFS.existsSync(storagePath)) return false;
+  try {
+    const raw = JSON.parse(NodeFS.readFileSync(storagePath, "utf8")) as {
+      cookies?: Array<{ name?: unknown; domain?: unknown }>;
+    };
+    if (!Array.isArray(raw.cookies)) return false;
+    return raw.cookies.some(
+      (cookie) =>
+        typeof cookie?.name === "string" &&
+        AUTH_COOKIE_NAMES.has(cookie.name) &&
+        typeof cookie?.domain === "string" &&
+        (cookie.domain.includes("chatgpt.com") || cookie.domain.includes("openai.com")),
+    );
+  } catch {
+    return false;
+  }
+}
+
+let tmpStorageSeq = 0;
+
+async function persistStorageStateAtomic(
+  context: BrowserContext,
+  storagePath: string,
+): Promise<number | undefined> {
+  NodeFS.mkdirSync(NodePath.dirname(storagePath), { recursive: true, mode: 0o700 });
+  tmpStorageSeq += 1;
+  const tmpPath = `${storagePath}.tmp-${process.pid}-${Date.now()}-${tmpStorageSeq}`;
+  try {
+    await context.storageState({ path: tmpPath });
+    if (!storageFileHasAuthCookies(tmpPath) && storageFileHasAuthCookies(storagePath)) {
+      return undefined;
+    }
+    try {
+      NodeFS.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Ignore chmod failures on non-POSIX filesystems.
+    }
+    NodeFS.renameSync(tmpPath, storagePath);
+    return getFileMtimeMs(storagePath);
+  } finally {
+    try {
+      NodeFS.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temp file cleanup failures.
+    }
+  }
+}
+
+function isProcessSingletonError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /ProcessSingleton|SingletonLock|already in use by another instance/i.test(msg);
+}
+
 export class ChatGptWebBrowserEngine {
   private readonly options: {
     readonly profileDir: string;
     readonly browserPath?: string;
     readonly idleCloseMs?: number;
   };
+  private browser: Browser | undefined;
   private context: BrowserContext | undefined;
   private page: Page | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -496,6 +607,7 @@ export class ChatGptWebBrowserEngine {
   private turnQueue: Promise<unknown> = Promise.resolve();
   private hasConfirmedAuth = false;
   private activeTurnCount = 0;
+  private loadedStorageMtimeMs = 0;
 
   constructor(options: {
     readonly profileDir: string;
@@ -534,14 +646,20 @@ export class ChatGptWebBrowserEngine {
   async close(): Promise<void> {
     this.clearIdleTimer();
     const ctx = this.context;
+    const browser = this.browser;
     const persistStorage = this.hasConfirmedAuth;
     this.context = undefined;
+    this.browser = undefined;
     this.page = undefined;
+    this.loadedStorageMtimeMs = 0;
     if (ctx) {
       if (persistStorage) {
-        await ctx.storageState({ path: this.storageStatePath }).catch(() => {});
+        await persistStorageStateAtomic(ctx, this.storageStatePath).catch(() => {});
       }
       await ctx.close().catch(() => {});
+    }
+    if (browser) {
+      await browser.close().catch(() => {});
     }
   }
 
@@ -553,48 +671,100 @@ export class ChatGptWebBrowserEngine {
     this.resetIdleTimer();
     const { chromium } = loadPlaywright();
 
+    if (this.context) {
+      const diskMtime = getFileMtimeMs(this.storageStatePath);
+      if (diskMtime > this.loadedStorageMtimeMs + 10) {
+        await seedContextCookiesFromStorage(this.context, this.storageStatePath);
+        this.loadedStorageMtimeMs = diskMtime;
+      }
+    }
+
     if (!this.context) {
       NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
-      const seededFromLegacy = seedLegacyStorageStateIfNeeded(this.options.profileDir);
-      const profileExisted = NodeFS.existsSync(this.chromeUserDataDir);
+      seedLegacyStorageStateIfNeeded(this.options.profileDir);
       const executablePath = resolveBrowserExecutable(this.options.browserPath);
       const launchEnv = buildBrowserLaunchEnv();
       const headless = shouldUseHeadless();
       const userAgent = headless
         ? resolveDesktopUserAgent(executablePath, this.options.profileDir)
         : undefined;
+      const hasValidStorage = hasValidStorageStateFile(this.storageStatePath);
+      const profileExisted = NodeFS.existsSync(this.chromeUserDataDir);
 
-      this.context = await chromium.launchPersistentContext(this.chromeUserDataDir, {
-        ...(executablePath ? { executablePath } : {}),
-        ...(launchEnv ? { env: launchEnv } : {}),
-        headless,
-        ...(userAgent ? { userAgent } : {}),
-        viewport: { width: 1120, height: 780 },
-        args: browserLaunchArgs({ interactive: false, headless }),
-      });
+      const launchIsolatedContext = async (): Promise<BrowserContext> => {
+        const storageExists = hasValidStorageStateFile(this.storageStatePath);
+        const browser = await chromium.launch({
+          ...(executablePath ? { executablePath } : {}),
+          ...(launchEnv ? { env: launchEnv } : {}),
+          headless,
+          args: browserLaunchArgs({ interactive: false, headless }),
+        });
+        let context: BrowserContext;
+        try {
+          context = await browser.newContext({
+            ...(storageExists ? { storageState: this.storageStatePath } : {}),
+            ...(userAgent ? { userAgent } : {}),
+            viewport: { width: 1120, height: 780 },
+          });
+          this.browser = browser;
+          this.context = context;
+          this.loadedStorageMtimeMs = storageExists ? getFileMtimeMs(this.storageStatePath) : 0;
+        } catch (err) {
+          await browser.close().catch(() => {});
+          throw err;
+        }
+        browser.on("disconnected", () => {
+          if (this.browser === browser) {
+            this.browser = undefined;
+            this.context = undefined;
+            this.page = undefined;
+            this.loadedStorageMtimeMs = 0;
+          }
+        });
+        context.on("close", () => {
+          if (this.context === context) {
+            this.context = undefined;
+            this.page = undefined;
+          }
+        });
+        return context;
+      };
 
-      const currentCookies = await this.context.cookies(CHATGPT_ORIGIN).catch(() => []);
-      const hasAuthCookie = currentCookies.some(
-        (cookie) =>
-          AUTH_COOKIE_NAMES.has(cookie.name) &&
-          (cookie.domain.includes("chatgpt.com") || cookie.domain.includes("openai.com")),
-      );
-      if (
-        (!profileExisted || seededFromLegacy || !hasAuthCookie) &&
-        NodeFS.existsSync(this.storageStatePath)
-      ) {
-        await seedContextCookiesFromStorage(this.context, this.storageStatePath);
+      // Use isolated ephemeral browser contexts whenever storage-state.json exists (or no legacy
+      // chrome-profile exists) so multiple T3 Code threads can run concurrently without hitting
+      // Chromium's ProcessSingleton / SingletonLock error.
+      if (hasValidStorage || !profileExisted) {
+        this.context = await launchIsolatedContext();
+      } else {
+        cleanStaleChromiumLocks(this.chromeUserDataDir);
+        try {
+          const persistent = await chromium.launchPersistentContext(this.chromeUserDataDir, {
+            ...(executablePath ? { executablePath } : {}),
+            ...(launchEnv ? { env: launchEnv } : {}),
+            headless,
+            ...(userAgent ? { userAgent } : {}),
+            viewport: { width: 1120, height: 780 },
+            args: browserLaunchArgs({ interactive: false, headless }),
+          });
+          this.context = persistent;
+          this.loadedStorageMtimeMs = getFileMtimeMs(this.storageStatePath);
+          persistent.on("close", () => {
+            if (this.context === persistent) {
+              this.context = undefined;
+              this.page = undefined;
+            }
+          });
+        } catch (err) {
+          if (!isProcessSingletonError(err)) throw err;
+          this.context = await launchIsolatedContext();
+        }
       }
-
-      this.context.on("close", () => {
-        this.context = undefined;
-        this.page = undefined;
-      });
     }
 
+    const activeContext = this.context;
     if (!this.page || this.page.isClosed()) {
-      const existing = this.context.pages().find((p) => !p.isClosed());
-      this.page = existing ?? (await this.context.newPage());
+      const existing = activeContext.pages().find((p) => !p.isClosed());
+      this.page = existing ?? (await activeContext.newPage());
     }
 
     const targetUrl = opts.useTemporaryChats
@@ -636,17 +806,29 @@ export class ChatGptWebBrowserEngine {
     }
 
     NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
+    cleanStaleChromiumLocks(this.chromeUserDataDir);
     const executablePath = resolveBrowserExecutable(this.options.browserPath);
     const launchEnv = buildBrowserLaunchEnv();
     const { chromium } = loadPlaywright();
 
-    const loginContext = await chromium.launchPersistentContext(this.chromeUserDataDir, {
-      ...(executablePath ? { executablePath } : {}),
-      ...(launchEnv ? { env: launchEnv } : {}),
-      headless: false,
-      viewport: { width: 1120, height: 820 },
-      args: browserLaunchArgs({ interactive: true, headless: false }),
-    });
+    let loginContext: BrowserContext;
+    try {
+      loginContext = await chromium.launchPersistentContext(this.chromeUserDataDir, {
+        ...(executablePath ? { executablePath } : {}),
+        ...(launchEnv ? { env: launchEnv } : {}),
+        headless: false,
+        viewport: { width: 1120, height: 820 },
+        args: browserLaunchArgs({ interactive: true, headless: false }),
+      });
+    } catch (err) {
+      if (isProcessSingletonError(err)) {
+        throw new Error(
+          "Another ChatGPT Web sign-in window is already open for this profile. Complete or close that window, then retry Sign in.",
+          { cause: err },
+        );
+      }
+      throw err;
+    }
 
     try {
       if (NodeFS.existsSync(this.storageStatePath)) {
@@ -682,7 +864,7 @@ export class ChatGptWebBrowserEngine {
       }
 
       this.hasConfirmedAuth = true;
-      await loginContext.storageState({ path: this.storageStatePath });
+      await persistStorageStateAtomic(loginContext, this.storageStatePath);
       const capturedUa = await page
         .evaluate(() => navigator.userAgent)
         .then((ua) =>
@@ -1030,7 +1212,15 @@ export class ChatGptWebBrowserEngine {
         }
 
         this.hasConfirmedAuth = true;
-        await this.context?.storageState({ path: this.storageStatePath }).catch(() => {});
+        if (this.context) {
+          const savedMtime = await persistStorageStateAtomic(
+            this.context,
+            this.storageStatePath,
+          ).catch(() => undefined);
+          if (savedMtime) {
+            this.loadedStorageMtimeMs = savedMtime;
+          }
+        }
         return {
           text: finalText,
           conversationUrl: this.lastUrl,
