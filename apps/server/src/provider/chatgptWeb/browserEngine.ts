@@ -127,6 +127,13 @@ export interface ChatGptSendTurnResult {
   readonly conversationUrl: string;
 }
 
+export interface TurnDomSnapshot {
+  readonly userCount: number;
+  readonly assistantCount: number;
+  readonly userIds: ReadonlyArray<string>;
+  readonly assistantIds: ReadonlyArray<string>;
+}
+
 export function resolveBrowserExecutable(explicitPath?: string): string | undefined {
   const trimmed = explicitPath?.trim();
   if (trimmed) {
@@ -488,6 +495,7 @@ export class ChatGptWebBrowserEngine {
   private lastUrl: string | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
   private hasConfirmedAuth = false;
+  private activeTurnCount = 0;
 
   constructor(options: {
     readonly profileDir: string;
@@ -505,8 +513,16 @@ export class ChatGptWebBrowserEngine {
     return NodePath.join(this.options.profileDir, "storage-state.json");
   }
 
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
   private resetIdleTimer(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.clearIdleTimer();
+    if (this.activeTurnCount > 0) return;
     const delay = this.options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     if (delay <= 0) return;
     this.idleTimer = setTimeout(() => {
@@ -516,10 +532,7 @@ export class ChatGptWebBrowserEngine {
   }
 
   async close(): Promise<void> {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = undefined;
-    }
+    this.clearIdleTimer();
     const ctx = this.context;
     const persistStorage = this.hasConfirmedAuth;
     this.context = undefined;
@@ -596,7 +609,7 @@ export class ChatGptWebBrowserEngine {
     } else if (
       opts.conversationUrl &&
       opts.conversationUrl.startsWith(CHATGPT_ORIGIN) &&
-      currentUrl !== opts.conversationUrl
+      normalizeConversationUrl(currentUrl) !== normalizeConversationUrl(opts.conversationUrl)
     ) {
       await this.page.goto(opts.conversationUrl, {
         waitUntil: "domcontentloaded",
@@ -716,272 +729,331 @@ export class ChatGptWebBrowserEngine {
   private async executeTurn(turn: ChatGptSendTurnOptions): Promise<ChatGptSendTurnResult> {
     if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
 
-    const page = await this.ensurePage({
-      useTemporaryChats: turn.useTemporaryChats === true,
-      forceNewChat: turn.newConversation === true,
-      ...(turn.conversationUrl ? { conversationUrl: turn.conversationUrl } : {}),
-    });
-
-    const onAbort = () => {
-      void page
-        .locator(STOP_BUTTON_SELECTOR)
-        .first()
-        .click({ timeout: 2_000 })
-        .catch(() => {});
-    };
-    turn.signal?.addEventListener("abort", onAbort, { once: true });
-
-    let httpFailure: Error | undefined;
-    const activeStreams = new Set<Request>();
-    let sawConversationPost = false;
-
-    const onRequest = (req: Request) => {
-      const reqUrl = req.url();
-      const isConversationEndpoint =
-        (reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/f/conversation`) ||
-          reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/conversation`)) &&
-        !reqUrl.includes("/prepare") &&
-        !reqUrl.includes("/init") &&
-        !reqUrl.includes("/gen_title") &&
-        !reqUrl.includes("/textdocs");
-      if (req.method() === "POST" && isConversationEndpoint && req.frame() === page.mainFrame()) {
-        sawConversationPost = true;
-        activeStreams.add(req);
-      }
-    };
-    const onResponse = (res: Response) => {
-      const req = res.request();
-      const resUrl = res.url();
-      const status = res.status();
-      if (
-        (resUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/`) && status === 401) ||
-        (resUrl.startsWith(`${CHATGPT_ORIGIN}/api/auth/session`) &&
-          resUrl.includes("reason=expired_session_request_error"))
-      ) {
-        this.hasConfirmedAuth = false;
-        httpFailure = new ChatGptAuthRequiredError(
-          "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
-        );
-        return;
-      }
-      if (!activeStreams.has(req)) return;
-      if (status === 403 && res.headers()["cf-mitigated"]?.toLowerCase() === "challenge") {
-        httpFailure = new ChatGptAuthRequiredError(
-          "ChatGPT blocked the request with a browser verification check. Click Sign in under Settings -> Providers -> ChatGPT Web and complete the check.",
-        );
-      } else if (status === 401) {
-        this.hasConfirmedAuth = false;
-        httpFailure = new ChatGptAuthRequiredError(
-          "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
-        );
-      } else if (status === 413) {
-        httpFailure = new Error("Message exceeded ChatGPT Web input size limit (HTTP 413).");
-      } else if (status === 429) {
-        httpFailure = new Error("ChatGPT Web rate limit reached (HTTP 429). Please retry shortly.");
-      }
-    };
-    const onRequestDone = (req: Request) => {
-      activeStreams.delete(req);
-    };
-
-    page.on("request", onRequest);
-    page.on("response", onResponse);
-    page.on("requestfinished", onRequestDone);
-    page.on("requestfailed", onRequestDone);
+    this.activeTurnCount += 1;
+    this.clearIdleTimer();
 
     try {
-      await waitForOperationalPage(page, turn.signal);
-      if (httpFailure) throw httpFailure;
+      const page = await this.ensurePage({
+        useTemporaryChats: turn.useTemporaryChats === true,
+        forceNewChat: turn.newConversation === true,
+        ...(turn.conversationUrl ? { conversationUrl: turn.conversationUrl } : {}),
+      });
 
-      // Persist confirmed authenticated session state opportunistically.
-      const session = await fetchAuthSessionFromPage(page);
-      if (session.loggedIn) {
-        this.hasConfirmedAuth = true;
-        const existingState = readSessionState(this.options.profileDir);
-        const pageUa = await page
-          .evaluate(() => navigator.userAgent)
-          .then((ua) =>
-            typeof ua === "string" ? ua.replace(/HeadlessChrome\//g, "Chrome/").trim() : undefined,
-          )
-          .catch(() => undefined);
-        const resolvedUa = existingState?.userAgent?.trim() || pageUa;
-        writeSessionState(this.options.profileDir, {
-          logged_in: true,
-          email: session.email ?? existingState?.email ?? null,
-          label: "ChatGPT Web",
-          ...(resolvedUa ? { userAgent: resolvedUa } : {}),
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
-        this.hasConfirmedAuth = false;
-        writeSessionState(this.options.profileDir, {
-          logged_in: false,
-          email: null,
-          updatedAt: new Date().toISOString(),
-        });
-        throw new ChatGptAuthRequiredError(
-          session.expired
-            ? "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in."
-            : "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+      const onAbort = () => {
+        void page
+          .locator(STOP_BUTTON_SELECTOR)
+          .first()
+          .click({ timeout: 2_000 })
+          .catch(() => {});
+      };
+      turn.signal?.addEventListener("abort", onAbort, { once: true });
+
+      let httpFailure: Error | undefined;
+      const activeStreams = new Set<Request>();
+      let sawConversationPost = false;
+      let streamFinishedAt: number | null = null;
+
+      const onRequest = (req: Request) => {
+        const reqUrl = req.url();
+        const isConversationEndpoint =
+          (reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/f/conversation`) ||
+            reqUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/conversation`)) &&
+          !reqUrl.includes("/prepare") &&
+          !reqUrl.includes("/init") &&
+          !reqUrl.includes("/gen_title") &&
+          !reqUrl.includes("/textdocs");
+        if (req.method() === "POST" && isConversationEndpoint && req.frame() === page.mainFrame()) {
+          sawConversationPost = true;
+          streamFinishedAt = null;
+          activeStreams.add(req);
+        }
+      };
+      const onResponse = (res: Response) => {
+        const req = res.request();
+        const resUrl = res.url();
+        const status = res.status();
+        if (
+          (resUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/`) && status === 401) ||
+          (resUrl.startsWith(`${CHATGPT_ORIGIN}/api/auth/session`) &&
+            resUrl.includes("reason=expired_session_request_error"))
+        ) {
+          this.hasConfirmedAuth = false;
+          httpFailure = new ChatGptAuthRequiredError(
+            "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+          );
+          return;
+        }
+        if (!activeStreams.has(req)) return;
+        if (status === 403 && res.headers()["cf-mitigated"]?.toLowerCase() === "challenge") {
+          httpFailure = new ChatGptAuthRequiredError(
+            "ChatGPT blocked the request with a browser verification check. Click Sign in under Settings -> Providers -> ChatGPT Web and complete the check.",
+          );
+        } else if (status === 401) {
+          this.hasConfirmedAuth = false;
+          httpFailure = new ChatGptAuthRequiredError(
+            "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+          );
+        } else if (status === 413) {
+          httpFailure = new Error("Message exceeded ChatGPT Web input size limit (HTTP 413).");
+        } else if (status === 429) {
+          httpFailure = new Error(
+            "ChatGPT Web rate limit reached (HTTP 429). Please retry shortly.",
+          );
+        }
+      };
+      const onRequestDone = (req: Request) => {
+        if (activeStreams.delete(req) && sawConversationPost && activeStreams.size === 0) {
+          streamFinishedAt = Date.now();
+        }
+      };
+
+      page.on("request", onRequest);
+      page.on("response", onResponse);
+      page.on("requestfinished", onRequestDone);
+      page.on("requestfailed", onRequestDone);
+
+      try {
+        await waitForOperationalPage(page, turn.signal);
+        if (httpFailure) throw httpFailure;
+
+        // Persist confirmed authenticated session state opportunistically.
+        const session = await fetchAuthSessionFromPage(page);
+        if (session.loggedIn) {
+          this.hasConfirmedAuth = true;
+          const existingState = readSessionState(this.options.profileDir);
+          const pageUa = await page
+            .evaluate(() => navigator.userAgent)
+            .then((ua) =>
+              typeof ua === "string"
+                ? ua.replace(/HeadlessChrome\//g, "Chrome/").trim()
+                : undefined,
+            )
+            .catch(() => undefined);
+          const resolvedUa = existingState?.userAgent?.trim() || pageUa;
+          writeSessionState(this.options.profileDir, {
+            logged_in: true,
+            email: session.email ?? existingState?.email ?? null,
+            label: "ChatGPT Web",
+            ...(resolvedUa ? { userAgent: resolvedUa } : {}),
+            updatedAt: new Date().toISOString(),
+          });
+        } else {
+          this.hasConfirmedAuth = false;
+          writeSessionState(this.options.profileDir, {
+            logged_in: false,
+            email: null,
+            updatedAt: new Date().toISOString(),
+          });
+          throw new ChatGptAuthRequiredError(
+            session.expired
+              ? "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in."
+              : "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+          );
+        }
+
+        if (turn.newConversation !== false) {
+          await selectModelAndEffort(page, turn.model, turn.signal);
+        }
+
+        const prevServerMsg = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
+          () => null,
         );
-      }
+        const prevServerMsgId = prevServerMsg?.id ?? null;
 
-      if (turn.newConversation !== false) {
-        await selectModelAndEffort(page, turn.model, turn.signal);
-      }
+        if (turn.newConversation === false && page.url().includes("/c/")) {
+          await waitForConversationHydrated(page, Boolean(prevServerMsg), turn.signal);
+        }
 
-      const initialTurnCounts = await readTurnCounts(page);
-      const existingStopVisible = await page
-        .locator(STOP_BUTTON_SELECTOR)
-        .first()
-        .isVisible()
-        .catch(() => false);
-      if (existingStopVisible) {
-        await waitForStopGone(page, 25_000, turn.signal);
-      }
-
-      if (turn.imagePaths && turn.imagePaths.length > 0) {
-        await attachImagesToComposer(page, turn.imagePaths, turn.signal);
-      }
-
-      const prevServerMsg = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
-        () => null,
-      );
-      const prevServerMsgId = prevServerMsg?.id ?? null;
-
-      await insertPromptIntoComposer(page, turn.prompt);
-      await triggerSend(page);
-
-      // Wait until turn starts generating or our request hits ChatGPT.
-      const startDeadline = Date.now() + 25_000;
-      while (Date.now() < startDeadline) {
-        if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
-        if (httpFailure) throw httpFailure;
-        const counts = await readTurnCounts(page);
-        const stopping = await page
+        const existingStopVisible = await page
           .locator(STOP_BUTTON_SELECTOR)
           .first()
           .isVisible()
           .catch(() => false);
-        if (
-          sawConversationPost ||
-          stopping ||
-          counts.assistant > initialTurnCounts.assistant ||
-          counts.user > initialTurnCounts.user
-        ) {
-          break;
-        }
-        await checkInlineAlertError(page);
-        await sleep(120);
-      }
-
-      let lastEmittedText = "";
-      let lastObservedText = "";
-      let stableTicks = 0;
-      const turnStartedAt = Date.now();
-      const streamDeadline = turnStartedAt + 10 * 60_000;
-
-      while (Date.now() < streamDeadline) {
-        if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
-        if (httpFailure) throw httpFailure;
-
-        await checkInlineAlertError(page);
-
-        const state = await extractLatestAssistantState(page, initialTurnCounts.assistant);
-        if (state.statusText && turn.onThought) {
-          turn.onThought(state.statusText);
+        if (existingStopVisible) {
+          await waitForStopGone(page, 25_000, turn.signal);
         }
 
-        const stopping = await page
-          .locator(STOP_BUTTON_SELECTOR)
-          .first()
-          .isVisible()
-          .catch(() => false);
-        const streamBusy = activeStreams.size > 0;
-        const streamCandidate =
-          stopping || streamBusy ? trimUnfinishedTailBlock(state.text) : state.text;
+        const initialSnapshot = await readTurnSnapshot(page);
 
-        const delta = computeStreamDelta(lastEmittedText, streamCandidate);
-        if (delta.length > 0) {
-          lastEmittedText = streamCandidate;
-          turn.onDelta?.(delta);
+        if (turn.imagePaths && turn.imagePaths.length > 0) {
+          await attachImagesToComposer(page, turn.imagePaths, turn.signal);
         }
 
-        if (
-          !sawConversationPost &&
-          !stopping &&
-          !streamBusy &&
-          !state.hasAssistantTurn &&
-          !state.text.trim() &&
-          Date.now() - turnStartedAt > 35_000
-        ) {
-          throw new Error("ChatGPT Web did not start a response after prompt submission.");
+        await insertPromptIntoComposer(page, turn.prompt);
+        await triggerSend(page);
+
+        // Wait until turn starts generating or our request hits ChatGPT.
+        const startDeadline = Date.now() + 25_000;
+        while (Date.now() < startDeadline) {
+          if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+          if (httpFailure) throw httpFailure;
+          const currentSnap = await readTurnSnapshot(page);
+          const stopping = await page
+            .locator(STOP_BUTTON_SELECTOR)
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (sawConversationPost || stopping || hasNewTurnStarted(currentSnap, initialSnapshot)) {
+            break;
+          }
+          await checkInlineAlertError(page);
+          await sleep(120);
         }
 
-        if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
-          const requiredTicks = state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 15;
-          if (state.text === lastObservedText) {
-            stableTicks += 1;
-            if (stableTicks >= requiredTicks) break;
+        let lastEmittedText = "";
+        let lastObservedText = "";
+        let stableTicks = 0;
+        let lastServerFallbackCheckAt = 0;
+        let earlyServerFallbackText: string | undefined;
+        const turnStartedAt = Date.now();
+        const streamDeadline = turnStartedAt + 10 * 60_000;
+
+        while (Date.now() < streamDeadline) {
+          if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+          if (httpFailure) throw httpFailure;
+          if (page.isClosed()) {
+            throw new Error("ChatGPT Web browser page closed unexpectedly during response.");
+          }
+
+          await checkInlineAlertError(page);
+
+          const state = await extractLatestAssistantState(
+            page,
+            initialSnapshot.assistantCount,
+            initialSnapshot.assistantIds,
+          );
+          if (state.statusText && turn.onThought) {
+            turn.onThought(state.statusText);
+          }
+
+          const stopping = await page
+            .locator(STOP_BUTTON_SELECTOR)
+            .first()
+            .isVisible()
+            .catch(() => false);
+          const streamBusy = activeStreams.size > 0;
+          const streamCandidate =
+            stopping || streamBusy ? trimUnfinishedTailBlock(state.text) : state.text;
+
+          const delta = computeStreamDelta(lastEmittedText, streamCandidate);
+          if (delta.length > 0) {
+            lastEmittedText = streamCandidate;
+            turn.onDelta?.(delta);
+          }
+
+          if (
+            !sawConversationPost &&
+            !stopping &&
+            !streamBusy &&
+            !state.hasAssistantTurn &&
+            !state.text.trim() &&
+            Date.now() - turnStartedAt > 35_000
+          ) {
+            throw new Error("ChatGPT Web did not start a response after prompt submission.");
+          }
+
+          if (
+            sawConversationPost &&
+            !stopping &&
+            !streamBusy &&
+            !state.hasAssistantTurn &&
+            !state.text.trim() &&
+            streamFinishedAt !== null
+          ) {
+            const sinceFinished = Date.now() - streamFinishedAt;
+            if (sinceFinished > 4_000 && Date.now() - lastServerFallbackCheckAt > 3_000) {
+              lastServerFallbackCheckAt = Date.now();
+              const fallback = await fetchLatestServerAssistantMarkdown(page, page.url()).catch(
+                () => null,
+              );
+              if (
+                fallback &&
+                fallback.id !== prevServerMsgId &&
+                fallback.isComplete &&
+                fallback.markdown
+              ) {
+                earlyServerFallbackText = fallback.markdown;
+                break;
+              }
+            }
+            if (sinceFinished > 30_000) {
+              break;
+            }
+          }
+
+          if (!stopping && !streamBusy && (state.hasAssistantTurn || state.text.length > 0)) {
+            const requiredTicks =
+              state.hasCompletionControl && state.text.trim().length > 0 ? 2 : 15;
+            if (state.text === lastObservedText) {
+              stableTicks += 1;
+              if (stableTicks >= requiredTicks) break;
+            } else {
+              stableTicks = 0;
+            }
           } else {
             stableTicks = 0;
           }
-        } else {
-          stableTicks = 0;
+
+          lastObservedText = state.text;
+          await sleep(180);
         }
 
-        lastObservedText = state.text;
-        await sleep(180);
-      }
+        const finalState = await extractLatestAssistantState(
+          page,
+          initialSnapshot.assistantCount,
+          initialSnapshot.assistantIds,
+        );
+        const domText = finalState.text || lastObservedText || lastEmittedText;
+        this.lastUrl = page.url();
+        const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
+          () => null,
+        );
+        const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
+        const domHasAllContent =
+          lastEmittedText.trim().length > 0 &&
+          serverMsg?.markdown &&
+          stripMd(domText).length >= Math.floor(stripMd(serverMsg.markdown).length * 0.9);
+        const resolvedServerText =
+          serverMsg &&
+          serverMsg.id !== prevServerMsgId &&
+          serverMsg.markdown &&
+          (serverMsg.markdown.includes("<t3_tool_call>") ||
+            lastEmittedText.trim().length === 0 ||
+            (serverMsg.isComplete && !domHasAllContent))
+            ? serverMsg.markdown
+            : undefined;
+        const finalText =
+          resolvedServerText ?? (domText.trim() ? domText : (earlyServerFallbackText ?? ""));
+        if (!finalText.trim()) {
+          await checkInlineAlertError(page);
+          throw new Error("ChatGPT Web returned an empty response.");
+        }
 
-      const finalState = await extractLatestAssistantState(page, initialTurnCounts.assistant);
-      const domText = finalState.text || lastObservedText || lastEmittedText;
-      this.lastUrl = page.url();
-      const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
-        () => null,
-      );
-      const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
-      const domHasAllContent =
-        lastEmittedText.trim().length > 0 &&
-        serverMsg?.markdown &&
-        stripMd(domText).length >= Math.floor(stripMd(serverMsg.markdown).length * 0.9);
-      const serverText =
-        serverMsg &&
-        serverMsg.id !== prevServerMsgId &&
-        serverMsg.markdown &&
-        (serverMsg.markdown.includes("<t3_tool_call>") ||
-          lastEmittedText.trim().length === 0 ||
-          (serverMsg.isComplete && !domHasAllContent))
-          ? serverMsg.markdown
-          : undefined;
-      const finalText = serverText ?? domText;
-      if (!finalText.trim()) {
-        await checkInlineAlertError(page);
-        throw new Error("ChatGPT Web returned an empty response.");
+        this.hasConfirmedAuth = true;
+        await this.context?.storageState({ path: this.storageStatePath }).catch(() => {});
+        return {
+          text: finalText,
+          conversationUrl: this.lastUrl,
+        };
+      } catch (error) {
+        if (error instanceof ChatGptAuthRequiredError) {
+          this.hasConfirmedAuth = false;
+          writeSessionState(this.options.profileDir, {
+            logged_in: false,
+            email: null,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        throw error;
+      } finally {
+        turn.signal?.removeEventListener("abort", onAbort);
+        page.off("request", onRequest);
+        page.off("response", onResponse);
+        page.off("requestfinished", onRequestDone);
+        page.off("requestfailed", onRequestDone);
       }
-
-      this.hasConfirmedAuth = true;
-      await this.context?.storageState({ path: this.storageStatePath }).catch(() => {});
-      return {
-        text: finalText,
-        conversationUrl: this.lastUrl,
-      };
-    } catch (error) {
-      if (error instanceof ChatGptAuthRequiredError) {
-        this.hasConfirmedAuth = false;
-        writeSessionState(this.options.profileDir, {
-          logged_in: false,
-          email: null,
-          updatedAt: new Date().toISOString(),
-        });
-      }
-      throw error;
     } finally {
-      turn.signal?.removeEventListener("abort", onAbort);
-      page.off("request", onRequest);
-      page.off("response", onResponse);
-      page.off("requestfinished", onRequestDone);
-      page.off("requestfailed", onRequestDone);
+      this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
       this.resetIdleTimer();
     }
   }
@@ -1332,17 +1404,106 @@ async function triggerSend(page: Page): Promise<void> {
   await page.keyboard.press("Enter");
 }
 
-async function readTurnCounts(page: Page): Promise<{ user: number; assistant: number }> {
-  const script = `((selectors) => ({
-    user: document.querySelectorAll(selectors.user).length,
-    assistant: document.querySelectorAll(selectors.assistant).length,
-  }))(${JSON.stringify({ user: USER_TURN_SELECTOR, assistant: ASSISTANT_TURN_SELECTOR })})`;
-  return await (page.evaluate(script) as Promise<{ user: number; assistant: number }>).catch(
-    () => ({
-      user: 0,
-      assistant: 0,
-    }),
-  );
+function normalizeConversationUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname.startsWith("/c/")) {
+      return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+    }
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}${parsed.search}`;
+  } catch {
+    return url.replace(/[?#].*$/, "").replace(/\/+$/, "");
+  }
+}
+
+export async function readTurnSnapshot(page: Page): Promise<TurnDomSnapshot> {
+  const script = `((selectors) => {
+    const getTurnId = (el) => {
+      const turnKey = el.getAttribute("data-turn-key");
+      if (turnKey) return "tk:" + turnKey;
+      const msgId =
+        el.getAttribute("data-message-id") ||
+        el.querySelector("[data-message-id]")?.getAttribute("data-message-id");
+      if (msgId) return "mid:" + msgId;
+      const testId = el.getAttribute("data-testid");
+      if (testId) return "tid:" + testId;
+      return null;
+    };
+    const collect = (sel) => {
+      const els = Array.from(document.querySelectorAll(sel));
+      const ids = [];
+      for (const el of els) {
+        const id = getTurnId(el);
+        if (id) ids.push(id);
+      }
+      return { count: els.length, ids };
+    };
+    const user = collect(selectors.user);
+    const assistant = collect(selectors.assistant);
+    return {
+      userCount: user.count,
+      assistantCount: assistant.count,
+      userIds: user.ids,
+      assistantIds: assistant.ids,
+    };
+  })(${JSON.stringify({ user: USER_TURN_SELECTOR, assistant: ASSISTANT_TURN_SELECTOR })})`;
+  return await (page.evaluate(script) as Promise<TurnDomSnapshot>).catch(() => ({
+    userCount: 0,
+    assistantCount: 0,
+    userIds: [],
+    assistantIds: [],
+  }));
+}
+
+function hasNewTurnStarted(current: TurnDomSnapshot, initial: TurnDomSnapshot): boolean {
+  if (current.assistantCount > initial.assistantCount || current.userCount > initial.userCount) {
+    return true;
+  }
+  const initialAssistantSet = new Set(initial.assistantIds);
+  if (current.assistantIds.some((id) => !initialAssistantSet.has(id))) {
+    return true;
+  }
+  const initialUserSet = new Set(initial.userIds);
+  return current.userIds.some((id) => !initialUserSet.has(id));
+}
+
+export async function waitForConversationHydrated(
+  page: Page,
+  hasServerAssistantHistory: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (hasServerAssistantHistory) {
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new ChatGptTurnCancelledError();
+      const snap = await readTurnSnapshot(page);
+      if (snap.assistantCount > 0) {
+        await sleep(250);
+        return;
+      }
+      await sleep(150);
+    }
+    return;
+  }
+
+  const firstSnap = await readTurnSnapshot(page);
+  if (firstSnap.assistantCount > 0) return;
+
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new ChatGptTurnCancelledError();
+    const snap = await readTurnSnapshot(page);
+    if (snap.assistantCount > 0) {
+      await sleep(200);
+      return;
+    }
+    const title = await page.title().catch(() => "");
+    if (title && title !== "New chat" && title !== "ChatGPT") {
+      await sleep(200);
+      return;
+    }
+    await sleep(150);
+  }
 }
 
 async function waitForStopGone(page: Page, timeoutMs: number, signal?: AbortSignal): Promise<void> {
@@ -1449,19 +1610,57 @@ export function computeStreamDelta(emitted: string, next: string): string {
   return "";
 }
 
-export function buildExtractLatestAssistantStateScript(previousAssistantCount: number): string {
+export function buildExtractLatestAssistantStateScript(
+  previousAssistantCount: number,
+  knownAssistantIds: ReadonlyArray<string> = [],
+): string {
   const args = {
     prevCount: previousAssistantCount,
+    knownIds: knownAssistantIds,
     turnSelector: ASSISTANT_TURN_SELECTOR,
     answerRootSelector: ANSWER_ROOT_SELECTOR,
     completionSelector: COMPLETION_CONTROL_SELECTOR,
   };
   return `((cfg) => {
     const turns = Array.from(document.querySelectorAll(cfg.turnSelector));
-    if (turns.length <= cfg.prevCount) {
+    if (turns.length === 0) {
       return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false };
     }
-    const root = turns[turns.length - 1];
+    const getTurnId = (el) => {
+      const turnKey = el.getAttribute("data-turn-key");
+      if (turnKey) return "tk:" + turnKey;
+      const msgId =
+        el.getAttribute("data-message-id") ||
+        el.querySelector("[data-message-id]")?.getAttribute("data-message-id");
+      if (msgId) return "mid:" + msgId;
+      const testId = el.getAttribute("data-testid");
+      if (testId) return "tid:" + testId;
+      return null;
+    };
+    const knownSet = new Set(Array.isArray(cfg.knownIds) ? cfg.knownIds : []);
+    let root = null;
+    if (knownSet.size > 0) {
+      for (let i = turns.length - 1; i >= 0; i -= 1) {
+        const candidate = turns[i];
+        const tid = getTurnId(candidate);
+        if (tid && !knownSet.has(tid)) {
+          root = candidate;
+          break;
+        }
+      }
+      if (!root && turns.length > cfg.prevCount) {
+        const last = turns[turns.length - 1];
+        const lastId = getTurnId(last);
+        if (!lastId || !knownSet.has(lastId)) {
+          root = last;
+        }
+      }
+    } else if (turns.length > cfg.prevCount) {
+      root = turns[turns.length - 1];
+    }
+    if (!root) {
+      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false };
+    }
     const isRendered = (el) => {
       if (!el || el.isConnected === false) return false;
       for (let node = el; node; node = node.parentElement) {
@@ -1727,13 +1926,14 @@ export function buildExtractLatestAssistantStateScript(previousAssistantCount: n
 async function extractLatestAssistantState(
   page: Page,
   previousAssistantCount: number,
+  knownAssistantIds: ReadonlyArray<string> = [],
 ): Promise<{
   hasAssistantTurn: boolean;
   text: string;
   statusText: string;
   hasCompletionControl: boolean;
 }> {
-  const script = buildExtractLatestAssistantStateScript(previousAssistantCount);
+  const script = buildExtractLatestAssistantStateScript(previousAssistantCount, knownAssistantIds);
   return await (
     page.evaluate(script) as Promise<{
       hasAssistantTurn: boolean;
