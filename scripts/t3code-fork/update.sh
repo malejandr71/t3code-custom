@@ -225,6 +225,9 @@ if [[ "$FORCE_INSTALL_DEPS" == "1" || ( -n "$LOCK_BEFORE" && "$LOCK_BEFORE" != "
     || ./node_modules/.bin/vp install
 fi
 
+echo "==> Refreshing shared T3 commands..."
+python3 "$REPO_DIR/scripts/t3code-fork/import-commands.py"
+
 echo "==> Building @t3tools/web..."
 ./node_modules/.bin/vp run --filter @t3tools/web build
 

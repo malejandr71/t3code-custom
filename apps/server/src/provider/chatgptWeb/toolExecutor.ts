@@ -13,7 +13,11 @@ import {
   type ParsedToolCall,
 } from "./toolProtocol.ts";
 
-export type AcpRpcCallFn = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+export type AcpRpcCallFn = (
+  method: string,
+  params: Record<string, unknown>,
+  opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+) => Promise<unknown>;
 export type AcpUpdateEmitFn = (update: Record<string, unknown>) => void;
 
 export interface SessionMcpServerConfig {
@@ -85,6 +89,7 @@ export class ChatGptWebToolExecutor {
     readonly supportsClientFsRead: boolean;
     readonly supportsClientFsWrite: boolean;
     readonly supportsClientTerminal: boolean;
+    readonly supportsElicitationForm?: boolean;
     readonly mcpServers: ReadonlyArray<SessionMcpServerConfig>;
     readonly rpcCall: AcpRpcCallFn;
     readonly emitUpdate: AcpUpdateEmitFn;
@@ -94,6 +99,7 @@ export class ChatGptWebToolExecutor {
   private readonly bgTasks = new Map<string, BgTaskEntry>();
   private bgTaskSeq = 0;
   private cachedT3ToolNames: ReadonlyArray<string> | undefined;
+  private t3DirectToolNames: ReadonlySet<string> | undefined;
 
   constructor(options: {
     readonly sessionId: string;
@@ -102,6 +108,7 @@ export class ChatGptWebToolExecutor {
     readonly supportsClientFsRead: boolean;
     readonly supportsClientFsWrite: boolean;
     readonly supportsClientTerminal: boolean;
+    readonly supportsElicitationForm?: boolean;
     readonly mcpServers: ReadonlyArray<SessionMcpServerConfig>;
     readonly rpcCall: AcpRpcCallFn;
     readonly emitUpdate: AcpUpdateEmitFn;
@@ -276,18 +283,123 @@ export class ChatGptWebToolExecutor {
     }
   }
 
+  private static readonly T3_TOOL_DISCOVERY_QUERIES = [
+    "thread project worktree",
+    "preview browser device html",
+    "pull_request ci issue schedule",
+    "request_secret mcp theme environment attachment",
+  ] as const;
+
+  private parseMcpToolSearchTools(
+    res: unknown,
+  ): Array<{ name: string; description?: string; inputSchema?: unknown }> {
+    const extractFromObj = (
+      obj: unknown,
+    ): Array<{ name: string; description?: string; inputSchema?: unknown }> => {
+      if (Array.isArray(obj)) {
+        return obj.filter((t): t is { name: string; description?: string; inputSchema?: unknown } =>
+          Boolean(t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string"),
+        );
+      }
+      if (!obj || typeof obj !== "object") return [];
+      const rec = obj as Record<string, unknown>;
+      if (Array.isArray(rec.tools)) {
+        return rec.tools.filter(
+          (t): t is { name: string; description?: string; inputSchema?: unknown } =>
+            Boolean(
+              t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string",
+            ),
+        );
+      }
+      return [];
+    };
+    const direct = extractFromObj(res);
+    if (direct.length > 0) return direct;
+    if (res && typeof res === "object") {
+      const rec = res as Record<string, unknown>;
+      const structured = extractFromObj(rec.structuredContent);
+      if (structured.length > 0) return structured;
+      if (Array.isArray(rec.content)) {
+        for (const item of rec.content) {
+          if (
+            item &&
+            typeof item === "object" &&
+            typeof (item as { text?: unknown }).text === "string"
+          ) {
+            try {
+              const parsed = JSON.parse((item as { text: string }).text) as unknown;
+              const fromText = extractFromObj(parsed);
+              if (fromText.length > 0) return fromText;
+            } catch {
+              // Ignore non-JSON text blocks.
+            }
+          }
+        }
+      }
+    }
+    return [];
+  }
+
+  private async ensureT3DirectTools(client: McpClientConnection): Promise<ReadonlySet<string>> {
+    if (this.t3DirectToolNames) return this.t3DirectToolNames;
+    const tools = await Promise.race([
+      client.listTools(),
+      new Promise<never>((_res, rej) =>
+        setTimeout(() => rej(new Error("t3-code listTools timed out")), 4_000),
+      ),
+    ]);
+    const names = new Set(tools.map((t) => t.name).filter(Boolean));
+    this.t3DirectToolNames = names;
+    return names;
+  }
+
+  private async callT3CodeMcpTool(
+    client: McpClientConnection,
+    toolName: string,
+    toolArgs: Record<string, unknown>,
+  ): Promise<unknown> {
+    const direct = await this.ensureT3DirectTools(client);
+    const hasProxy = direct.has("tool_call");
+    if (!direct.has(toolName) && hasProxy) {
+      return await client.callTool("tool_call", { name: toolName, arguments: toolArgs });
+    }
+    try {
+      return await client.callTool(toolName, toolArgs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (hasProxy && /unknown|not found|unsupported tool/i.test(msg)) {
+        return await client.callTool("tool_call", { name: toolName, arguments: toolArgs });
+      }
+      throw err;
+    }
+  }
+
   async listT3CodeToolNames(): Promise<ReadonlyArray<string>> {
     if (this.cachedT3ToolNames) return this.cachedT3ToolNames;
     if (!this.serverConfigs.has("t3-code")) return [];
     try {
       const client = await this.getMcpClient("t3-code");
-      const tools = await Promise.race([
-        client.listTools(),
-        new Promise<never>((_res, rej) =>
-          setTimeout(() => rej(new Error("t3-code listTools timed out")), 4_000),
-        ),
-      ]);
-      this.cachedT3ToolNames = tools.map((t) => t.name).filter(Boolean);
+      const direct = await this.ensureT3DirectTools(client);
+      const merged = new Set<string>();
+      for (const n of direct) {
+        if (n !== "tool_search" && n !== "tool_call") merged.add(n);
+      }
+      if (direct.has("tool_search")) {
+        const searchResponses = await Promise.all(
+          ChatGptWebToolExecutor.T3_TOOL_DISCOVERY_QUERIES.map((query) =>
+            Promise.race([
+              client.callTool("tool_search", { query }),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
+            ]).catch(() => null),
+          ),
+        );
+        for (const searchRes of searchResponses) {
+          for (const item of this.parseMcpToolSearchTools(searchRes)) {
+            if (item.name) merged.add(item.name);
+          }
+        }
+      }
+      this.cachedT3ToolNames = Array.from(merged);
       return this.cachedT3ToolNames;
     } catch {
       return [];
@@ -377,12 +489,11 @@ export class ChatGptWebToolExecutor {
     const kind = toolKindFor(call.name);
 
     if (call.name === "bash" || call.name === "shell" || call.name === "run_command") {
-      const command = String(args.command ?? "").trim();
+      const command = String(args.command ?? args.cmd ?? "").trim();
       if (!command) throw new Error(`${call.name} requires a non-empty 'command' string.`);
+      const rawCwd = args.cwd ?? args.workdir ?? args.working_directory;
       const cwd =
-        typeof args.cwd === "string" && args.cwd.trim()
-          ? this.resolvePath(args.cwd)
-          : this.options.cwd;
+        typeof rawCwd === "string" && rawCwd.trim() ? this.resolvePath(rawCwd) : this.options.cwd;
       const rawTimeoutMs =
         typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
           ? args.timeout_sec * 1_000
@@ -476,10 +587,19 @@ export class ChatGptWebToolExecutor {
         return { toolCallId: call.id, name: call.name, ok: true, outputText: text };
       }
 
+      const rawStart = args.start_line ?? args.line_start ?? args.offset;
       const startLine =
-        typeof args.start_line === "number" ? Math.max(1, Math.floor(args.start_line)) : undefined;
+        typeof rawStart === "number" && Number.isFinite(rawStart)
+          ? Math.max(1, Math.floor(rawStart))
+          : undefined;
+      const rawEnd = args.end_line ?? args.line_end;
+      const rawLimit = args.limit;
       const endLine =
-        typeof args.end_line === "number" ? Math.max(1, Math.floor(args.end_line)) : undefined;
+        typeof rawEnd === "number" && Number.isFinite(rawEnd)
+          ? Math.max(1, Math.floor(rawEnd))
+          : typeof rawLimit === "number" && Number.isFinite(rawLimit)
+            ? (startLine ?? 1) + Math.max(1, Math.floor(rawLimit)) - 1
+            : undefined;
 
       let content: string;
       if (this.options.supportsClientFsRead && startLine === undefined && endLine === undefined) {
@@ -536,20 +656,24 @@ export class ChatGptWebToolExecutor {
       const nextContent = appendMode ? `${prevContent}${contentArg}` : contentArg;
       const wasExec = NodeFS.existsSync(absPath) && Boolean(NodeFS.statSync(absPath).mode & 0o111);
 
-      if (this.options.supportsClientFsWrite) {
-        try {
-          await this.options.rpcCall("fs/write_text_file", {
-            sessionId: this.options.sessionId,
-            path: absPath,
-            content: nextContent,
-          });
-        } catch {
+      try {
+        if (this.options.supportsClientFsWrite) {
+          try {
+            await this.options.rpcCall("fs/write_text_file", {
+              sessionId: this.options.sessionId,
+              path: absPath,
+              content: nextContent,
+            });
+          } catch {
+            NodeFS.mkdirSync(NodePath.dirname(absPath), { recursive: true });
+            NodeFS.writeFileSync(absPath, nextContent, "utf8");
+          }
+        } else {
           NodeFS.mkdirSync(NodePath.dirname(absPath), { recursive: true });
           NodeFS.writeFileSync(absPath, nextContent, "utf8");
         }
-      } else {
-        NodeFS.mkdirSync(NodePath.dirname(absPath), { recursive: true });
-        NodeFS.writeFileSync(absPath, nextContent, "utf8");
+      } catch (err) {
+        throw wrapSystemFsPermissionError("write_file", absPath, err);
       }
 
       if (args.executable === true || wasExec) {
@@ -624,24 +748,34 @@ export class ChatGptWebToolExecutor {
           throw new Error("edit_file requires non-empty 'old_text' / 'target' or 'edits'.");
         const firstIdx = prevContent.indexOf(oldText);
         if (firstIdx < 0) {
-          throw new Error(`Target old_text not found in ${absPath}.`);
+          throw new Error(
+            `Target old_text not found in ${absPath}. Use read_file with start_line/end_line to verify exact whitespace before retrying.`,
+          );
         }
         nextContent =
-          prevContent.slice(0, firstIdx) + newText + prevContent.slice(firstIdx + oldText.length);
+          args.replace_all === true
+            ? prevContent.split(oldText).join(newText)
+            : prevContent.slice(0, firstIdx) +
+              newText +
+              prevContent.slice(firstIdx + oldText.length);
       }
 
-      if (this.options.supportsClientFsWrite) {
-        try {
-          await this.options.rpcCall("fs/write_text_file", {
-            sessionId: this.options.sessionId,
-            path: absPath,
-            content: nextContent,
-          });
-        } catch {
+      try {
+        if (this.options.supportsClientFsWrite) {
+          try {
+            await this.options.rpcCall("fs/write_text_file", {
+              sessionId: this.options.sessionId,
+              path: absPath,
+              content: nextContent,
+            });
+          } catch {
+            NodeFS.writeFileSync(absPath, nextContent, "utf8");
+          }
+        } else {
           NodeFS.writeFileSync(absPath, nextContent, "utf8");
         }
-      } else {
-        NodeFS.writeFileSync(absPath, nextContent, "utf8");
+      } catch (err) {
+        throw wrapSystemFsPermissionError("edit_file", absPath, err);
       }
       invalidatePluginsSkillsCache();
 
@@ -676,10 +810,19 @@ export class ChatGptWebToolExecutor {
       if (!NodeFS.existsSync(absPath)) {
         throw new Error(`File not found: ${absPath}`);
       }
-      if (NodeFS.statSync(absPath).isDirectory()) {
-        throw new Error(`Path is a directory, not a file: ${absPath}`);
+      const isDir = NodeFS.statSync(absPath).isDirectory();
+      if (isDir && args.recursive !== true) {
+        throw new Error(`Path is a directory; pass recursive: true to delete: ${absPath}`);
       }
-      NodeFS.unlinkSync(absPath);
+      try {
+        if (isDir) {
+          NodeFS.rmSync(absPath, { recursive: true, force: true });
+        } else {
+          NodeFS.unlinkSync(absPath);
+        }
+      } catch (err) {
+        throw wrapSystemFsPermissionError("delete_file", absPath, err);
+      }
       invalidatePluginsSkillsCache();
       this.options.emitUpdate({
         sessionUpdate: "tool_call_update",
@@ -704,16 +847,20 @@ export class ChatGptWebToolExecutor {
       if (!NodeFS.existsSync(srcPath)) {
         throw new Error(`Source does not exist: ${srcPath}`);
       }
-      NodeFS.mkdirSync(NodePath.dirname(dstPath), { recursive: true });
       try {
-        NodeFS.renameSync(srcPath, dstPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
-          NodeFS.cpSync(srcPath, dstPath, { recursive: true });
-          NodeFS.rmSync(srcPath, { recursive: true, force: true });
-        } else {
-          throw err;
+        NodeFS.mkdirSync(NodePath.dirname(dstPath), { recursive: true });
+        try {
+          NodeFS.renameSync(srcPath, dstPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === "EXDEV") {
+            NodeFS.cpSync(srcPath, dstPath, { recursive: true });
+            NodeFS.rmSync(srcPath, { recursive: true, force: true });
+          } else {
+            throw err;
+          }
         }
+      } catch (err) {
+        throw wrapSystemFsPermissionError("move_file", dstPath, err);
       }
       invalidatePluginsSkillsCache();
       const summary = `Moved ${srcPath} -> ${dstPath}`;
@@ -863,6 +1010,164 @@ export class ChatGptWebToolExecutor {
       return { toolCallId: call.id, name: call.name, ok: true, outputText: content };
     }
 
+    if (call.name === "ask_question" || call.name === "ask_user_question") {
+      const rawQuestions = Array.isArray(args.questions)
+        ? (args.questions as Array<Record<string, unknown>>)
+        : typeof args.question === "string" && args.question.trim()
+          ? [
+              {
+                question: args.question,
+                options: args.options,
+                is_multi_select: args.is_multi_select,
+              },
+            ]
+          : null;
+      if (!rawQuestions || rawQuestions.length === 0) {
+        throw new Error(
+          "ask_question requires a non-empty 'questions' array or 'question' string.",
+        );
+      }
+
+      const normalized = rawQuestions
+        .slice(0, 6)
+        .map((item, idx) => {
+          const qText = String(item?.question ?? "").trim();
+          const opts = Array.isArray(item?.options)
+            ? item.options
+                .map((o) =>
+                  typeof o === "string"
+                    ? o.trim()
+                    : String((o as { label?: unknown })?.label ?? "").trim(),
+                )
+                .filter(Boolean)
+            : [];
+          return {
+            id: `q_${idx + 1}`,
+            question: qText,
+            options: opts,
+            isMultiSelect: item?.is_multi_select === true || item?.multiSelect === true,
+          };
+        })
+        .filter((q) => q.question.length > 0);
+
+      if (normalized.length === 0) {
+        throw new Error("ask_question requires at least one non-empty question.");
+      }
+
+      if (!this.options.supportsElicitationForm) {
+        const fallback = JSON.stringify({
+          ok: false,
+          fallback: "ask_in_markdown",
+          message: "Interactive UI form is unavailable; ask the user directly in concise Markdown.",
+          questions: normalized,
+        });
+        this.options.emitUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: call.id,
+          title: "Ask user question",
+          kind: "think",
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: fallback } }],
+        });
+        return { toolCallId: call.id, name: call.name, ok: false, outputText: fallback };
+      }
+
+      const properties: Record<string, Record<string, unknown>> = {};
+      const required: string[] = [];
+      for (const q of normalized) {
+        required.push(q.id);
+        if (q.options.length > 0 && q.isMultiSelect) {
+          properties[q.id] = {
+            type: "array",
+            title: q.question,
+            items: { type: "string", enum: q.options },
+          };
+        } else if (q.options.length > 0) {
+          properties[q.id] = {
+            type: "string",
+            title: q.question,
+            enum: q.options,
+          };
+        } else {
+          properties[q.id] = {
+            type: "string",
+            title: q.question,
+          };
+        }
+      }
+
+      const elicitationRes = (await this.options.rpcCall(
+        "elicitation/create",
+        {
+          sessionId: this.options.sessionId,
+          mode: "form",
+          message: normalized[0]!.question,
+          _meta: { "cognition.ai/allowOther": true },
+          requestedSchema: {
+            type: "object",
+            properties,
+            required,
+          },
+        },
+        { timeoutMs: 30 * 60_000, ...(signal ? { signal } : {}) },
+      )) as { action?: string; content?: Record<string, unknown> } | null;
+
+      const action = elicitationRes?.action ?? "cancel";
+      const content = elicitationRes?.content ?? {};
+      const answers = normalized.map((q) => ({
+        question: q.question,
+        answer: content[q.id] ?? null,
+      }));
+      const outObj = { ok: action === "accept", action, answers };
+      const text = JSON.stringify(outObj, null, 2);
+
+      this.options.emitUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: call.id,
+        title: `Question: ${normalized[0]!.question.slice(0, 48)}`,
+        kind: "think",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text } }],
+        rawOutput: outObj,
+      });
+      return { toolCallId: call.id, name: call.name, ok: action === "accept", outputText: text };
+    }
+
+    if (call.name === "propose_plan" || call.name === "exit_plan_mode") {
+      const markdown = String(args.markdown ?? args.plan ?? args.content ?? "").trim();
+      if (!markdown) {
+        throw new Error(`${call.name} requires a non-empty 'markdown' plan string.`);
+      }
+      const planTitle =
+        typeof args.title === "string" && args.title.trim()
+          ? args.title.trim()
+          : "Proposed implementation plan";
+      this.options.emitUpdate({
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "markdown",
+          planId: "proposed-plan-1",
+          content: markdown,
+        },
+      });
+      const text = JSON.stringify({
+        ok: true,
+        published: true,
+        title: planTitle,
+        chars: markdown.length,
+      });
+      this.options.emitUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: call.id,
+        title: planTitle,
+        kind: "think",
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text } }],
+        rawOutput: { title: planTitle, chars: markdown.length },
+      });
+      return { toolCallId: call.id, name: call.name, ok: true, outputText: text };
+    }
+
     if (call.name === "update_plan") {
       const rawSteps = Array.isArray(args.steps)
         ? (args.steps as Array<Record<string, unknown>>)
@@ -969,19 +1274,43 @@ export class ChatGptWebToolExecutor {
         const filter = String(args.filter ?? "")
           .trim()
           .toLowerCase();
-        const allTools = await client.listTools();
-        const filtered = allTools
+        const directTools = await client.listTools();
+        const directSet = new Set(directTools.map((t) => t.name).filter(Boolean));
+        this.t3DirectToolNames = directSet;
+        const combinedMap = new Map<
+          string,
+          { name: string; description?: string; inputSchema?: unknown }
+        >();
+        for (const t of directTools) {
+          if (t.name && t.name !== "tool_search" && t.name !== "tool_call") {
+            combinedMap.set(t.name, t);
+          }
+        }
+        if (directSet.has("tool_search")) {
+          const queries = filter ? [filter] : [...ChatGptWebToolExecutor.T3_TOOL_DISCOVERY_QUERIES];
+          const searchResponses = await Promise.all(
+            queries.map((query) => client.callTool("tool_search", { query }).catch(() => null)),
+          );
+          for (const searchRes of searchResponses) {
+            for (const t of this.parseMcpToolSearchTools(searchRes)) {
+              if (t.name && !combinedMap.has(t.name)) {
+                combinedMap.set(t.name, t);
+              }
+            }
+          }
+        }
+        const filtered = Array.from(combinedMap.values())
           .filter(
             (t) =>
               !filter ||
               t.name.toLowerCase().includes(filter) ||
               (t.description ?? "").toLowerCase().includes(filter),
           )
-          .slice(0, 40)
+          .slice(0, 60)
           .map((t) => ({
             name: t.name,
-            description: (t.description ?? "").slice(0, 200),
-            ...(filter ? { inputSchema: t.inputSchema } : {}),
+            description: (t.description ?? "").slice(0, 220),
+            ...(filter && t.inputSchema ? { inputSchema: t.inputSchema } : {}),
           }));
         const text = JSON.stringify({ ok: true, total: filtered.length, tools: filtered }, null, 2);
         this.options.emitUpdate({
@@ -1000,7 +1329,7 @@ export class ChatGptWebToolExecutor {
         !Array.isArray(args.arguments)
           ? (args.arguments as Record<string, unknown>)
           : {};
-      const res = await client.callTool(toolName, toolArgs);
+      const res = await this.callT3CodeMcpTool(client, toolName, toolArgs);
       const text = typeof res === "string" ? res : JSON.stringify(res, null, 2);
       this.options.emitUpdate({
         sessionUpdate: "tool_call_update",
@@ -1070,7 +1399,7 @@ export class ChatGptWebToolExecutor {
     // Direct convenience: if ChatGPT calls a T3 MCP tool directly by name, forward to t3-code MCP.
     if (this.serverConfigs.has("t3-code")) {
       const client = await this.getMcpClient("t3-code");
-      const res = await client.callTool(call.name, args);
+      const res = await this.callT3CodeMcpTool(client, call.name, args);
       const text = typeof res === "string" ? res : JSON.stringify(res, null, 2);
       this.options.emitUpdate({
         sessionUpdate: "tool_call_update",
@@ -1209,13 +1538,42 @@ export class ChatGptWebToolExecutor {
       const wrappedCmd = extraPathPrefix
         ? `export PATH=${shellQuote(extraPathPrefix)}:"$PATH"; ${command}`
         : command;
-      const created = (await this.options.rpcCall("terminal/create", {
-        sessionId: this.options.sessionId,
-        command: "/bin/bash",
-        args: ["-lc", wrappedCmd],
-        cwd,
-      })) as { terminalId?: string };
+      const createTerminal = () =>
+        this.options.rpcCall("terminal/create", {
+          sessionId: this.options.sessionId,
+          command: "/bin/bash",
+          args: ["-lc", wrappedCmd],
+          cwd,
+        }) as Promise<{ terminalId?: string }>;
 
+      const created = await createTerminal().catch(async (error: unknown) => {
+        if (!(error instanceof Error) || !error.message.includes("requires approval")) throw error;
+
+        const permission = (await this.options.rpcCall(
+          "session/request_permission",
+          {
+            sessionId: this.options.sessionId,
+            toolCall: {
+              toolCallId: meta?.toolCallId ?? `tc_perm_${Date.now()}`,
+              title: meta?.title ?? command.slice(0, 80),
+              kind: "execute",
+              rawInput: { command, cwd },
+            },
+            options: [
+              { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+            ],
+          },
+          signal ? { signal } : undefined,
+        )) as { outcome?: { outcome?: string; optionId?: string } };
+        if (
+          permission.outcome?.outcome !== "selected" ||
+          permission.outcome.optionId !== "allow_once"
+        ) {
+          throw error;
+        }
+        return await createTerminal();
+      });
       const terminalId = created?.terminalId;
       if (!terminalId) {
         throw new Error("Client terminal did not return terminalId.");
@@ -1255,42 +1613,11 @@ export class ChatGptWebToolExecutor {
     };
 
     if (this.options.supportsClientTerminal) {
-      try {
-        return await runClientTerminal();
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("requires approval")) {
-          const permRes = (await this.options
-            .rpcCall("session/request_permission", {
-              sessionId: this.options.sessionId,
-              toolCall: {
-                toolCallId: meta?.toolCallId ?? `tc_perm_${Date.now()}`,
-                title: meta?.title ?? command.slice(0, 80),
-                kind: "execute",
-                rawInput: { command, cwd },
-              },
-              options: [
-                { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-                { optionId: "reject_once", name: "Reject", kind: "reject_once" },
-              ],
-            })
-            .catch(() => null)) as { outcome?: { outcome?: string; optionId?: string } } | null;
-          if (
-            permRes?.outcome?.outcome === "selected" &&
-            permRes.outcome.optionId === "allow_once"
-          ) {
-            return await runClientTerminal();
-          }
-          throw err;
-        }
-        if (msg.includes("does not allow")) {
-          throw err;
-        }
-        // Otherwise fall back cleanly to local child_process spawn.
-      }
+      // A client terminal may already have executed the command when an RPC fails.
+      return await runClientTerminal();
     }
 
-    return await new Promise((resolve) => {
+    return await new Promise((resolve, reject) => {
       const child = NodeChildProcess.spawn("/bin/bash", ["-lc", command], {
         cwd,
         env: cleanEnvForChild(this.options.env),
@@ -1309,9 +1636,16 @@ export class ChatGptWebToolExecutor {
 
       child.stdout.on("data", (d: Buffer) => chunks.push(d.toString("utf8")));
       child.stderr.on("data", (d: Buffer) => chunks.push(d.toString("utf8")));
-      child.on("close", (code) => {
+      const cleanup = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+      };
+      child.once("error", (error) => {
+        cleanup();
+        reject(error);
+      });
+      child.once("close", (code) => {
+        cleanup();
         const raw = chunks.join("");
         resolve({
           output: killed && code === null ? `${raw}\n[command timed out or cancelled]` : raw,
@@ -1321,11 +1655,30 @@ export class ChatGptWebToolExecutor {
     });
   }
 
+  private resolveServerName(requested: string): string {
+    if (this.serverConfigs.has(requested)) return requested;
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    const targetNorm = norm(requested);
+    for (const key of this.serverConfigs.keys()) {
+      if (key.toLowerCase() === requested.toLowerCase() || norm(key) === targetNorm) {
+        return key;
+      }
+    }
+    const suffixMatches = Array.from(this.serverConfigs.keys()).filter((key) =>
+      norm(key).endsWith(targetNorm),
+    );
+    if (suffixMatches.length === 1) {
+      return suffixMatches[0]!;
+    }
+    return requested;
+  }
+
   private async getMcpClient(serverName: string): Promise<McpClientConnection> {
-    const existing = this.mcpClients.get(serverName);
+    const resolvedName = this.resolveServerName(serverName);
+    const existing = this.mcpClients.get(resolvedName);
     if (existing) return existing;
 
-    const cfg = this.serverConfigs.get(serverName);
+    const cfg = this.serverConfigs.get(resolvedName);
     if (!cfg) {
       throw new Error(
         `MCP server '${serverName}' is not configured. Available: ${Array.from(this.serverConfigs.keys()).join(", ")}`,
@@ -1338,10 +1691,10 @@ export class ChatGptWebToolExecutor {
     } else if (cfg.command) {
       client = await createStdioMcpClient(cfg, this.options.env);
     } else {
-      throw new Error(`MCP server '${serverName}' has no supported HTTP or stdio transport.`);
+      throw new Error(`MCP server '${resolvedName}' has no supported HTTP or stdio transport.`);
     }
 
-    this.mcpClients.set(serverName, client);
+    this.mcpClients.set(resolvedName, client);
     return client;
   }
 }
@@ -1608,15 +1961,26 @@ function normalizeMcpEntry(
   return null;
 }
 
+function wrapSystemFsPermissionError(toolName: string, absPath: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (code === "EACCES" || code === "EPERM" || /EACCES|EPERM|permission denied/i.test(msg)) {
+    return new Error(
+      `${toolName} permission denied for ${absPath}. This path requires elevated privileges: use bash with \`sudo -n\` or request sudo password via t3_code_tool({"tool_name":"request_secret","arguments":{"label":"sudo password","delivery":"file"}}) and run \`sudo -S -p '' ... < "$file"\`.`,
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
 function pickEditTarget(obj: Record<string, unknown>): string {
-  for (const key of ["old_text", "target", "old_string"]) {
+  for (const key of ["old_text", "target", "old_string", "old_str"]) {
     if (obj[key] !== undefined && obj[key] !== null) return String(obj[key]);
   }
   return "";
 }
 
 function pickEditReplacement(obj: Record<string, unknown>): string {
-  for (const key of ["new_text", "replacement", "new_string"]) {
+  for (const key of ["new_text", "replacement", "new_string", "new_str"]) {
     if (obj[key] !== undefined && obj[key] !== null) return String(obj[key]);
   }
   return "";
@@ -1866,7 +2230,15 @@ function toolKindFor(name: string): string {
     return "search";
   }
   if (name === "search_web" || name === "fetch_url") return "fetch";
-  if (name === "update_plan") return "think";
+  if (
+    name === "update_plan" ||
+    name === "ask_question" ||
+    name === "ask_user_question" ||
+    name === "propose_plan" ||
+    name === "exit_plan_mode"
+  ) {
+    return "think";
+  }
   return "other";
 }
 
@@ -1892,6 +2264,12 @@ function toolTitleFor(call: ParsedToolCall): string {
   }
   if (call.name === "mcp_call" || call.name === "mcp_call_tool") {
     return `mcp:${String(args.server ?? "t3-code")}:${String(args.tool ?? args.tool_name ?? "")}`;
+  }
+  if (call.name === "ask_question" || call.name === "ask_user_question") {
+    return "Ask user question";
+  }
+  if (call.name === "propose_plan" || call.name === "exit_plan_mode") {
+    return "Propose plan";
   }
   return call.name;
 }

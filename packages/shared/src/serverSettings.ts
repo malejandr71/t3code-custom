@@ -65,6 +65,7 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "opencode2",
   "zcode",
   "googleGemini",
+  "nvidiaBuild",
   "antigravity",
 ].map((driver) => ProviderDriverKind.make(driver));
 

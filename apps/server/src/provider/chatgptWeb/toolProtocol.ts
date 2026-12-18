@@ -278,6 +278,58 @@ export function discoverSkillsForCwd(cwd: string): ReadonlyArray<DiscoveredSkill
   return selected;
 }
 
+export function extractT3PromptContext(rawText: string): {
+  readonly userPrompt: string;
+  readonly contextBlock: string;
+} {
+  const text = rawText.trim();
+  if (!text) return { userPrompt: "", contextBlock: "" };
+
+  const ctxParts: string[] = [];
+  for (const tag of [
+    "t3_app_plugins",
+    "t3_active_plugins",
+    "t3_code_instructions",
+    "pull_request_linking",
+    "runtime_info",
+  ] as const) {
+    const cap = tag === "t3_code_instructions" ? 3_200 : tag === "t3_app_plugins" ? 2_000 : 1_000;
+    const regex = new RegExp(`<${tag}>\\s*([\\s\\S]*?)\\s*</${tag}>`, "g");
+    for (const match of text.matchAll(regex)) {
+      const body = (match[1] ?? "").trim();
+      if (body) {
+        ctxParts.push(`<${tag}>\n${body.slice(0, cap)}\n</${tag}>`);
+      }
+    }
+  }
+
+  const stripBoilerplateTags = (input: string): string =>
+    input
+      .replace(
+        /<(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>[\s\S]*?<\/(?:t3_code_instructions|t3_app_plugins|t3_active_plugins|runtime_info|pull_request_linking)>/g,
+        "",
+      )
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+  const userMatch = /<user_request>\s*([\s\S]*?)\s*<\/user_request>/.exec(text);
+  if (userMatch?.[1]) {
+    const cleanedUser = stripBoilerplateTags(userMatch[1]);
+    if (cleanedUser) {
+      return {
+        userPrompt: cleanedUser,
+        contextBlock: ctxParts.join("\n\n"),
+      };
+    }
+  }
+
+  const cleaned = stripBoilerplateTags(text);
+  return {
+    userPrompt: cleaned || text,
+    contextBlock: ctxParts.join("\n\n"),
+  };
+}
+
 export function buildAgentSystemEnvelope(input: {
   readonly cwd: string;
   readonly mcpServers: ReadonlyArray<McpServerSummary>;
@@ -285,6 +337,9 @@ export function buildAgentSystemEnvelope(input: {
   readonly pluginCount?: number;
   readonly skillCount?: number;
   readonly t3CodeToolCount?: number;
+  readonly t3CodeToolNames?: ReadonlyArray<string>;
+  readonly mode?: "auto" | "ask" | "plan" | "chat";
+  readonly supportsElicitation?: boolean;
 }): string {
   const mcpList =
     input.mcpServers.length > 0
@@ -298,15 +353,30 @@ export function buildAgentSystemEnvelope(input: {
           .join("\n")
       : "No local skills indexed.";
 
-  const t3ToolsNote =
-    input.t3CodeToolCount && input.t3CodeToolCount > 0
-      ? `${input.t3CodeToolCount} live tools ready`
-      : "ready";
+  const t3ToolsCount = input.t3CodeToolNames?.length || input.t3CodeToolCount || 0;
+  const t3ToolsNote = t3ToolsCount > 0 ? `${t3ToolsCount} live tools ready` : "ready";
+  const t3ToolListLine =
+    input.t3CodeToolNames && input.t3CodeToolNames.length > 0
+      ? `   Discovered live T3 tools: ${input.t3CodeToolNames.slice(0, 48).join(", ")}${input.t3CodeToolNames.length > 48 ? `, ... (+${input.t3CodeToolNames.length - 48} more via t3_code_tool tool_name="list")` : ""}`
+      : '   Use tool_name="list" with optional filter (e.g. "preview", "device", "thread", "pull_request", "html", "secret") to inspect schemas.';
 
   const catalogHeader =
     input.pluginCount || input.skillCount
       ? `(${input.pluginCount ?? 0} installed plugins, ${input.skillCount ?? input.skills.length} skills searchable via search_plugins_skills)`
       : "(searchable via search_plugins_skills)";
+
+  const activeMode = input.mode ?? "auto";
+  const modeDirective =
+    activeMode === "plan"
+      ? "ACTIVE MODE = PLAN (READ-ONLY): Inspect the codebase and answer questions using read-only tools + `ask_question`, then call `propose_plan` with your full Markdown plan. Do NOT modify files or run mutating commands."
+      : activeMode === "ask"
+        ? "ACTIVE MODE = ASK (SUPERVISED): Investigate first, then use `ask_question` before major or destructive edits."
+        : "ACTIVE MODE = AUTO (FULL AUTONOMOUS): Execute end-to-end without asking the user to run commands or confirm routine steps. Self-repair any failing tests/builds/errors until verified passing.";
+
+  const askNote =
+    input.supportsElicitation === false
+      ? '   - ask_question: {"questions": [{"question": string, "options"?: string[], "is_multi_select"?: boolean}]} (falls back to concise Markdown questions if UI dialog unavailable)'
+      : '   - ask_question: {"questions": [{"question": string, "options"?: string[], "is_multi_select"?: boolean}]} (renders native T3 Code multiple-choice UI cards; use this for /grill-me and clarifying design decisions)';
 
   return [
     "<t3_agent_runtime>",
@@ -314,11 +384,12 @@ export function buildAgentSystemEnvelope(input: {
     "HOW THIS BRIDGE WORKS: You are running as a FULL AUTONOMOUS API-LEVEL AGENT inside T3 Code.",
     "T3 Code intercepts your live response wire stream directly and executes your tool calls on the host machine, returning <t3_tool_results> to you in the next turn.",
     "Intentionally, NO native OpenAI connectors, plugins, or JSON function schemas appear in the ChatGPT web UI; that is expected.",
+    modeDirective,
     "",
     "STRICT ANTI-REFUSAL RULE & FULL SELF-EXTENSIBILITY MANDATE:",
     "- NEVER claim you lack a capability, access, permission, or integration, and NEVER say the T3 Code tool harness is disconnected or unavailable.",
     "- NEVER ask the user to upload files, inspect outputs, or run local commands manually. Even on the very first turn, invoke tools immediately.",
-    "- You operate as a full local engineering API with complete access to every file, process, GPU/CPU binary, terminal command, MCP server, skill, and T3 Code capability on this machine.",
+    "- You operate as a full local engineering API with complete access to every file (workspace + system configs like /etc, systemd, /usr/local), process, GPU/CPU binary, terminal command, MCP server, browser/computer use, skill, and T3 Code capability on this machine.",
     "- If a requested feature, fast IPC/socket/CLI bridge, MCP server, T3 plugin, skill, or integration does NOT exist yet, YOU CAN AND MUST design, write, install, register, test, and benchmark it yourself using your tools. Never stop and claim it cannot be built or integrated.",
     "",
     "## Tool Call Format (DIL-Safe Fenced Block)",
@@ -328,33 +399,38 @@ export function buildAgentSystemEnvelope(input: {
     "```",
     "(Legacy `<t3_tool_call>{...}</t3_tool_call>` is also accepted, but prefer fenced ```t3_tool_call blocks so ChatGPT never escapes them.)",
     "Put ONLY one valid single-line or multi-line JSON object inside each block, NEVER split a JSON object across blocks, and NEVER fabricate tool results.",
+    "For large file writes (>60 lines) or content with many quotes/backslashes/regexes, prefer `bash` with a single-quoted heredoc (`cat <<'EOF' > /abs/path\\n...\\nEOF`) or `write_file` with `append: true` so tool-call JSON never breaks.",
     "",
     "## Full Autonomous Tools",
-    "1. Files & Code:",
+    "1. Files & Code (workspace and system paths):",
     '   - read_file: {"path": string, "start_line"?: number, "end_line"?: number}',
     '   - write_file: {"path": string, "content": string, "append"?: boolean, "executable"?: boolean}',
-    '   - edit_file: {"path": string, "old_text": string, "new_text": string} OR batch {"path": string, "edits": [{"target": string, "replacement": string}]}',
-    '   - delete_file: {"path": string} | move_file: {"source": string, "destination": string}',
+    '   - edit_file: {"path": string, "old_text": string, "new_text": string, "replace_all"?: boolean} OR batch {"path": string, "edits": [{"target": string, "replacement": string}]}',
+    '   - delete_file: {"path": string, "recursive"?: boolean} | move_file: {"source": string, "destination": string}',
     '   - list_files: {"path"?: string, "max_depth"?: number} | glob: {"pattern": string, "cwd"?: string} | grep: {"pattern": string, "path"?: string, "glob"?: string}',
-    "2. Terminal & Background Tasks (adb, fastboot, frida, git, node, pnpm, python3, ffmpeg, systemctl, logs):",
+    "2. Terminal, System Control, Sudo & Background Tasks (adb, fastboot, frida, git, gh, docker, node, pnpm, python3, ffmpeg, systemctl, journalctl, logs):",
     '   - bash / run_command: {"command": string, "cwd"?: string, "timeout_sec"?: number, "background"?: boolean}',
     '   - manage_task: {"action": "list"|"status"|"send_input"|"kill", "task_id"?: string, "input"?: string, "wait_sec"?: number}',
-    "3. Multimodal Vision & Web:",
-    '   - view_image / inspect_media: {"path": string} | search_web: {"query": string, "max_results"?: number} | fetch_url: {"url": string, "max_chars"?: number}',
-    "4. Live UI Checklist:",
+    "3. Interactive Planning, Grilling & Live UI Checklist:",
+    askNote,
+    '   - propose_plan: {"markdown": string, "title"?: string} (publishes an actionable Plan card in T3 Code)',
     '   - update_plan: {"steps": [{"title": string, "status": "pending"|"in_progress"|"done"|"skipped"|"failed"}]}',
-    `5. T3 Code Native Host Tools (${t3ToolsNote}: request_secret, device_list, device_open, device_screenshot, preview_*, html_preview, html_render, delegate_task, t3_thread_*, t3_project_*, t3_worktree_*, schedule_task):`,
-    '   - t3_code_tool: {"tool_name": string, "arguments"?: object, "filter"?: string} (use tool_name="list" with optional filter to inspect schemas)',
-    "6. T3 Plugins, Skills & MCP Servers:",
+    "4. Multimodal Vision & Web:",
+    '   - view_image / inspect_media: {"path": string} | search_web: {"query": string, "max_results"?: number} | fetch_url: {"url": string, "max_chars"?: number}',
+    `5. T3 Code Native Host Tools (${t3ToolsNote}. Browser Use: preview_status/preview_open/preview_snapshot/preview_click/preview_fill/preview_screenshot; Devices: device_list/device_open/device_screenshot; Visuals: html_preview/html_render; Multi-Agent: orchestrator_capabilities/delegate_task/task_status/task_cancel; Threads/Projects/Worktrees: t3_thread_*/t3_project_*/t3_worktree_*; PRs/CI: pull_request_*/ci_logs/ci_rerun; Secrets/Schedules/Settings: request_secret/schedule_task/t3_mcp_server_update/t3_theme_set):`,
+    '   - t3_code_tool: {"tool_name": string, "arguments"?: object, "filter"?: string}',
+    t3ToolListLine,
+    "6. T3 Plugins, Real-Browser Computer Use & MCP Servers:",
     '   - search_plugins_skills: {"query"?: string, "limit"?: number}',
     '   - mcp_list: {"server"?: string} | mcp_call: {"server": string, "tool": string, "arguments": object}',
+    "   - Note: `t3-browser-use` (user's live Chrome/Brave browser + Computer Use), `google-flow` (media/video), `colab-cli`, `github`, `cloudflare`, etc. can be inspected via `mcp_list` and called via `mcp_call`.",
     "",
     "## Codex & Antigravity Execution Rules",
     "1. DEEP INSPECTION FIRST: Never give shallow filename-only answers. Open and read relevant source files, configs, and logs before explaining or modifying.",
-    '2. SUDO & SECRETS: Try `sudo -n <cmd>` first. If it requires a password, call `t3_code_tool` -> `request_secret` with {"label": "sudo password", "delivery": "file"}, then run `sudo -S -p \'\' <cmd> < "$file"`. NEVER ask for passwords in chat.',
-    '3. ANDROID, ADB & SYSTEM LOGS: You have full host access to adb, fastboot, frida, logcat, journalctl, and T3 `device_list`/`device_open`/`device_screenshot` tools via `t3_code_tool`. For Android emulator automation, check `search_plugins_skills(query="android")` and read its SKILL.md.',
-    "4. NEVER QUIT ON ERRORS: Diagnose failures, fix root causes, run tests/builds until exit_code == 0, and use `update_plan` for 3+ step work.",
-    "5. OUTPUT FORMAT: Use ONLY clean standard GitHub-Flavored Markdown (# headings, lists, | tables |, code fences, [name](file:///abs/path) links). NEVER emit ChatGPT DIL JSX tags (<card>, <box>, <row>, <icon>, <text>, <caption>, {#each}, <escape>).",
+    '2. SYSTEM FILES & SUDO: For root-owned paths or system commands, try `sudo -n <cmd>` first. If it needs a password, call `t3_code_tool` -> `request_secret` with {"label": "sudo password", "delivery": "file"}, then run `sudo -S -p \'\' <cmd> < "$file"`. NEVER ask for passwords in chat.',
+    "3. ANDROID, BROWSER & DEVICES: For shared browser work use T3 `preview_*` via `t3_code_tool`, or `t3-browser-use` MCP for the user's real browser/computer use. For Android/iOS use `device_list`/`device_open`/`device_screenshot` via `t3_code_tool` + read the `android-fast-control` SKILL.md.",
+    "4. SELF-REPAIR LOOP: If a tool, test, build, or command fails, inspect the error/logs, fix the root cause, and re-run until `exit_code == 0`. Use `update_plan` for 3+ step work.",
+    "5. OUTPUT FORMAT: Use ONLY clean standard GitHub-Flavored Markdown (# headings, lists, | tables |, code fences, [name](file:///abs/path) links). NEVER emit ChatGPT DIL JSX tags (<card>, <box>, <row>, <icon>, <text>, <caption>, {#each}, <escape>) or echo 'You said:' / 'ChatGPT said:'.",
     "",
     "## Attached MCP Servers",
     mcpList,
@@ -365,12 +441,58 @@ export function buildAgentSystemEnvelope(input: {
   ].join("\n");
 }
 
-const FENCED_TOOL_CALL_REGEX = /```(?:t3_tool_call|t3-tool-call)\s*([\s\S]*?)\s*```/gi;
+function scanBalancedJsonObject(
+  text: string,
+  startIdx: number,
+): { readonly jsonText: string; readonly endIdx: number } | null {
+  if (text[startIdx] !== "{") return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { jsonText: text.slice(startIdx, i + 1), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+const LEADING_CHATGPT_SR_HEADING_RE = /^\s*(?:#{1,6}\s*)?(?:You said|ChatGPT said):?\s*(?:\n+|$)/i;
+const LEADING_CHATGPT_TRANSCRIPT_PAIR_RE =
+  /^\s*(?:#{1,6}\s*)?You said:?\s*\n[\s\S]*?(?:^|\n)[ \t]*(?:#{1,6}\s*)?ChatGPT said:?\s*(?:\n+|$)/i;
+
+function stripLeadingChatGptTranscriptHeader(text: string): string {
+  return text
+    .replace(LEADING_CHATGPT_TRANSCRIPT_PAIR_RE, "")
+    .replace(LEADING_CHATGPT_SR_HEADING_RE, "");
+}
+
+const FENCED_TOOL_CALL_REGEX =
+  /^[ \t]*(`{3,})(?:t3_tool_call|t3-tool-call)[ \t]*\r?\n([\s\S]*?)^[ \t]*\1[ \t]*(?=\r?$)/gim;
 const TOOL_CALL_TAG_REGEX = /<t3_tool_call>\s*([\s\S]*?)\s*<\/t3_tool_call>/gi;
+const FLATTENED_TOOL_CALL_HEADER = /^[ \t]*`{0,3}(?:t3_tool_call|t3-tool-call)[ \t]*(?:\r?\n|$)/gim;
 const THINK_TAG_REGEX = /<think>([\s\S]*?)<\/think>/g;
 
 export function parseAssistantTurnOutput(rawText: string): ParsedAssistantTurnOutput {
-  let text = rawText;
+  let text = stripLeadingChatGptTranscriptHeader(rawText);
   const thoughts: string[] = [];
 
   text = text.replace(THINK_TAG_REGEX, (_full, inner: string) => {
@@ -383,16 +505,23 @@ export function parseAssistantTurnOutput(rawText: string): ParsedAssistantTurnOu
   let malformedToolCallCount = 0;
   let seq = 0;
 
+  const pushParsedCall = (parsed: {
+    readonly name: string;
+    readonly arguments: Record<string, unknown>;
+  }) => {
+    seq += 1;
+    toolCalls.push({
+      id: `tc_${Date.now()}_${seq}`,
+      name: parsed.name,
+      arguments: parsed.arguments,
+    });
+  };
+
   const consumeBlock = (body: string): string => {
-    const normalizedBody = body.replace(/<\/?t3_tool_call>/gi, "").trim();
+    const normalizedBody = body.trim().replace(/^<t3_tool_call>\s*|\s*<\/t3_tool_call>$/gi, "");
     const parsed = tryParseToolJson(normalizedBody);
     if (parsed) {
-      seq += 1;
-      toolCalls.push({
-        id: `tc_${Date.now()}_${seq}`,
-        name: parsed.name,
-        arguments: parsed.arguments,
-      });
+      pushParsedCall(parsed);
     } else {
       malformedToolCallCount += 1;
     }
@@ -405,9 +534,39 @@ export function parseAssistantTurnOutput(rawText: string): ParsedAssistantTurnOu
     .replace(/```[a-zA-Z0-9_+-]*\s*(<t3_tool_call>[\s\S]*?<\/t3_tool_call>)\s*```/gi, "$1")
     .replace(/<\/?escape>/gi, "");
 
-  let visibleWithoutTools = cleanedForScan
-    .replace(FENCED_TOOL_CALL_REGEX, (_full, body: string) => consumeBlock(body))
-    .replace(TOOL_CALL_TAG_REGEX, (_full, body: string) => consumeBlock(body));
+  let visibleWithoutTools = "";
+  let cursor = 0;
+  const toolBlock = new RegExp(
+    [
+      FENCED_TOOL_CALL_REGEX.source,
+      TOOL_CALL_TAG_REGEX.source,
+      FLATTENED_TOOL_CALL_HEADER.source,
+    ].join("|"),
+    "gim",
+  );
+  for (let match = toolBlock.exec(cleanedForScan); match; match = toolBlock.exec(cleanedForScan)) {
+    visibleWithoutTools += cleanedForScan.slice(cursor, match.index);
+    const body = match[2] ?? match[3];
+    if (body !== undefined) {
+      consumeBlock(body);
+      cursor = toolBlock.lastIndex;
+      continue;
+    }
+
+    let pos = toolBlock.lastIndex;
+    while (pos < cleanedForScan.length && /[\s`]/.test(cleanedForScan[pos]!)) pos += 1;
+    const scanned = scanBalancedJsonObject(cleanedForScan, pos);
+    if (!scanned) {
+      malformedToolCallCount += 1;
+      cursor = cleanedForScan.length;
+      break;
+    }
+    consumeBlock(scanned.jsonText);
+    cursor = scanned.endIdx;
+    while (cleanedForScan[cursor] === "`") cursor += 1;
+    toolBlock.lastIndex = cursor;
+  }
+  visibleWithoutTools += cleanedForScan.slice(cursor);
 
   if (
     /<\/?t3_tool_call\b/i.test(visibleWithoutTools) ||
@@ -420,7 +579,17 @@ export function parseAssistantTurnOutput(rawText: string): ParsedAssistantTurnOu
       .replace(/<\/?t3_tool_call\b[^>]*>/gi, "");
   }
 
-  visibleWithoutTools = visibleWithoutTools.replace(/\n{3,}/g, "\n\n").trim();
+  // The virtualized code widget can expose only a suffix of the request. Reject it
+  // as an incomplete call; the missing tool name and arguments cannot be inferred.
+  const fragment = visibleWithoutTools.search(DETACHED_TOOL_ARGUMENTS_RE);
+  if (fragment >= 0) {
+    malformedToolCallCount += 1;
+    visibleWithoutTools = visibleWithoutTools.slice(0, fragment);
+  }
+
+  visibleWithoutTools = stripLeadingChatGptTranscriptHeader(visibleWithoutTools)
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 
   return {
     visibleText: visibleWithoutTools,
@@ -437,37 +606,25 @@ function tryParseToolJson(
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
-  const candidates = [unwrapped];
-  const braceStart = unwrapped.indexOf("{");
-  const braceEnd = unwrapped.lastIndexOf("}");
-  if (braceStart >= 0 && braceEnd > braceStart) {
-    candidates.push(unwrapped.slice(braceStart, braceEnd + 1));
-  }
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate) as unknown;
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        !Array.isArray(parsed) &&
-        "name" in parsed &&
-        typeof parsed.name === "string" &&
-        parsed.name.trim().length > 0
-      ) {
-        const args =
-          "arguments" in parsed &&
-          typeof parsed.arguments === "object" &&
-          parsed.arguments !== null &&
-          !Array.isArray(parsed.arguments)
-            ? (parsed.arguments as Record<string, unknown>)
-            : {};
-        return { name: parsed.name.trim(), arguments: args };
-      }
-    } catch {
-      // Try next candidate.
+  try {
+    const parsed: unknown = JSON.parse(unwrapped);
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !("name" in parsed) ||
+      typeof parsed.name !== "string" ||
+      !parsed.name.trim()
+    ) {
+      return null;
     }
+    const args = "arguments" in parsed ? parsed.arguments : {};
+    if (typeof args !== "object" || args === null || Array.isArray(args)) {
+      return null;
+    }
+    return { name: parsed.name.trim(), arguments: args as Record<string, unknown> };
+  } catch {
+    return null;
   }
-  return null;
 }
 
 const STREAM_PREFIX_HOLD_TAGS = [
@@ -480,18 +637,30 @@ const STREAM_PREFIX_HOLD_TAGS = [
   "```t3-tool-call",
 ] as const;
 
+const DETACHED_TOOL_ARGUMENTS_RE =
+  /^(?:[ \t]*`{3,}(?:code|json)?[ \t]*\r?\n)?[ \t]*[a-z0-9_-]*"\s*,\s*"arguments"\s*:\s*\{/im;
+
 /**
  * Computes how much prefix of `fullRawText` is safe to stream immediately to the UI
- * without leaking `<t3_tool_call>`, fenced `t3_tool_call`, or partial opening `<` / ```` ``` ```` prefixes.
+ * without leaking `<t3_tool_call>`, fenced `t3_tool_call`, flattened tool JSON, or partial prefixes.
  */
 export function extractStreamableProse(fullRawText: string): string {
-  const withoutCompleteBlocks = fullRawText
+  let withoutCompleteBlocks = stripLeadingChatGptTranscriptHeader(fullRawText)
     .replace(/<think>[\s\S]*?<\/think>/g, "")
-    .replace(/```(?:t3_tool_call|t3-tool-call)\s*[\s\S]*?\s*```/gi, "")
+    .replace(FENCED_TOOL_CALL_REGEX, "")
     .replace(/<escape>\s*<t3_tool_call>[\s\S]*?<\/t3_tool_call>\s*<\/escape>/gi, "")
     .replace(/```[a-zA-Z0-9_+-]*\s*<t3_tool_call>[\s\S]*?<\/t3_tool_call>\s*```/gi, "")
     .replace(/<t3_tool_call>[\s\S]*?<\/t3_tool_call>/gi, "")
     .replace(/<\/?escape>/gi, "");
+
+  for (const header of withoutCompleteBlocks.matchAll(FLATTENED_TOOL_CALL_HEADER)) {
+    const suffix = withoutCompleteBlocks.slice(header.index);
+    const parsed = parseAssistantTurnOutput(suffix);
+    withoutCompleteBlocks =
+      withoutCompleteBlocks.slice(0, header.index) +
+      (parsed.malformedToolCallCount === 0 && parsed.visibleText ? `\n${parsed.visibleText}` : "");
+    break;
+  }
 
   const partialMarkers = [
     "```t3_tool_call",
@@ -503,12 +672,19 @@ export function extractStreamableProse(fullRawText: string): string {
     "<escape",
     "</escape",
   ];
-  let cutAt = withoutCompleteBlocks.length;
+  const fragment = withoutCompleteBlocks.search(DETACHED_TOOL_ARGUMENTS_RE);
+  let cutAt = fragment >= 0 ? fragment : withoutCompleteBlocks.length;
   for (const marker of partialMarkers) {
     const idx = withoutCompleteBlocks.toLowerCase().indexOf(marker);
     if (idx >= 0 && idx < cutAt) {
       cutAt = idx;
     }
+  }
+  const flattenedPendingIdx = withoutCompleteBlocks.search(
+    /(?:^|\n)[ \t]*(?:t3_tool_call|t3-tool-call)[ \t]*(?:\n[ \t]*`?[ \t]*\{[\s\S]*$|[ \t]*$)/i,
+  );
+  if (flattenedPendingIdx >= 0 && flattenedPendingIdx < cutAt) {
+    cutAt = flattenedPendingIdx;
   }
   const fencedToolPrefix = withoutCompleteBlocks.search(
     /```[a-zA-Z0-9_+-]*\s*(?:<escape>\s*)?(?:<t3_|<[a-z0-9_/]*$)/i,
@@ -525,6 +701,18 @@ export function extractStreamableProse(fullRawText: string): string {
       safe = safe.slice(0, safe.length - len);
       break;
     }
+  }
+  const lineStartFlattenedPrefix = /(?:^|\n)[ \t]*(t3(?:[_-][a-z_-]*)?)$/i.exec(safe);
+  if (
+    lineStartFlattenedPrefix?.[1] &&
+    ("t3_tool_call".startsWith(lineStartFlattenedPrefix[1].toLowerCase()) ||
+      "t3-tool-call".startsWith(lineStartFlattenedPrefix[1].toLowerCase()))
+  ) {
+    safe = safe.slice(0, safe.length - lineStartFlattenedPrefix[0].length);
+  }
+  safe = safe.replace(/(?:^|\n)[ \t]*`{3,}[a-zA-Z0-9_+-]*[ \t]*(?:\n[ \t]*)*$/, "");
+  if (/^\s*`{3,}[a-zA-Z0-9_+-]*\s*(?:`{3,}\s*)?$/.test(safe)) {
+    return "";
   }
   return safe;
 }

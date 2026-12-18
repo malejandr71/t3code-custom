@@ -141,6 +141,7 @@ const GOOGLE_GEMINI_DRIVER_KIND = ProviderDriverKind.make("googleGemini");
 const GOOGLE_FLOW_DRIVER_KIND = ProviderDriverKind.make("googleFlow");
 const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
 const OPENCODE_2_DRIVER_KIND = ProviderDriverKind.make("opencode2");
+const NVIDIA_BUILD_DRIVER_KIND = ProviderDriverKind.make("nvidiaBuild");
 
 export const DEFAULT_MODEL = "gpt-6.3-astra";
 
@@ -176,6 +177,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [PI_DRIVER_KIND]: "default",
   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
   [OPENCODE_2_DRIVER_KIND]: "opencode/big-pickle",
+  [NVIDIA_BUILD_DRIVER_KIND]: "moonshotai/kimi-k3.1-pro",
   [ProviderDriverKind.make("antigravity")]: ANTIGRAVITY_DEFAULT_MODEL,
 };
 

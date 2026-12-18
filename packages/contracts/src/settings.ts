@@ -898,6 +898,55 @@ export const ChatGptWebSettings = makeProviderSettingsSchema(
 );
 export type ChatGptWebSettings = typeof ChatGptWebSettings.Type;
 
+export const DEFAULT_NVIDIA_BUILD_BASE_URL = "https://integrate.api.nvidia.com/v1";
+
+/**
+ * Built-in Nvidia Build (NIM) provider driven via the OpenAI-compatible Nvidia Build API
+ * with live model catalog discovery and autonomous ACP tool execution.
+ */
+export const NvidiaBuildSettings = makeProviderSettingsSchema(
+  {
+    enabled: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
+    apiKey: SettingsSecretValue.pipe(
+      secretSetting,
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Nvidia Build API key",
+        description:
+          "Your Nvidia Build API key (nvapi-...) from build.nvidia.com. Stored securely on the host; can also be set via NVIDIA_API_KEY.",
+        providerSettingsForm: {
+          control: "password",
+          placeholder: "nvapi-...",
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    baseUrl: TrimmedString.pipe(
+      Schema.withDecodingDefault(Effect.succeed(DEFAULT_NVIDIA_BUILD_BASE_URL)),
+      Schema.annotateKey({
+        title: "API base URL",
+        description:
+          "OpenAI-compatible Nvidia Build / NIM API base URL (defaults to https://integrate.api.nvidia.com/v1).",
+        providerSettingsForm: {
+          placeholder: DEFAULT_NVIDIA_BUILD_BASE_URL,
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    customModels: Schema.Array(CustomModelSetting).pipe(
+      Schema.withDecodingDefault(Effect.succeed([])),
+      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+    ),
+  },
+  {
+    order: ["apiKey", "baseUrl"],
+  },
+);
+export type NvidiaBuildSettings = typeof NvidiaBuildSettings.Type;
+
 const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
 
 export const IDLE_COMPACTION_MODES = [
@@ -2100,8 +2149,8 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "fx", "kiro", "muse", "pi", "opencode", "opencode2", "antigravity"].map((driver) =>
-    ProviderDriverKind.make(driver),
+  ["cursor", "fx", "kiro", "muse", "pi", "opencode", "opencode2", "antigravity", "nvidiaBuild"].map(
+    (driver) => ProviderDriverKind.make(driver),
   ),
 );
 

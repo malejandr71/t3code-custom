@@ -4,6 +4,7 @@ import {
   ClaudeSettings,
   CodexSettings,
   isProviderDriverKind,
+  NvidiaBuildSettings,
   ProviderDriverKind,
 } from "@t3tools/contracts";
 import { mSource, msg } from "gt-i18n";
@@ -54,6 +55,16 @@ export const xaiIcon: ProviderIcon = {
   ],
 };
 
+export const nvidiaBuildIcon: ProviderIcon = {
+  viewBox: "0 0 24 24",
+  fill: { light: "#76B900", dark: "#76B900" },
+  paths: [
+    {
+      d: "M8.948 8.798v-1.43a5.7 5.7 0 0 1 .486-.034c4.504-.142 7.456 3.868 7.456 3.868s-3.19 4.432-6.605 4.432a4.33 4.33 0 0 1-1.337-.213v-4.344c1.762.213 2.117.992 3.175 2.756l2.356-1.987s-1.718-2.253-4.614-2.253c-.315 0-.617.022-.917.064v-.859m0-4.703v2.13c.162-.013.324-.024.486-.03 6.26-.211 10.343 5.141 10.343 5.141s-4.688 5.7-9.566 5.7c-.424 0-.845-.04-1.263-.116v1.318c.357.046.72.073 1.093.073 4.536 0 7.822-2.317 11-5.063.527.422 2.687 1.448 3.133 1.9-3.027 2.536-10.073 4.576-14.07 4.576-.385 0-.755-.023-1.156-.06v1.856H24V4.095zm0 11.326v1.498c-4.205-.75-5.374-5.125-5.374-5.125s2.02-2.238 5.374-2.598v1.469h-.006c-1.761-.213-3.14 1.434-3.14 1.434s.771 2.774 3.146 3.322M2.454 11.61s2.487-3.666 6.494-3.972V6.33C4.508 6.685 0 11.233 0 11.233s2.35 6.805 8.948 7.429v-1.39C4.104 16.663 2.454 11.61 2.454 11.61z",
+    },
+  ],
+};
+
 export const providerClients = makeProviderClientRegistry([
   {
     driverKind: ProviderDriverKind.make("codex"),
@@ -84,6 +95,34 @@ export const providerClients = makeProviderClientRegistry([
   zcodeClient,
   googleGeminiClient,
   googleFlowClient,
+  {
+    driverKind: ProviderDriverKind.make("nvidiaBuild"),
+    label: mSource(msg`Nvidia Build`),
+    featured: true,
+    badgeLabel: "API",
+    modelFamilies: ["nvidia/", "moonshotai/", "qwen/", "z-ai/", "minimaxai/", "google/"],
+    settingsSchema: NvidiaBuildSettings,
+    environmentFields: [
+      {
+        name: "NVIDIA_API_KEY",
+        label: mSource(msg`Nvidia Build API key`),
+        description: mSource(
+          msg`Optional if set in Config above. API key (nvapi-...) from build.nvidia.com.`,
+        ),
+        placeholder: "nvapi-...",
+        sensitive: true,
+      },
+      {
+        name: "NVIDIA_BASE_URL",
+        label: mSource(msg`API base URL`),
+        description: mSource(
+          msg`Optional override for OpenAI-compatible Nvidia Build / NIM API base URL.`,
+        ),
+        placeholder: "https://integrate.api.nvidia.com/v1",
+      },
+    ],
+    icon: nvidiaBuildIcon,
+  },
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",

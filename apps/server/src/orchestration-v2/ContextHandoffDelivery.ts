@@ -1,4 +1,5 @@
 import { isCompactionCommandMessage } from "@t3tools/contracts";
+import { isSharedCommandPrompt } from "../plugins/SharedCommands.ts";
 import type {
   OrchestrationV2ContextHandoff,
   OrchestrationV2ProviderThread,
@@ -24,7 +25,10 @@ const quoteSlashCommands = (text: string) => text.replace(QUOTED_SLASH_COMMAND, 
 export const isSlashCommandMessage = (message: {
   readonly role: string;
   readonly text: string;
-}): boolean => message.role === "user" && SLASH_COMMAND.test(message.text);
+}): boolean =>
+  message.role === "user" &&
+  SLASH_COMMAND.test(message.text) &&
+  !isSharedCommandPrompt(message.text);
 
 /** The provider prompt for a turn that carries inline context ahead of the user's text. */
 export const withInlineContext = (context: string, userText: string): string =>
