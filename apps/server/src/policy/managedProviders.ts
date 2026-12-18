@@ -3,6 +3,7 @@ import {
   ChatGptWebSettings,
   ClaudeSettings,
   CodexSettings,
+  NvidiaBuildSettings,
   defaultInstanceIdForDriver,
   disallowedProviderMessage,
   type ManagedProviderInstance,
@@ -80,6 +81,7 @@ const PIN_BYPASS_FIELDS: ReadonlyMap<
 const KNOWN_DRIVERS: ReadonlyMap<ProviderDriverKind, KnownDriver> = new Map([
   known("codex", "Codex", CodexSettings),
   known("chatgptWeb", "ChatGPT Web", ChatGptWebSettings),
+  known("nvidiaBuild", "Nvidia Build", NvidiaBuildSettings),
   known("claudeAgent", "Claude", ClaudeSettings),
   known("antigravity", "Antigravity", AntigravitySettings),
   ...PACKAGED_CLIENTS.map((client) =>

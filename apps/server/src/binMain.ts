@@ -69,6 +69,9 @@ export async function runCliCommand() {
   } else if (command === "__chatgpt-web-acp") {
     const { runChatGptWebAcpServer } = await import("./provider/chatgptWeb/acpServer.ts");
     await runChatGptWebAcpServer();
+  } else if (command === "__nvidia-build-acp") {
+    const { runNvidiaBuildAcpServer } = await import("./provider/nvidiaBuild/acpServer.ts");
+    await runNvidiaBuildAcpServer();
   } else {
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.

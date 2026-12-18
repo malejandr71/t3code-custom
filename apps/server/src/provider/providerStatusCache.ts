@@ -38,6 +38,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "antigravity",
   "googleGemini",
   "googleFlow",
+  "nvidiaBuild",
   "fx",
   "kiro",
 ];

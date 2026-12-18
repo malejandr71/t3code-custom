@@ -1,3 +1,4 @@
+import { expandSharedCommand, isSharedCommandPrompt } from "../plugins/SharedCommands.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
   classifyCodexManagedError,
@@ -487,6 +488,7 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const sharedCommandConfig = yield* ServerConfig.ServerConfig;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1150,7 +1152,7 @@ export const layer: Layer.Layer<
         resumeSource !== undefined
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
           : undefined;
-      const providerMessage = unsentResumeMessage ?? message;
+      let providerMessage = unsentResumeMessage ?? message;
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
         function* (failed: {
           readonly signal: string;
@@ -1182,6 +1184,23 @@ export const layer: Layer.Layer<
           });
         },
       );
+      if (isSharedCommandPrompt(providerMessage.text)) {
+        const expanded = yield* Effect.result(
+          expandSharedCommand(sharedCommandConfig.baseDir, providerMessage.text).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
+        );
+        if (expanded._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "shared-command-failure",
+            title: "Shared command failed",
+            error: expanded.failure,
+          });
+          return;
+        }
+        providerMessage = { ...providerMessage, text: expanded.success };
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS

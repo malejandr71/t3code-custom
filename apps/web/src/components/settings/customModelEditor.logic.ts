@@ -76,6 +76,18 @@ export const DESCRIPTOR_PRESETS_BY_KIND: Partial<
       choices: EFFORT_CHOICES,
     },
   ],
+  [ProviderDriverKind.make("nvidiaBuild")]: [
+    {
+      id: "reasoningEffort",
+      label: msg({ context: "model option name" })`Reasoning`,
+      type: "select",
+      choices: [
+        { id: "low", label: msg({ context: "reasoning level" })`Low` },
+        { id: "medium", label: msg({ context: "reasoning level" })`Medium`, isDefault: true },
+        { id: "high", label: msg({ context: "reasoning level" })`High` },
+      ],
+    },
+  ],
   [ProviderDriverKind.make("claudeAgent")]: [
     {
       id: "effort",

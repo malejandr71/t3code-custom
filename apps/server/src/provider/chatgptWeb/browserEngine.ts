@@ -3,6 +3,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import type { Browser, BrowserContext, Locator, Page, Request, Response } from "playwright-core";
@@ -89,9 +90,12 @@ const COMPLETION_CONTROL_SELECTOR = [
 ].join(", ");
 
 export class ChatGptAuthRequiredError extends Error {
-  constructor(message: string) {
+  readonly invalidateSession: boolean;
+
+  constructor(message: string, invalidateSession = true) {
     super(message);
     this.name = "ChatGptAuthRequiredError";
+    this.invalidateSession = invalidateSession;
   }
 }
 
@@ -99,6 +103,13 @@ export class ChatGptTurnCancelledError extends Error {
   constructor(message = "ChatGPT Web turn was cancelled.") {
     super(message);
     this.name = "ChatGptTurnCancelledError";
+  }
+}
+
+export class ChatGptTransientError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChatGptTransientError";
   }
 }
 
@@ -347,6 +358,9 @@ function browserLaunchArgs(opts?: {
   ];
   if (opts?.headless) {
     args.unshift("--headless=new");
+    if (process.platform === "linux") {
+      args.push("--no-sandbox", "--disable-dev-shm-usage");
+    }
   } else if (!opts?.interactive && process.env.CHATGPT_WEB_SHOW_WINDOW !== "1") {
     args.push("--window-position=-32000,-32000");
   }
@@ -422,7 +436,7 @@ async function detectPageGate(page: Page): Promise<"ok" | "challenge" | "login" 
     const hasLoginUi = Boolean(
       document.querySelector('[data-testid="login-button"], [data-testid="signup-button"]')
     );
-    if (url.includes("auth.openai.com") || url.includes("/auth/login") || hasLoginUi) {
+    if (url.includes("auth.openai.com") || url.includes("/auth/login")) {
       return "login";
     }
     const composers = Array.from(document.querySelectorAll(composerSel));
@@ -432,8 +446,7 @@ async function detectPageGate(page: Page): Promise<"ok" | "challenge" | "login" 
       return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
     });
     if (hasVisibleComposer) return "ok";
-    if (document.querySelector("#pending-home-input")) return "loading";
-    return "loading";
+    return hasLoginUi ? "login" : "loading";
   })(${JSON.stringify(COMPOSER_SELECTOR)})`;
 
   const state = await (
@@ -442,46 +455,66 @@ async function detectPageGate(page: Page): Promise<"ok" | "challenge" | "login" 
   return state;
 }
 
-async function fetchAuthSessionFromPage(
-  page: Page,
-): Promise<{ loggedIn: boolean; email?: string; expired?: boolean }> {
-  return await page
-    .evaluate(async () => {
-      try {
-        const res = await fetch("/api/auth/session", { credentials: "include" });
-        if (!res.ok) return { loggedIn: false };
-        const data = (await res.json()) as {
-          user?: { email?: string };
-          accessToken?: string;
-        };
-        const sessionEmail = typeof data?.user?.email === "string" ? data.user.email : undefined;
-        const hasSessionCreds = Boolean(data?.accessToken || sessionEmail);
-        if (!hasSessionCreds) return { loggedIn: false };
+export interface ChatGptAuthProbe {
+  readonly loggedIn: boolean;
+  readonly email?: string;
+  readonly expired?: boolean;
+  /** True when the probe itself failed (network error, 429, 5xx) and says nothing about auth. */
+  readonly transient?: boolean;
+}
 
-        try {
-          const meRes = await fetch("/backend-api/me", {
-            credentials: "include",
-            headers: data?.accessToken ? { authorization: `Bearer ${data.accessToken}` } : {},
-          });
-          if (meRes.status === 401 || meRes.status === 403) {
-            return { loggedIn: false, expired: true };
-          }
-          if (meRes.ok) {
-            const meJson = (await meRes.json().catch(() => null)) as { email?: string } | null;
-            const resolvedEmail =
-              typeof meJson?.email === "string" && meJson.email ? meJson.email : sessionEmail;
-            return { loggedIn: true, ...(resolvedEmail ? { email: resolvedEmail } : {}) };
-          }
-        } catch {
-          // Ignore transient network errors when verifying /backend-api/me.
-        }
+interface AuthProbeRawFacts {
+  readonly sessionStatus: number;
+  readonly sessionEmail?: string;
+  readonly hasSessionCreds?: boolean;
+}
 
-        return { loggedIn: true, ...(sessionEmail ? { email: sessionEmail } : {}) };
-      } catch {
-        return { loggedIn: false };
+/**
+ * Classifies raw auth-endpoint facts into a definitive or transient auth verdict.
+ * A single 429/5xx/network failure must never be read as "signed out": after
+ * heavy in-conversation usage these endpoints rate-limit, and a false negative
+ * both kills a live agent turn and poisons the persisted signed-in state.
+ */
+export function classifyAuthProbe(raw: AuthProbeRawFacts): ChatGptAuthProbe {
+  const sessionStatus = raw.sessionStatus ?? 0;
+  if (sessionStatus === 0) return { loggedIn: false, transient: true };
+  if (sessionStatus === 401) return { loggedIn: false, expired: true };
+  if (sessionStatus < 200 || sessionStatus >= 300 || raw.hasSessionCreds === undefined) {
+    return { loggedIn: false, transient: true };
+  }
+  if (!raw.hasSessionCreds) return { loggedIn: false };
+  return { loggedIn: true, ...(raw.sessionEmail ? { email: raw.sessionEmail } : {}) };
+}
+
+async function fetchAuthSessionFromPage(page: Page): Promise<ChatGptAuthProbe> {
+  const url = new URL(page.url());
+  if (url.origin !== new URL(CHATGPT_ORIGIN).origin) {
+    return url.hostname === "auth.openai.com" || url.hostname === "auth0.openai.com"
+      ? { loggedIn: false, expired: true }
+      : { loggedIn: false, transient: true };
+  }
+  const raw = await page
+    .evaluate(async (sessionUrl): Promise<AuthProbeRawFacts> => {
+      const res = await fetch(sessionUrl, {
+        credentials: "include",
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!res.ok) return { sessionStatus: res.status };
+
+      const data: unknown = await res.json();
+      if (typeof data !== "object" || data === null || Array.isArray(data)) {
+        return { sessionStatus: res.status };
       }
-    })
-    .catch(() => ({ loggedIn: false }));
+      const session = data as { user?: { email?: string; id?: string }; accessToken?: string };
+      const sessionEmail = typeof session.user?.email === "string" ? session.user.email : undefined;
+      return {
+        sessionStatus: res.status,
+        ...(sessionEmail ? { sessionEmail } : {}),
+        hasSessionCreds: Boolean(session.accessToken || session.user?.id || sessionEmail),
+      };
+    }, `${CHATGPT_ORIGIN}/api/auth/session`)
+    .catch(() => undefined);
+  return raw ? classifyAuthProbe(raw) : { loggedIn: false, transient: true };
 }
 
 function getFileMtimeMs(filePath: string): number {
@@ -594,6 +627,259 @@ function isProcessSingletonError(error: unknown): boolean {
   return /ProcessSingleton|SingletonLock|already in use by another instance/i.test(msg);
 }
 
+interface CdpHostDescriptor {
+  readonly pid: number;
+  readonly port: number;
+  readonly wsUrl: string;
+  readonly userDataDir: string;
+  readonly startedAt: string;
+}
+
+function cdpHostFilePath(profileDir: string): string {
+  return NodePath.join(profileDir, "cdp-host.json");
+}
+
+function cdpHostLockPath(profileDir: string): string {
+  return NodePath.join(profileDir, "cdp-host.lock");
+}
+
+function readCdpHostDescriptor(profileDir: string): CdpHostDescriptor | undefined {
+  try {
+    const parsed = JSON.parse(
+      NodeFS.readFileSync(cdpHostFilePath(profileDir), "utf8"),
+    ) as CdpHostDescriptor;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof parsed.pid === "number" &&
+      typeof parsed.port === "number" &&
+      typeof parsed.wsUrl === "string" &&
+      parsed.wsUrl.startsWith("ws://")
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Missing or malformed descriptor.
+  }
+  return undefined;
+}
+
+function writeCdpHostDescriptorAtomic(profileDir: string, desc: CdpHostDescriptor): void {
+  NodeFS.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const target = cdpHostFilePath(profileDir);
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  NodeFS.writeFileSync(tmp, `${JSON.stringify(desc, null, 2)}\n`, { mode: 0o600 });
+  NodeFS.renameSync(tmp, target);
+}
+
+function isProfileLockedByLiveProcess(userDataDir: string): boolean {
+  const lockPath = NodePath.join(userDataDir, "SingletonLock");
+  try {
+    const stat = NodeFS.lstatSync(lockPath);
+    if (!stat.isSymbolicLink()) return false;
+    const target = NodeFS.readlinkSync(lockPath);
+    const match = /^(.*)-(\d+)$/.exec(target);
+    if (!match) return false;
+    const lockHost = match[1];
+    const lockPid = Number.parseInt(match[2] ?? "", 10);
+    return lockHost === NodeOS.hostname() && isPidAlive(lockPid);
+  } catch {
+    return false;
+  }
+}
+
+async function findFreeLoopbackPort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = NodeNet.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Failed to allocate ephemeral port.")));
+        return;
+      }
+      const port = addr.port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function acquireProfileLock(
+  lockPath: string,
+  timeoutMs = 15_000,
+): Promise<(() => void) | null> {
+  NodeFS.mkdirSync(NodePath.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = NodeFS.openSync(lockPath, "wx", 0o600);
+      try {
+        NodeFS.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
+      } finally {
+        NodeFS.closeSync(fd);
+      }
+      return () => {
+        try {
+          NodeFS.rmSync(lockPath, { force: true });
+        } catch {
+          // Ignore lock cleanup failure.
+        }
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "EEXIST") return null;
+      try {
+        const raw = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as {
+          pid?: number;
+          ts?: number;
+        };
+        const stalePid = typeof raw?.pid === "number" && !isPidAlive(raw.pid);
+        const staleAge = typeof raw?.ts === "number" && Date.now() - raw.ts > 30_000;
+        if (stalePid || staleAge) {
+          NodeFS.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        // If unreadable, check mtime before evicting.
+        if (Date.now() - getFileMtimeMs(lockPath) > 30_000) {
+          NodeFS.rmSync(lockPath, { force: true });
+          continue;
+        }
+      }
+      await sleep(100);
+    }
+  }
+  return null;
+}
+
+async function probeCdpVersionWsUrl(port: number): Promise<string | undefined> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { webSocketDebuggerUrl?: unknown };
+    return typeof data?.webSocketDebuggerUrl === "string" &&
+      data.webSocketDebuggerUrl.startsWith("ws://")
+      ? data.webSocketDebuggerUrl
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function shutdownSharedCdpHost(profileDir: string): Promise<void> {
+  const desc = readCdpHostDescriptor(profileDir);
+  if (desc && isPidAlive(desc.pid)) {
+    try {
+      process.kill(desc.pid, "SIGTERM");
+    } catch {
+      // Already dead.
+    }
+    const deadline = Date.now() + 2_500;
+    while (Date.now() < deadline && isPidAlive(desc.pid)) {
+      await sleep(80);
+    }
+    if (isPidAlive(desc.pid)) {
+      try {
+        process.kill(desc.pid, "SIGKILL");
+      } catch {
+        // Already dead.
+      }
+    }
+  }
+  try {
+    NodeFS.rmSync(cdpHostFilePath(profileDir), { force: true });
+  } catch {
+    // Ignore missing descriptor.
+  }
+}
+
+async function ensureSharedCdpWsUrl(opts: {
+  readonly profileDir: string;
+  readonly userDataDir: string;
+  readonly executablePath: string | undefined;
+  readonly launchEnv: Record<string, string> | undefined;
+  readonly userAgent: string | undefined;
+  readonly headless: boolean;
+}): Promise<string | null> {
+  const existing = readCdpHostDescriptor(opts.profileDir);
+  if (existing && isPidAlive(existing.pid)) {
+    const liveWs = await probeCdpVersionWsUrl(existing.port);
+    if (liveWs) return liveWs;
+  }
+
+  if (!opts.executablePath || !NodeFS.existsSync(opts.executablePath)) {
+    return null;
+  }
+
+  const release = await acquireProfileLock(cdpHostLockPath(opts.profileDir));
+  if (!release) return null;
+
+  try {
+    const rechecked = readCdpHostDescriptor(opts.profileDir);
+    if (rechecked && isPidAlive(rechecked.pid)) {
+      const liveWs = await probeCdpVersionWsUrl(rechecked.port);
+      if (liveWs) return liveWs;
+      // Dead/unresponsive host; kill before relaunching.
+      await shutdownSharedCdpHost(opts.profileDir);
+    }
+
+    cleanStaleChromiumLocks(opts.userDataDir);
+    if (isProfileLockedByLiveProcess(opts.userDataDir)) {
+      // Likely an interactive sign-in window holds chrome-profile right now.
+      return null;
+    }
+
+    NodeFS.mkdirSync(opts.userDataDir, { recursive: true, mode: 0o700 });
+    const port = await findFreeLoopbackPort();
+    const args = [
+      ...browserLaunchArgs({ interactive: false, headless: opts.headless }),
+      `--user-data-dir=${opts.userDataDir}`,
+      "--remote-debugging-address=127.0.0.1",
+      `--remote-debugging-port=${port}`,
+      ...(opts.userAgent ? [`--user-agent=${opts.userAgent}`] : []),
+      "--window-size=1120,780",
+      "about:blank",
+    ];
+
+    const child = NodeChildProcess.spawn(opts.executablePath, args, {
+      detached: true,
+      stdio: "ignore",
+      ...(opts.launchEnv ? { env: opts.launchEnv } : {}),
+    });
+    const pid = child.pid;
+    child.unref();
+    if (!pid || pid <= 0) return null;
+
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return null;
+      const wsUrl = await probeCdpVersionWsUrl(port);
+      if (wsUrl) {
+        writeCdpHostDescriptorAtomic(opts.profileDir, {
+          pid,
+          port,
+          wsUrl,
+          userDataDir: opts.userDataDir,
+          startedAt: new Date().toISOString(),
+        });
+        return wsUrl;
+      }
+      await sleep(120);
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Ignore cleanup error.
+    }
+    return null;
+  } finally {
+    release();
+  }
+}
+
 export interface ChatGptWireStreamState {
   readonly turnSeq: number;
   readonly sawFetch: boolean;
@@ -616,10 +902,13 @@ export interface ChatGptWireStreamState {
 }
 
 export interface ChatGptWireParser {
-  reset(turnSeq: number): void;
+  reset(turnSeq: number, knownMessageIds?: ReadonlyArray<string>): void;
+  setKnownMessageIds?(knownMessageIds: ReadonlyArray<string>): void;
   markFetchStarted(turnSeq: number): boolean;
   openStream(turnSeq: number): number;
   feedChunk(text: string, expectedTurnSeq?: number, streamId?: number): void;
+  feedJson?(payload: unknown, expectedTurnSeq?: number, streamId?: number): void;
+  ingestServerPayload?(conv: unknown, expectedTurnSeq?: number): boolean;
   flush(expectedTurnSeq?: number, streamId?: number): void;
   snapshot(): ChatGptWireStreamState;
 }
@@ -653,6 +942,8 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "  var streamOrder = [];",
   "  var nextStreamId = 0;",
   "  var defaultStreamId = 0;",
+  "  var pollStreamId = 0;",
+  "  var knownMsgIds = Object.create(null);",
   "  var thoughtChunks = Object.create(null);",
   "  var thoughtKeys = [];",
   '  var thoughtText = "";',
@@ -808,8 +1099,20 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "    var isThinkingPreamble = Boolean(meta.is_thinking_preamble_message);",
   "    var rawParts = Array.isArray(content.parts) ? content.parts : [];",
   "    var parts = [];",
+  "    function extractPartText(item) {",
+  '      if (typeof item === "string") return item;',
+  '      if (item && typeof item === "object") {',
+  '        if (typeof item.text === "string") return item.text;',
+  '        if (typeof item.content === "string") return item.content;',
+  '        if (typeof item.value === "string") return item.value;',
+  "      }",
+  '      return "";',
+  "    }",
   "    for (var i = 0; i < rawParts.length; i += 1) {",
-  '      parts.push(typeof rawParts[i] === "string" ? rawParts[i] : "");',
+  "      parts.push(extractPartText(rawParts[i]));",
+  "    }",
+  '    if (parts.length === 0 && typeof content.text === "string" && content.text) {',
+  "      parts.push(content.text);",
   "    }",
   "    var rec = {",
   "      id: id,",
@@ -913,11 +1216,20 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "      return;",
   "    }",
   '    if (path === "/message/content/parts" && Array.isArray(val)) {',
+  "      var extractPatchPart = function (item) {",
+  '        if (typeof item === "string") return item;',
+  '        if (item && typeof item === "object") {',
+  '          if (typeof item.text === "string") return item.text;',
+  '          if (typeof item.content === "string") return item.content;',
+  '          if (typeof item.value === "string") return item.value;',
+  "        }",
+  '        return "";',
+  "      };",
   '      if (opName === "replace" || opName === "add") {',
-  '        targetMsg.parts = val.map(function (item) { return typeof item === "string" ? item : ""; });',
+  "        targetMsg.parts = val.map(extractPatchPart);",
   "      } else {",
   "        for (var pi = 0; pi < val.length; pi += 1) {",
-  '          targetMsg.parts.push(typeof val[pi] === "string" ? val[pi] : "");',
+  "          targetMsg.parts.push(extractPatchPart(val[pi]));",
   "        }",
   "      }",
   "      refreshFromCandidate(stream, targetMsg);",
@@ -1051,15 +1363,28 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "    return sid;",
   "  }",
   "  return {",
-  "    reset: function (turnSeq) {",
+  "    reset: function (turnSeq, knownIds) {",
   "      currentTurnSeq = turnSeq || 0;",
   "      streams = Object.create(null);",
   "      streamOrder = [];",
   "      nextStreamId = 0;",
   "      defaultStreamId = 0;",
+  "      pollStreamId = 0;",
+  "      knownMsgIds = Object.create(null);",
+  "      if (Array.isArray(knownIds)) {",
+  "        for (var ki = 0; ki < knownIds.length; ki += 1) {",
+  '          if (typeof knownIds[ki] === "string" && knownIds[ki]) knownMsgIds[knownIds[ki]] = true;',
+  "        }",
+  "      }",
   "      thoughtChunks = Object.create(null);",
   "      thoughtKeys = [];",
   '      thoughtText = "";',
+  "    },",
+  "    setKnownMessageIds: function (knownIds) {",
+  "      if (!Array.isArray(knownIds)) return;",
+  "      for (var ki = 0; ki < knownIds.length; ki += 1) {",
+  '        if (typeof knownIds[ki] === "string" && knownIds[ki]) knownMsgIds[knownIds[ki]] = true;',
+  "      }",
   "    },",
   "    openStream: function (turnSeq) {",
   "      return openStreamInternal(turnSeq);",
@@ -1083,6 +1408,60 @@ const WIRE_PARSER_FACTORY_SOURCE = [
   "        stream.lineBuf = stream.lineBuf.slice(nlIdx + 1);",
   "        processLine(stream, line);",
   "      }",
+  "    },",
+  "    feedJson: function (payload, expectedTurnSeq, streamId) {",
+  "      var stream = resolveStream(expectedTurnSeq, streamId);",
+  "      if (!stream || !payload) return;",
+  "      handleJson(stream, payload);",
+  "    },",
+  "    ingestServerPayload: function (conv, expectedTurnSeq) {",
+  "      if (expectedTurnSeq !== undefined && expectedTurnSeq !== currentTurnSeq) return false;",
+  "      if (currentTurnSeq <= 0 || streamOrder.length === 0) return false;",
+  '      if (!conv || typeof conv !== "object" || !conv.mapping || typeof conv.mapping !== "object") return false;',
+  "      var mapping = conv.mapping;",
+  "      var chosen = null;",
+  "      var seenNodes = Object.create(null);",
+  "      function isGoodServerMsg(m) {",
+  '        if (!m || !m.author || m.author.role !== "assistant") return false;',
+  "        var mId = String(m.id || '');",
+  "        if (!mId || Object.prototype.hasOwnProperty.call(knownMsgIds, mId)) return false;",
+  "        var meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : {};",
+  "        if (meta.is_thinking_preamble_message || meta.is_visually_hidden_from_conversation) return false;",
+  '        if (m.channel === "analysis") return false;',
+  "        var ct = m.content && typeof m.content.content_type === 'string' ? m.content.content_type : '';",
+  '        if (ct !== "text" && ct !== "multimodal_text") return false;',
+  "        var parts = m.content && Array.isArray(m.content.parts) ? m.content.parts : [];",
+  "        for (var pi = 0; pi < parts.length; pi += 1) {",
+  "          var p = parts[pi];",
+  '          var t = typeof p === "string" ? p : (p && typeof p === "object" ? (p.text || p.content || p.value || "") : "");',
+  '          if (typeof t === "string" && t.trim()) return true;',
+  "        }",
+  "        return false;",
+  "      }",
+  "      var curNode = conv.current_node;",
+  "      while (curNode && mapping[curNode] && !Object.prototype.hasOwnProperty.call(seenNodes, curNode)) {",
+  "        seenNodes[curNode] = true;",
+  "        var nd = mapping[curNode];",
+  '        if (nd && nd.message && nd.message.author && nd.message.author.role === "user") break;',
+  "        if (nd && isGoodServerMsg(nd.message)) {",
+  "          chosen = nd.message;",
+  "          break;",
+  "        }",
+  "        curNode = nd ? nd.parent : null;",
+  "      }",
+  "      if (!chosen) return false;",
+  "      if (!pollStreamId || !streams[pollStreamId]) {",
+  "        pollStreamId = openStreamInternal(currentTurnSeq);",
+  "      }",
+  "      var pStream = streams[pollStreamId];",
+  "      if (!pStream) return false;",
+  '      if (typeof conv.conversation_id === "string" && conv.conversation_id) pStream.conversationId = conv.conversation_id;',
+  "      upsertMessagePacket(pStream, chosen);",
+  '      if (chosen.status === "finished_successfully" || chosen.end_turn) {',
+  "        pStream.streamDone = true;",
+  "        pStream.active = false;",
+  "      }",
+  "      return true;",
   "    },",
   "    flush: function (expectedTurnSeq, streamId) {",
   "      var stream = resolveStream(expectedTurnSeq, streamId);",
@@ -1159,109 +1538,199 @@ export function createChatGptWireParser(): ChatGptWireParser {
 export function buildConversationStreamTapScript(): string {
   return [
     "(() => {",
-    "  if (window.__t3ConvStream && window.__t3ConvStream.installed) return;",
+    "  if (window.__t3ConvStream && window.__t3ConvStream.v === 2) return;",
     `  var parser = (${WIRE_PARSER_FACTORY_SOURCE})();`,
     "  var tap = {",
+    "    v: 2,",
     "    installed: true,",
-    "    reset: function (turnSeq) { parser.reset(turnSeq); },",
+    "    reset: function (turnSeq, knownIds) { parser.reset(turnSeq, knownIds); },",
+    "    setKnownMessageIds: function (knownIds) { if (parser.setKnownMessageIds) parser.setKnownMessageIds(knownIds); },",
     "    snapshot: function () { return parser.snapshot(); }",
     "  };",
     "  window.__t3ConvStream = tap;",
     '  var origFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;',
-    "  if (!origFetch) return;",
     "  function isTargetConversationPost(url, method) {",
     '    if (String(method || "GET").toUpperCase() !== "POST") return false;',
     '    if (url.indexOf("/backend-api/f/conversation") === -1 && url.indexOf("/backend-api/conversation") === -1) return false;',
     '    if (url.indexOf("/prepare") !== -1 || url.indexOf("/init") !== -1 || url.indexOf("/gen_title") !== -1 || url.indexOf("/textdocs") !== -1) return false;',
     "    return true;",
     "  }",
-    "  window.fetch = async function () {",
-    "    var input = arguments[0];",
-    "    var init = arguments[1];",
-    '    var url = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");',
-    '    var method = (init && init.method) || (input && typeof input.method === "string" ? input.method : "GET");',
-    "    var res = await origFetch.apply(this, arguments);",
-    "    try {",
-    "      if (res && res.ok && isTargetConversationPost(url, method)) {",
-    '        var ct = (res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "") || "";',
-    '        if (ct.toLowerCase().indexOf("text/event-stream") !== -1 && res.body) {',
-    "          var streamSeq = parser.snapshot().turnSeq;",
-    "          var sid = parser.openStream(streamSeq);",
-    "          if (sid > 0) {",
-    "            var origBody = res.body;",
-    '            if (typeof origBody.pipeThrough === "function" && typeof TransformStream === "function") {',
-    "              var dec = new TextDecoder();",
-    "              var cachedBody = null;",
-    "              var makeTappedBody = function () {",
-    "                if (cachedBody) return cachedBody;",
-    "                var ts = new TransformStream({",
-    "                  transform: function (chunk, controller) {",
-    "                    try {",
-    '                      var text = typeof chunk === "string" ? chunk : dec.decode(chunk, { stream: true });',
-    "                      parser.feedChunk(text, streamSeq, sid);",
-    "                    } catch (e) {",
-    "                      void e;",
-    "                    }",
-    "                    controller.enqueue(chunk);",
-    "                  },",
-    "                  flush: function () {",
-    "                    try {",
-    "                      var rem = dec.decode();",
-    "                      if (rem) parser.feedChunk(rem, streamSeq, sid);",
-    "                      parser.flush(streamSeq, sid);",
-    "                    } catch (e) {",
-    "                      void e;",
-    "                    }",
-    "                  }",
-    "                });",
-    "                cachedBody = origBody.pipeThrough(ts);",
-    "                return cachedBody;",
-    "              };",
-    "              var defined = false;",
-    "              try {",
-    '                Object.defineProperty(res, "body", {',
-    "                  configurable: true,",
-    "                  enumerable: true,",
-    "                  get: makeTappedBody",
-    "                });",
-    "                defined = true;",
-    "              } catch (e) {",
-    "                void e;",
-    "              }",
-    '              if (!defined && typeof origBody.getReader === "function") {',
-    "                var origGetReader = origBody.getReader.bind(origBody);",
-    "                var readerDec = new TextDecoder();",
-    "                origBody.getReader = function () {",
-    "                  var reader = origGetReader.apply(origBody, arguments);",
-    "                  var origRead = reader.read.bind(reader);",
-    "                  reader.read = async function () {",
-    "                    var step = await origRead();",
-    "                    try {",
-    "                      if (step && step.done) {",
-    "                        var tail = readerDec.decode();",
-    "                        if (tail) parser.feedChunk(tail, streamSeq, sid);",
-    "                        parser.flush(streamSeq, sid);",
-    "                      } else if (step && step.value) {",
-    '                        var chunkText = typeof step.value === "string" ? step.value : readerDec.decode(step.value, { stream: true });',
-    "                        parser.feedChunk(chunkText, streamSeq, sid);",
+    "  function isTargetConversationGet(url, method) {",
+    '    if (String(method || "GET").toUpperCase() !== "GET") return false;',
+    '    return url.indexOf("/backend-api/conversation/") !== -1 || url.indexOf("/backend-api/conversations/") !== -1;',
+    "  }",
+    "  if (origFetch) {",
+    "    window.fetch = async function () {",
+    "      var input = arguments[0];",
+    "      var init = arguments[1];",
+    '      var url = typeof input === "string" ? input : (input && typeof input.url === "string" ? input.url : "");',
+    '      var method = (init && init.method) || (input && typeof input.method === "string" ? input.method : "GET");',
+    "      var res = await origFetch.apply(this, arguments);",
+    "      try {",
+    "        if (res && res.ok && isTargetConversationPost(url, method)) {",
+    '          var ct = (res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "") || "";',
+    '          if (ct.toLowerCase().indexOf("text/event-stream") !== -1 && res.body) {',
+    "            var streamSeq = parser.snapshot().turnSeq;",
+    "            var sid = parser.openStream(streamSeq);",
+    "            if (sid > 0) {",
+    "              var origBody = res.body;",
+    '              if (typeof origBody.pipeThrough === "function" && typeof TransformStream === "function") {',
+    "                var dec = new TextDecoder();",
+    "                var cachedBody = null;",
+    "                var makeTappedBody = function () {",
+    "                  if (cachedBody) return cachedBody;",
+    "                  var ts = new TransformStream({",
+    "                    transform: function (chunk, controller) {",
+    "                      try {",
+    '                        var text = typeof chunk === "string" ? chunk : dec.decode(chunk, { stream: true });',
+    "                        parser.feedChunk(text, streamSeq, sid);",
+    "                      } catch (e) {",
+    "                        void e;",
     "                      }",
-    "                    } catch (e) {",
-    "                      void e;",
+    "                      controller.enqueue(chunk);",
+    "                    },",
+    "                    flush: function () {",
+    "                      try {",
+    "                        var rem = dec.decode();",
+    "                        if (rem) parser.feedChunk(rem, streamSeq, sid);",
+    "                        parser.flush(streamSeq, sid);",
+    "                      } catch (e) {",
+    "                        void e;",
+    "                      }",
     "                    }",
-    "                    return step;",
-    "                  };",
-    "                  return reader;",
+    "                  });",
+    "                  cachedBody = origBody.pipeThrough(ts);",
+    "                  return cachedBody;",
     "                };",
+    "                var defined = false;",
+    "                try {",
+    '                  Object.defineProperty(res, "body", {',
+    "                    configurable: true,",
+    "                    enumerable: true,",
+    "                    get: makeTappedBody",
+    "                  });",
+    "                  defined = true;",
+    "                } catch (e) {",
+    "                  void e;",
+    "                }",
+    '                if (!defined && typeof origBody.getReader === "function") {',
+    "                  var origGetReader = origBody.getReader.bind(origBody);",
+    "                  var readerDec = new TextDecoder();",
+    "                  origBody.getReader = function () {",
+    "                    var reader = origGetReader.apply(origBody, arguments);",
+    "                    var origRead = reader.read.bind(reader);",
+    "                    reader.read = async function () {",
+    "                      var step = await origRead();",
+    "                      try {",
+    "                        if (step && step.done) {",
+    "                          var tail = readerDec.decode();",
+    "                          if (tail) parser.feedChunk(tail, streamSeq, sid);",
+    "                          parser.flush(streamSeq, sid);",
+    "                        } else if (step && step.value) {",
+    '                          var chunkText = typeof step.value === "string" ? step.value : readerDec.decode(step.value, { stream: true });',
+    "                          parser.feedChunk(chunkText, streamSeq, sid);",
+    "                        }",
+    "                      } catch (e) {",
+    "                        void e;",
+    "                      }",
+    "                      return step;",
+    "                    };",
+    "                    return reader;",
+    "                  };",
+    "                }",
     "              }",
     "            }",
+    '          } else if (ct.toLowerCase().indexOf("application/json") !== -1 && typeof res.clone === "function") {',
+    "            var postSeq = parser.snapshot().turnSeq;",
+    "            parser.markFetchStarted(postSeq);",
+    "            res.clone().json().then(function (j) {",
+    '              if (j && typeof j.conversation_id === "string") {',
+    "                var psid = parser.openStream(postSeq);",
+    "                if (psid > 0 && parser.feedJson) parser.feedJson({ conversation_id: j.conversation_id }, postSeq, psid);",
+    "              }",
+    "            }).catch(function () {});",
+    "          }",
+    '        } else if (res && res.ok && isTargetConversationGet(url, method) && typeof res.clone === "function") {',
+    '          var getCt = (res.headers && typeof res.headers.get === "function" ? res.headers.get("content-type") : "") || "";',
+    '          if (getCt.toLowerCase().indexOf("application/json") !== -1) {',
+    "            res.clone().json().then(function (j) {",
+    "              var gSeq = parser.snapshot().turnSeq;",
+    "              if (gSeq > 0 && parser.ingestServerPayload) parser.ingestServerPayload(j, gSeq);",
+    "            }).catch(function () {});",
     "          }",
     "        }",
+    "      } catch (e) {",
+    "        void e;",
     "      }",
-    "    } catch (e) {",
-    "      void e;",
+    "      return res;",
+    "    };",
+    "  }",
+    '  var OrigWS = typeof window.WebSocket === "function" ? window.WebSocket : null;',
+    "  if (OrigWS) {",
+    "    var wsStreamBySeq = Object.create(null);",
+    "    function decodeB64Utf8(b64) {",
+    "      var bin = atob(b64);",
+    "      var bytes = new Uint8Array(bin.length);",
+    "      for (var bi = 0; bi < bin.length; bi += 1) bytes[bi] = bin.charCodeAt(bi);",
+    "      return new TextDecoder().decode(bytes);",
     "    }",
-    "    return res;",
-    "  };",
+    "    function ensureWsStream(seq) {",
+    "      if (wsStreamBySeq[seq]) return wsStreamBySeq[seq];",
+    "      var sid = parser.openStream(seq);",
+    "      if (sid > 0) wsStreamBySeq[seq] = sid;",
+    "      return sid;",
+    "    }",
+    "    function WrappedWebSocket(url, protocols) {",
+    "      var ws = arguments.length > 1 ? new OrigWS(url, protocols) : new OrigWS(url);",
+    "      try {",
+    '        var urlStr = String(url || "");',
+    "        if (/chatgpt\\.com|openai\\.com|oaiusercontent\\.com/i.test(urlStr)) {",
+    '          ws.addEventListener("message", function (evt) {',
+    "            try {",
+    '              if (!evt || typeof evt.data !== "string" || evt.data.charAt(0) !== "{") return;',
+    "              var snap = parser.snapshot();",
+    "              if (!snap || !snap.turnSeq) return;",
+    "              var obj = JSON.parse(evt.data);",
+    "              if (!obj || typeof obj !== 'object') return;",
+    "              var pageMatch = /\\/c\\/([a-f0-9-]{8,})/i.exec((window.location && window.location.pathname) || '');",
+    '              var msgConv = typeof obj.conversation_id === "string" ? obj.conversation_id : (obj.data && typeof obj.data.conversation_id === "string" ? obj.data.conversation_id : "");',
+    "              if (pageMatch && msgConv && pageMatch[1] !== msgConv) return;",
+    '              var bodyB64 = obj.data && typeof obj.data.body === "string" ? obj.data.body : (typeof obj.body === "string" ? obj.body : "");',
+    "              if (bodyB64) {",
+    "                var decoded = decodeB64Utf8(bodyB64);",
+    '                if (decoded && (decoded.indexOf("data:") !== -1 || decoded.indexOf("[DONE]") !== -1)) {',
+    "                  var sid = ensureWsStream(snap.turnSeq);",
+    "                  if (sid > 0) {",
+    "                    parser.feedChunk(decoded, snap.turnSeq, sid);",
+    '                    if (decoded.indexOf("[DONE]") !== -1 || decoded.indexOf("message_stream_complete") !== -1) {',
+    "                      parser.flush(snap.turnSeq, sid);",
+    "                    }",
+    "                  }",
+    "                }",
+    '              } else if (obj.v !== undefined || obj.p !== undefined || obj.message || obj.type === "message_stream_complete" || obj.type === "message_marker") {',
+    "                var jSid = ensureWsStream(snap.turnSeq);",
+    "                if (jSid > 0 && parser.feedJson) {",
+    "                  parser.feedJson(obj, snap.turnSeq, jSid);",
+    "                }",
+    "              }",
+    "            } catch (e) {",
+    "              void e;",
+    "            }",
+    "          });",
+    "        }",
+    "      } catch (e) {",
+    "        void e;",
+    "      }",
+    "      return ws;",
+    "    }",
+    "    WrappedWebSocket.prototype = OrigWS.prototype;",
+    "    WrappedWebSocket.CONNECTING = OrigWS.CONNECTING;",
+    "    WrappedWebSocket.OPEN = OrigWS.OPEN;",
+    "    WrappedWebSocket.CLOSING = OrigWS.CLOSING;",
+    "    WrappedWebSocket.CLOSED = OrigWS.CLOSED;",
+    '    try { Object.defineProperty(WrappedWebSocket, "name", { value: "WebSocket" }); } catch (e) { void e; }',
+    "    window.WebSocket = WrappedWebSocket;",
+    "  }",
     "})();",
   ].join("\n");
 }
@@ -1294,13 +1763,17 @@ async function ensureConversationStreamTapInstalled(page: Page): Promise<void> {
   await page.evaluate(script).catch(() => {});
 }
 
-async function resetWireStreamTurn(page: Page, turnSeq: number): Promise<void> {
+async function resetWireStreamTurn(
+  page: Page,
+  turnSeq: number,
+  knownMsgIds: ReadonlyArray<string> = [],
+): Promise<void> {
   const script = `((cfg) => {
     ${buildConversationStreamTapScript()}
     if (window.__t3ConvStream && typeof window.__t3ConvStream.reset === "function") {
-      window.__t3ConvStream.reset(cfg.turnSeq);
+      window.__t3ConvStream.reset(cfg.turnSeq, cfg.knownIds);
     }
-  })(${JSON.stringify({ turnSeq })})`;
+  })(${JSON.stringify({ turnSeq, knownIds: knownMsgIds })})`;
   await page.evaluate(script).catch(() => {});
 }
 
@@ -1343,10 +1816,11 @@ export class ChatGptWebBrowserEngine {
   private browser: Browser | undefined;
   private context: BrowserContext | undefined;
   private page: Page | undefined;
+  private isSharedCdpBrowser = false;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private lastUrl: string | undefined;
   private turnQueue: Promise<unknown> = Promise.resolve();
-  private hasConfirmedAuth = false;
+  private authenticatedPage: Page | undefined;
   private activeTurnCount = 0;
   private loadedStorageMtimeMs = 0;
   private turnSeq = 0;
@@ -1387,19 +1861,42 @@ export class ChatGptWebBrowserEngine {
     this.idleTimer.unref?.();
   }
 
+  async recoverPage(): Promise<void> {
+    const p = this.page;
+    this.page = undefined;
+    if (p && !p.isClosed()) {
+      await p.close().catch(() => {});
+    }
+  }
+
   async close(): Promise<void> {
     this.clearIdleTimer();
     const ctx = this.context;
     const browser = this.browser;
-    const persistStorage = this.hasConfirmedAuth;
+    const page = this.page;
+    const sharedCdp = this.isSharedCdpBrowser;
+    const persistStorage = page !== undefined && this.authenticatedPage === page;
+    this.authenticatedPage = undefined;
     this.context = undefined;
     this.browser = undefined;
     this.page = undefined;
+    this.isSharedCdpBrowser = false;
     this.loadedStorageMtimeMs = 0;
-    if (ctx) {
-      if (persistStorage) {
-        await persistStorageStateAtomic(ctx, this.storageStatePath).catch(() => {});
+    if (ctx && persistStorage) {
+      await persistStorageStateAtomic(ctx, this.storageStatePath).catch(() => {});
+    }
+    if (page && !page.isClosed()) {
+      await page.close().catch(() => {});
+    }
+    if (sharedCdp) {
+      // Closing a connectOverCDP handle disconnects only this client while leaving
+      // the warm shared Chromium daemon running for other threads.
+      if (browser) {
+        await browser.close().catch(() => {});
       }
+      return;
+    }
+    if (ctx) {
       await ctx.close().catch(() => {});
     }
     if (browser) {
@@ -1423,17 +1920,58 @@ export class ChatGptWebBrowserEngine {
       }
     }
 
+    const executablePath = resolveBrowserExecutable(this.options.browserPath);
+    const headless = shouldUseHeadless();
+    const userAgent = headless
+      ? resolveDesktopUserAgent(executablePath, this.options.profileDir)
+      : undefined;
+
     if (!this.context) {
       NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
       seedLegacyStorageStateIfNeeded(this.options.profileDir);
-      const executablePath = resolveBrowserExecutable(this.options.browserPath);
       const launchEnv = buildBrowserLaunchEnv();
-      const headless = shouldUseHeadless();
-      const userAgent = headless
-        ? resolveDesktopUserAgent(executablePath, this.options.profileDir)
-        : undefined;
       const hasValidStorage = hasValidStorageStateFile(this.storageStatePath);
       const profileExisted = NodeFS.existsSync(this.chromeUserDataDir);
+
+      // 1) Prefer the warm shared CDP Chromium host backed by chrome-profile so every turn
+      // reuses the persistent disk cache & cookies with zero 60s cold-bundle downloads.
+      const wsUrl = await ensureSharedCdpWsUrl({
+        profileDir: this.options.profileDir,
+        userDataDir: this.chromeUserDataDir,
+        executablePath,
+        launchEnv,
+        userAgent,
+        headless,
+      }).catch(() => null);
+
+      if (wsUrl) {
+        try {
+          const cdpBrowser = await chromium.connectOverCDP(wsUrl, { timeout: 8_000 });
+          const defaultContext = cdpBrowser.contexts()[0] ?? (await cdpBrowser.newContext());
+          if (hasValidStorage) {
+            await seedContextCookiesFromStorage(defaultContext, this.storageStatePath);
+            this.loadedStorageMtimeMs = getFileMtimeMs(this.storageStatePath);
+          } else {
+            this.loadedStorageMtimeMs = 0;
+          }
+          this.browser = cdpBrowser;
+          this.context = defaultContext;
+          this.isSharedCdpBrowser = true;
+          cdpBrowser.on("disconnected", () => {
+            if (this.browser === cdpBrowser) {
+              this.browser = undefined;
+              this.context = undefined;
+              this.page = undefined;
+              this.isSharedCdpBrowser = false;
+              this.loadedStorageMtimeMs = 0;
+            }
+          });
+        } catch {
+          this.browser = undefined;
+          this.context = undefined;
+          this.isSharedCdpBrowser = false;
+        }
+      }
 
       const launchIsolatedContext = async (): Promise<BrowserContext> => {
         const storageExists = hasValidStorageStateFile(this.storageStatePath);
@@ -1453,6 +1991,7 @@ export class ChatGptWebBrowserEngine {
           await context.addInitScript(buildConversationStreamTapScript());
           this.browser = browser;
           this.context = context;
+          this.isSharedCdpBrowser = false;
           this.loadedStorageMtimeMs = storageExists ? getFileMtimeMs(this.storageStatePath) : 0;
         } catch (err) {
           await browser.close().catch(() => {});
@@ -1463,6 +2002,7 @@ export class ChatGptWebBrowserEngine {
             this.browser = undefined;
             this.context = undefined;
             this.page = undefined;
+            this.isSharedCdpBrowser = false;
             this.loadedStorageMtimeMs = 0;
           }
         });
@@ -1475,42 +2015,57 @@ export class ChatGptWebBrowserEngine {
         return context;
       };
 
-      // Use isolated ephemeral browser contexts whenever storage-state.json exists (or no legacy
-      // chrome-profile exists) so multiple T3 Code threads can run concurrently without hitting
-      // Chromium's ProcessSingleton / SingletonLock error.
-      if (hasValidStorage || !profileExisted) {
-        this.context = await launchIsolatedContext();
-      } else {
-        cleanStaleChromiumLocks(this.chromeUserDataDir);
-        try {
-          const persistent = await chromium.launchPersistentContext(this.chromeUserDataDir, {
-            ...(executablePath ? { executablePath } : {}),
-            ...(launchEnv ? { env: launchEnv } : {}),
-            headless,
-            ...(userAgent ? { userAgent } : {}),
-            viewport: { width: 1120, height: 780 },
-            args: browserLaunchArgs({ interactive: false, headless }),
-          });
-          this.context = persistent;
-          await persistent.addInitScript(buildConversationStreamTapScript());
-          this.loadedStorageMtimeMs = getFileMtimeMs(this.storageStatePath);
-          persistent.on("close", () => {
-            if (this.context === persistent) {
-              this.context = undefined;
-              this.page = undefined;
-            }
-          });
-        } catch (err) {
-          if (!isProcessSingletonError(err)) throw err;
+      if (!this.context) {
+        if (hasValidStorage || !profileExisted) {
           this.context = await launchIsolatedContext();
+        } else {
+          cleanStaleChromiumLocks(this.chromeUserDataDir);
+          try {
+            const persistent = await chromium.launchPersistentContext(this.chromeUserDataDir, {
+              ...(executablePath ? { executablePath } : {}),
+              ...(launchEnv ? { env: launchEnv } : {}),
+              headless,
+              ...(userAgent ? { userAgent } : {}),
+              viewport: { width: 1120, height: 780 },
+              args: browserLaunchArgs({ interactive: false, headless }),
+            });
+            this.context = persistent;
+            this.isSharedCdpBrowser = false;
+            await persistent.addInitScript(buildConversationStreamTapScript());
+            this.loadedStorageMtimeMs = getFileMtimeMs(this.storageStatePath);
+            persistent.on("close", () => {
+              if (this.context === persistent) {
+                this.context = undefined;
+                this.page = undefined;
+              }
+            });
+          } catch (err) {
+            if (!isProcessSingletonError(err)) throw err;
+            this.context = await launchIsolatedContext();
+          }
         }
       }
     }
 
     const activeContext = this.context;
     if (!this.page || this.page.isClosed()) {
-      const existing = activeContext.pages().find((p) => !p.isClosed());
-      this.page = existing ?? (await activeContext.newPage());
+      // On the shared CDP browser, each thread owns its own exclusive tab to avoid interfering
+      // with other concurrent ChatGPT Web sessions.
+      const existing = this.isSharedCdpBrowser
+        ? undefined
+        : activeContext.pages().find((p) => !p.isClosed());
+      const created = existing ?? (await activeContext.newPage());
+      this.page = created;
+      if (this.isSharedCdpBrowser) {
+        await created.setViewportSize({ width: 1120, height: 780 }).catch(() => {});
+        await created.addInitScript(buildConversationStreamTapScript()).catch(() => {});
+        if (userAgent) {
+          await activeContext
+            .newCDPSession(created)
+            .then((cdp) => cdp.send("Emulation.setUserAgentOverride", { userAgent }))
+            .catch(() => {});
+        }
+      }
     }
 
     const targetUrl = opts.useTemporaryChats
@@ -1547,6 +2102,7 @@ export class ChatGptWebBrowserEngine {
     readonly onProgress?: (message: string) => void;
   }): Promise<ChatGptSessionState> {
     await this.close();
+    await shutdownSharedCdpHost(this.options.profileDir);
     if (opts.fresh) {
       NodeFS.rmSync(this.chromeUserDataDir, { recursive: true, force: true });
       NodeFS.rmSync(this.storageStatePath, { force: true });
@@ -1610,7 +2166,6 @@ export class ChatGptWebBrowserEngine {
         throw new Error("Timed out waiting for ChatGPT Web sign-in in the browser window.");
       }
 
-      this.hasConfirmedAuth = true;
       await persistStorageStateAtomic(loginContext, this.storageStatePath);
       const capturedUa = await page
         .evaluate(() => navigator.userAgent)
@@ -1634,6 +2189,7 @@ export class ChatGptWebBrowserEngine {
 
   async logout(): Promise<void> {
     await this.close();
+    await shutdownSharedCdpHost(this.options.profileDir);
     NodeFS.rmSync(this.chromeUserDataDir, { recursive: true, force: true });
     NodeFS.rmSync(this.storageStatePath, { force: true });
     writeSessionState(this.options.profileDir, {
@@ -1699,28 +2255,17 @@ export class ChatGptWebBrowserEngine {
       };
       const onResponse = (res: Response) => {
         const req = res.request();
-        const resUrl = res.url();
         const status = res.status();
-        if (
-          (resUrl.startsWith(`${CHATGPT_ORIGIN}/backend-api/`) && status === 401) ||
-          (resUrl.startsWith(`${CHATGPT_ORIGIN}/api/auth/session`) &&
-            resUrl.includes("reason=expired_session_request_error"))
-        ) {
-          this.hasConfirmedAuth = false;
-          httpFailure = new ChatGptAuthRequiredError(
-            "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
-          );
-          return;
-        }
         if (!activeStreams.has(req)) return;
         if (status === 403 && res.headers()["cf-mitigated"]?.toLowerCase() === "challenge") {
           httpFailure = new ChatGptAuthRequiredError(
             "ChatGPT blocked the request with a browser verification check. Click Sign in under Settings -> Providers -> ChatGPT Web and complete the check.",
+            false,
           );
         } else if (status === 401) {
-          this.hasConfirmedAuth = false;
-          httpFailure = new ChatGptAuthRequiredError(
-            "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+          this.authenticatedPage = undefined;
+          httpFailure = new ChatGptTransientError(
+            "ChatGPT rejected the conversation request (HTTP 401). Rechecking the browser session.",
           );
         } else if (status === 413) {
           httpFailure = new Error("Message exceeded ChatGPT Web input size limit (HTTP 413).");
@@ -1742,42 +2287,45 @@ export class ChatGptWebBrowserEngine {
       page.on("requestfailed", onRequestDone);
 
       try {
-        await waitForOperationalPage(page, turn.signal);
+        const pageAuth = await waitForOperationalPage(page, turn.signal);
         if (httpFailure) throw httpFailure;
 
-        // Persist confirmed authenticated session state opportunistically.
-        const session = await fetchAuthSessionFromPage(page);
-        if (session.loggedIn) {
-          this.hasConfirmedAuth = true;
+        if (pageAuth || this.authenticatedPage !== page) {
+          let session = pageAuth ?? (await fetchAuthSessionFromPage(page));
+          let consecutiveSignedOut = session.loggedIn || session.transient ? 0 : 1;
+          for (
+            let attempt = 0;
+            attempt < 2 && !session.loggedIn && consecutiveSignedOut < 2;
+            attempt += 1
+          ) {
+            await sleepAbortable(750 * (attempt + 1), turn.signal);
+            session = await fetchAuthSessionFromPage(page);
+            consecutiveSignedOut =
+              session.loggedIn || session.transient ? 0 : consecutiveSignedOut + 1;
+          }
+          if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+          if (!session.loggedIn) {
+            if (consecutiveSignedOut < 2) {
+              throw new ChatGptTransientError(
+                "ChatGPT Web could not verify the browser session. Retrying with a fresh page.",
+              );
+            }
+            throw new ChatGptAuthRequiredError(
+              session.expired
+                ? "ChatGPT session expired. Open Settings -> Providers -> ChatGPT Web and click Sign in."
+                : "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
+            );
+          }
+
+          this.authenticatedPage = page;
           const existingState = readSessionState(this.options.profileDir);
-          const pageUa = await page
-            .evaluate(() => navigator.userAgent)
-            .then((ua) =>
-              typeof ua === "string"
-                ? ua.replace(/HeadlessChrome\//g, "Chrome/").trim()
-                : undefined,
-            )
-            .catch(() => undefined);
-          const resolvedUa = existingState?.userAgent?.trim() || pageUa;
           writeSessionState(this.options.profileDir, {
+            ...existingState,
             logged_in: true,
             email: session.email ?? existingState?.email ?? null,
             label: "ChatGPT Web",
-            ...(resolvedUa ? { userAgent: resolvedUa } : {}),
             updatedAt: new Date().toISOString(),
           });
-        } else {
-          this.hasConfirmedAuth = false;
-          writeSessionState(this.options.profileDir, {
-            logged_in: false,
-            email: null,
-            updatedAt: new Date().toISOString(),
-          });
-          throw new ChatGptAuthRequiredError(
-            session.expired
-              ? "ChatGPT session expired (HTTP 401). Open Settings -> Providers -> ChatGPT Web and click Sign in."
-              : "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
-          );
         }
 
         if (turn.newConversation !== false) {
@@ -1811,33 +2359,85 @@ export class ChatGptWebBrowserEngine {
 
         this.turnSeq += 1;
         const currentTurnSeq = this.turnSeq;
-        await resetWireStreamTurn(page, currentTurnSeq);
+        const domMsgIds = await page
+          .locator("[data-message-id]")
+          .evaluateAll((nodes) =>
+            nodes.map((node) => node.getAttribute("data-message-id") || "").filter(Boolean),
+          )
+          .catch(() => [] as string[]);
+        const knownPrevMsgIds = new Set<string>([
+          ...domMsgIds,
+          ...(prevServerMsgId ? [prevServerMsgId] : []),
+        ]);
+        await resetWireStreamTurn(page, currentTurnSeq, Array.from(knownPrevMsgIds));
 
-        await insertPromptIntoComposer(page, turn.prompt);
-        await triggerSend(page);
-
-        // Wait until turn starts generating or our request hits ChatGPT.
-        const startDeadline = Date.now() + 25_000;
-        while (Date.now() < startDeadline) {
-          if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
-          if (httpFailure) throw httpFailure;
-          const wireStart = await readWireStreamState(page, currentTurnSeq);
-          const currentSnap = await readTurnSnapshot(page);
-          const stopping = await page
-            .locator(STOP_BUTTON_SELECTOR)
-            .first()
-            .isVisible()
-            .catch(() => false);
-          if (
-            wireStart.sawFetch ||
-            sawConversationPost ||
-            stopping ||
-            hasNewTurnStarted(currentSnap, initialSnapshot)
-          ) {
-            break;
+        let composerReady = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt > 0) {
+            const postSnap = await readTurnSnapshot(page);
+            if (sawConversationPost || hasNewTurnStarted(postSnap, initialSnapshot)) {
+              composerReady = true;
+              break;
+            }
+            const stillHasText = await page
+              .locator(COMPOSER_SELECTOR)
+              .filter({ visible: true })
+              .first()
+              .evaluate(
+                (el) =>
+                  ((el as { innerText?: string }).innerText || el.textContent || "").trim().length >
+                  0,
+              )
+              .catch(() => false);
+            if (!stillHasText) {
+              await insertPromptIntoComposer(page, turn.prompt, turn.signal);
+            }
+          } else {
+            await insertPromptIntoComposer(page, turn.prompt, turn.signal);
           }
-          await checkInlineAlertError(page);
-          await sleep(120);
+
+          const sendDeadline = Date.now() + 4_500;
+          let triggered = false;
+          while (Date.now() < sendDeadline) {
+            if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+            if (await triggerSend(page)) {
+              triggered = true;
+              break;
+            }
+            await sleepAbortable(150, turn.signal);
+          }
+          if (!triggered) {
+            await page.keyboard.press("Enter").catch(() => {});
+          }
+          const startDeadline = Date.now() + 25_000;
+          while (Date.now() < startDeadline) {
+            if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+            if (httpFailure) throw httpFailure;
+            const wireStart = await readWireStreamState(page, currentTurnSeq);
+            const currentSnap = await readTurnSnapshot(page);
+            const stopping = await page
+              .locator(STOP_BUTTON_SELECTOR)
+              .first()
+              .isVisible()
+              .catch(() => false);
+            if (
+              wireStart.sawFetch ||
+              sawConversationPost ||
+              stopping ||
+              hasNewTurnStarted(currentSnap, initialSnapshot)
+            ) {
+              composerReady = true;
+              break;
+            }
+            await checkInlineAlertError(page);
+            await sleepAbortable(150, turn.signal);
+          }
+          if (composerReady) break;
+        }
+        if (!composerReady) {
+          throw new ChatGptTransientError(
+            "ChatGPT Web did not start a response after prompt submission.",
+          );
         }
 
         let lastEmittedText = "";
@@ -1845,14 +2445,19 @@ export class ChatGptWebBrowserEngine {
         let lastEmittedThought = "";
         let stableTicks = 0;
         let wireDoneAt: number | null = null;
+        let lastServerPollAt = 0;
+        let polledServerMsg: { id: string; markdown: string; isComplete: boolean } | null = null;
         const turnStartedAt = Date.now();
         const streamDeadline = turnStartedAt + 10 * 60_000;
+        const domStreamFreeze: DomStreamFreezeState = { frozen: false };
 
         while (Date.now() < streamDeadline) {
           if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
           if (httpFailure) throw httpFailure;
           if (page.isClosed()) {
-            throw new Error("ChatGPT Web browser page closed unexpectedly during response.");
+            throw new ChatGptTransientError(
+              "ChatGPT Web browser page closed unexpectedly during response.",
+            );
           }
 
           await checkInlineAlertError(page);
@@ -1872,7 +2477,7 @@ export class ChatGptWebBrowserEngine {
             !state.text.trim() &&
             wire.streamDone
           ) {
-            throw new Error(`ChatGPT Web error: ${wire.errorMessage}`);
+            throw new ChatGptTransientError(`ChatGPT Web error: ${wire.errorMessage}`);
           }
 
           const activeThought = wire.thoughtText || state.statusText;
@@ -1890,17 +2495,29 @@ export class ChatGptWebBrowserEngine {
           const useWireForStream =
             wire.finalText.trim().length > 0 &&
             (hasToolCallMarkup(wire.finalText) || !hasDilMarkup(wire.finalText));
-          const effectiveText = useWireForStream ? wire.finalText : state.text;
+          const safeDomText =
+            (state.isThinkingInProgress && !state.text.trim()) || isBareEmptyCodeFence(state.text)
+              ? ""
+              : state.text;
+          const effectiveText = useWireForStream ? wire.finalText : safeDomText;
           const streamCandidate = useWireForStream
             ? wire.finalText
             : stopping || streamBusy
-              ? trimUnfinishedTailBlock(state.text)
-              : state.text;
+              ? trimUnfinishedTailBlock(safeDomText)
+              : safeDomText;
 
-          const delta = computeStreamDelta(lastEmittedText, streamCandidate);
-          if (delta.length > 0) {
-            lastEmittedText = streamCandidate;
-            turn.onDelta?.(delta);
+          if (turn.onDelta) {
+            // Wire text is append-only by construction, so it can use the reflow-tolerant
+            // anchor deltas. DOM text must stream strictly append-only; a non-monotonic
+            // snapshot means the virtualized renderer rewrote the live message, and any
+            // further DOM-derived delta would splice corrupted tool-call JSON into the UI.
+            const delta = useWireForStream
+              ? computeStreamDelta(lastEmittedText, streamCandidate)
+              : computeDomStreamDelta(lastEmittedText, streamCandidate, domStreamFreeze);
+            if (delta.length > 0) {
+              lastEmittedText = streamCandidate;
+              turn.onDelta(delta);
+            }
           }
 
           if (
@@ -1912,13 +2529,19 @@ export class ChatGptWebBrowserEngine {
             !effectiveText.trim() &&
             Date.now() - turnStartedAt > 35_000
           ) {
-            throw new Error("ChatGPT Web did not start a response after prompt submission.");
+            throw new ChatGptTransientError(
+              "ChatGPT Web did not start a response after prompt submission.",
+            );
           }
 
-          if (wire.finalComplete && wire.finalText.trim().length > 0) {
-            if (stopping) {
-              await waitForStopGone(page, 4_000, turn.signal);
-            }
+          if (
+            wire.finalComplete &&
+            wire.finalText.trim().length > 0 &&
+            !isBareEmptyCodeFence(wire.finalText) &&
+            !stopping &&
+            !streamBusy &&
+            !state.isThinkingInProgress
+          ) {
             break;
           }
 
@@ -1926,16 +2549,75 @@ export class ChatGptWebBrowserEngine {
             if (wireDoneAt === null) {
               wireDoneAt = Date.now();
             }
-            if (effectiveText.trim().length > 0) {
-              if (!useWireForStream) {
-                await sleep(250);
+            if (
+              !stopping &&
+              !streamBusy &&
+              !state.isThinkingInProgress &&
+              effectiveText.trim().length > 0 &&
+              !isBareEmptyCodeFence(effectiveText)
+            ) {
+              const requiredTicks = state.hasCompletionControl ? 2 : 15;
+              if (effectiveText === lastObservedText) {
+                stableTicks += 1;
+                if (stableTicks >= requiredTicks) break;
+              } else {
+                stableTicks = 0;
               }
-              break;
+            } else {
+              stableTicks = 0;
+              if (
+                !stopping &&
+                Date.now() - lastServerPollAt >= 4_000 &&
+                Date.now() >= this.serverApiRateLimitedUntil
+              ) {
+                lastServerPollAt = Date.now();
+                const pollUrl = page.url().includes("/c/")
+                  ? page.url()
+                  : wire.conversationId
+                    ? `${CHATGPT_ORIGIN}/c/${wire.conversationId}`
+                    : (this.lastUrl ?? "");
+                const candidate = await fetchLatestServerAssistantMarkdown(
+                  page,
+                  pollUrl,
+                  wire.conversationId,
+                  Array.from(knownPrevMsgIds),
+                ).catch(() => null);
+                if (candidate?.rateLimited) {
+                  this.serverApiRateLimitedUntil = Date.now() + 60_000;
+                } else if (
+                  candidate &&
+                  candidate.markdown &&
+                  !isBareEmptyCodeFence(candidate.markdown) &&
+                  candidate.isComplete &&
+                  !knownPrevMsgIds.has(candidate.id)
+                ) {
+                  polledServerMsg = {
+                    id: candidate.id,
+                    markdown: candidate.markdown,
+                    isComplete: candidate.isComplete,
+                  };
+                  break;
+                }
+              }
+              if (
+                stopping ||
+                streamBusy ||
+                state.isThinkingInProgress ||
+                (state.hasAssistantTurn && !state.hasCompletionControl)
+              ) {
+                wireDoneAt = Date.now();
+              } else if (Date.now() - wireDoneAt > 25_000) {
+                break;
+              }
             }
-            if (Date.now() - wireDoneAt > 2_500) {
-              break;
-            }
-          } else if (effectiveText.trim().length > 0 && !stopping && !streamBusy && !wire.active) {
+          } else if (
+            effectiveText.trim().length > 0 &&
+            !stopping &&
+            !streamBusy &&
+            !wire.active &&
+            !state.isThinkingInProgress &&
+            !isBareEmptyCodeFence(effectiveText)
+          ) {
             const requiredTicks = state.hasCompletionControl ? 2 : 15;
             if (effectiveText === lastObservedText) {
               stableTicks += 1;
@@ -1948,8 +2630,9 @@ export class ChatGptWebBrowserEngine {
             !wire.active &&
             !stopping &&
             !streamBusy &&
+            !state.isThinkingInProgress &&
             streamFinishedAt !== null &&
-            Date.now() - streamFinishedAt > 15_000
+            Date.now() - streamFinishedAt > 18_000
           ) {
             break;
           } else {
@@ -1957,7 +2640,19 @@ export class ChatGptWebBrowserEngine {
           }
 
           lastObservedText = effectiveText;
-          await sleep(180);
+          await sleepAbortable(180, turn.signal);
+        }
+
+        if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+        if (httpFailure) throw httpFailure;
+        if (
+          await page
+            .locator(STOP_BUTTON_SELECTOR)
+            .first()
+            .isVisible()
+            .catch(() => false)
+        ) {
+          await waitForStopGone(page, 10_000, turn.signal);
         }
 
         const [finalWire, finalState] = await Promise.all([
@@ -1968,66 +2663,134 @@ export class ChatGptWebBrowserEngine {
             initialSnapshot.assistantIds,
           ),
         ]);
-        const domText =
+        const rawDomText =
           finalState.text ||
           (lastObservedText !== finalWire.finalText ? lastObservedText : "") ||
           lastEmittedText;
+        const domText = isBareEmptyCodeFence(rawDomText) ? "" : rawDomText;
         this.lastUrl = page.url();
         if (!turn.useTemporaryChats && !this.lastUrl.includes("/c/") && finalWire.conversationId) {
           this.lastUrl = `${CHATGPT_ORIGIN}/c/${finalWire.conversationId}`;
         }
 
         const wireText = finalWire.finalText.replace(/<\/?escape>/gi, "").trim();
-        const parsedWire = parseAssistantTurnOutput(wireText);
+        const usableWireText = isBareEmptyCodeFence(wireText) ? "" : wireText;
+        const parsedWire = parseAssistantTurnOutput(usableWireText);
         let resolvedText = "";
         let resolvedMsgId = finalWire.finalMsgId;
 
-        if (wireText.length > 0 && (hasToolCallMarkup(wireText) || !hasDilMarkup(wireText))) {
-          resolvedText = wireText;
-        } else if (
-          domText.trim().length > 0 &&
-          (wireText.length > 0 || finalState.hasCompletionControl)
+        if (
+          finalWire.finalComplete &&
+          usableWireText.length > 0 &&
+          parsedWire.malformedToolCallCount === 0 &&
+          (hasToolCallMarkup(usableWireText) || !hasDilMarkup(usableWireText))
         ) {
+          resolvedText = usableWireText;
+        } else if (polledServerMsg?.markdown && !isBareEmptyCodeFence(polledServerMsg.markdown)) {
+          resolvedText = polledServerMsg.markdown;
+          resolvedMsgId = polledServerMsg.id;
+        } else if (domText.trim().length > 0 && finalState.hasCompletionControl) {
           resolvedText = domText;
         }
 
-        const needsServerRecovery =
+        // Whenever wire SSE missed the response (!usableWireText) or had Paragen/malformed markup,
+        // prefer ChatGPT's pristine server markdown over scraped DOM so triple-backtick code blocks
+        // and tool calls are never mangled by DOM widgets.
+        const shouldPreferServerMarkdown =
+          !finalWire.finalComplete ||
+          !usableWireText ||
           finalWire.hasParagen ||
           finalWire.candidateCount > 1 ||
-          (parsedWire.malformedToolCallCount > 0 && parsedWire.toolCalls.length === 0) ||
-          !resolvedText.trim();
+          parsedWire.malformedToolCallCount > 0 ||
+          !resolvedText.trim() ||
+          isBareEmptyCodeFence(resolvedText);
 
-        if (needsServerRecovery && Date.now() >= this.serverApiRateLimitedUntil) {
-          const serverMsg = await fetchLatestServerAssistantMarkdown(page, this.lastUrl).catch(
-            () => null,
-          );
-          if (serverMsg?.rateLimited) {
-            this.serverApiRateLimitedUntil = Date.now() + 60_000;
-          } else if (serverMsg && serverMsg.id !== prevServerMsgId && serverMsg.markdown) {
+        if (
+          shouldPreferServerMarkdown &&
+          !polledServerMsg &&
+          Date.now() >= this.serverApiRateLimitedUntil
+        ) {
+          for (let srvAttempt = 0; srvAttempt < 3; srvAttempt += 1) {
+            const serverMsg = await fetchLatestServerAssistantMarkdown(
+              page,
+              this.lastUrl,
+              finalWire.conversationId,
+              Array.from(knownPrevMsgIds),
+            ).catch(() => null);
+            if (serverMsg?.rateLimited) {
+              this.serverApiRateLimitedUntil = Date.now() + 60_000;
+              break;
+            }
             if (
-              finalWire.hasParagen ||
-              finalWire.candidateCount > 1 ||
-              (parsedWire.malformedToolCallCount > 0 && parsedWire.toolCalls.length === 0) ||
-              !resolvedText.trim()
+              serverMsg &&
+              !knownPrevMsgIds.has(serverMsg.id) &&
+              serverMsg.markdown &&
+              !isBareEmptyCodeFence(serverMsg.markdown)
             ) {
-              resolvedText = serverMsg.markdown;
-              resolvedMsgId = serverMsg.id;
+              if (serverMsg.isComplete) {
+                resolvedText = serverMsg.markdown;
+                resolvedMsgId = serverMsg.id;
+                break;
+              }
+            }
+            if (srvAttempt < 2) {
+              await sleepAbortable(1_500, turn.signal);
             }
           }
         }
 
         const fallbackWireText =
-          wireText && hasDilMarkup(wireText) ? stripDilMarkupToMarkdown(wireText) : wireText;
-        const finalText = resolvedText || (domText.trim() ? domText : fallbackWireText);
+          usableWireText && hasDilMarkup(usableWireText)
+            ? stripDilMarkupToMarkdown(usableWireText)
+            : usableWireText;
+        if (turn.signal?.aborted) throw new ChatGptTurnCancelledError();
+        if (httpFailure) throw httpFailure;
+        if (!resolvedText && Date.now() >= streamDeadline) {
+          throw new ChatGptTransientError(
+            "ChatGPT Web did not finish its response within ten minutes.",
+          );
+        }
+        const rawFinalText = resolvedText || (finalWire.finalComplete ? fallbackWireText : "");
+        const finalText = isBareEmptyCodeFence(rawFinalText) ? "" : rawFinalText;
         if (resolvedMsgId) {
           this.lastMsgIdByUrl.set(normalizeConversationUrl(this.lastUrl), resolvedMsgId);
         }
         if (!finalText.trim()) {
           await checkInlineAlertError(page);
-          throw new Error("ChatGPT Web returned an empty response.");
+          if (
+            finalState.hasAssistantTurn &&
+            (!finalState.text.trim() || isBareEmptyCodeFence(finalState.text))
+          ) {
+            await sleepAbortable(900, turn.signal);
+            const retryState = await extractLatestAssistantState(
+              page,
+              initialSnapshot.assistantCount,
+              initialSnapshot.assistantIds,
+            );
+            if (
+              retryState.hasCompletionControl &&
+              retryState.text.trim() &&
+              !isBareEmptyCodeFence(retryState.text)
+            ) {
+              return {
+                text: retryState.text.trim(),
+                conversationUrl: this.lastUrl,
+              };
+            }
+          }
+          const diag = [
+            `sawFetch=${finalWire.sawFetch}`,
+            `streamDone=${finalWire.streamDone}`,
+            `wireLen=${usableWireText.length}`,
+            `domLen=${finalState.text.length}`,
+            `hasTurn=${finalState.hasAssistantTurn}`,
+            `hasCtrl=${finalState.hasCompletionControl}`,
+            `thinking=${finalState.isThinkingInProgress}`,
+            `convId=${finalWire.conversationId || "none"}`,
+          ].join(", ");
+          throw new ChatGptTransientError(`ChatGPT Web returned an empty response. (${diag})`);
         }
 
-        this.hasConfirmedAuth = true;
         if (this.context) {
           const savedMtime = await persistStorageStateAtomic(
             this.context,
@@ -2043,7 +2806,8 @@ export class ChatGptWebBrowserEngine {
         };
       } catch (error) {
         if (error instanceof ChatGptAuthRequiredError) {
-          this.hasConfirmedAuth = false;
+          this.authenticatedPage = undefined;
+          if (!error.invalidateSession) throw error;
           writeSessionState(this.options.profileDir, {
             logged_in: false,
             email: null,
@@ -2065,8 +2829,14 @@ export class ChatGptWebBrowserEngine {
   }
 }
 
-async function waitForOperationalPage(page: Page, signal?: AbortSignal): Promise<void> {
-  const deadline = Date.now() + 60_000;
+async function waitForOperationalPage(
+  page: Page,
+  signal?: AbortSignal,
+): Promise<ChatGptAuthProbe | undefined> {
+  const start = Date.now();
+  const deadline = start + 75_000;
+  let reloadedOnce = false;
+  let dismissedPromo = false;
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new ChatGptTurnCancelledError();
     const gate = await detectPageGate(page);
@@ -2074,17 +2844,36 @@ async function waitForOperationalPage(page: Page, signal?: AbortSignal): Promise
     if (gate === "challenge") {
       throw new ChatGptAuthRequiredError(
         "ChatGPT is showing a browser security verification check. Open Settings -> Providers -> ChatGPT Web and click Sign in to verify once in the browser window.",
+        false,
       );
     }
-    if (gate === "login") {
-      throw new ChatGptAuthRequiredError(
-        "Not signed in to ChatGPT Web. Open Settings -> Providers -> ChatGPT Web and click Sign in.",
-      );
+    if (gate === "login" && Date.now() - start > 2_500) {
+      const probe = await fetchAuthSessionFromPage(page);
+      if (!probe.loggedIn && !probe.transient) return probe;
     }
-    await sleep(250);
+    const elapsed = Date.now() - start;
+    if (!dismissedPromo && elapsed > 8_000) {
+      dismissedPromo = true;
+      await page
+        .locator(
+          'button:has-text("Okay, let\'s go"), button:has-text("Stay logged in"), [role="dialog"] button[aria-label="Close"]',
+        )
+        .filter({ visible: true })
+        .first()
+        .click({ timeout: 1_500 })
+        .catch(() => {});
+    }
+    if (!reloadedOnce && elapsed > 25_000) {
+      reloadedOnce = true;
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+    }
+    await sleepAbortable(250, signal);
   }
-  throw new ChatGptAuthRequiredError(
-    "ChatGPT composer did not become available within 60s. Try clicking Sign in under Settings -> Providers -> ChatGPT Web.",
+  const auth = await fetchAuthSessionFromPage(page);
+  if (!auth.loggedIn && !auth.transient) return auth;
+  const title = await page.title().catch(() => "");
+  throw new ChatGptTransientError(
+    `ChatGPT composer did not finish hydrating within 75s (${title || "no title"}). Retrying cleanly.`,
   );
 }
 
@@ -2354,11 +3143,15 @@ async function attachImagesToComposer(
       .count()
       .catch(() => 0);
     if (thumbCount >= existing.length && !disabled) return;
-    await sleep(200);
+    await sleepAbortable(200, signal);
   }
 }
 
-async function insertPromptIntoComposer(page: Page, prompt: string): Promise<void> {
+async function insertPromptIntoComposer(
+  page: Page,
+  prompt: string,
+  signal?: AbortSignal,
+): Promise<void> {
   const composer = page.locator(COMPOSER_SELECTOR).filter({ visible: true }).first();
   await composer.waitFor({ state: "visible", timeout: 10_000 });
   await composer.click({ force: true, timeout: 5_000 }).catch(() => {});
@@ -2381,6 +3174,9 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
     }
     const okExec = typeof document.execCommand === "function" && document.execCommand("insertText", false, args.text);
     if (okExec && (target.textContent ?? "").trim().length > 0) {
+      try {
+        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: args.text }));
+      } catch {}
       return true;
     }
     if (selection) {
@@ -2397,7 +3193,13 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
       clipboardData: dt,
     });
     target.dispatchEvent(evt);
-    return (target.textContent ?? "").trim().length > 0;
+    if ((target.textContent ?? "").trim().length > 0) {
+      try {
+        target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: args.text }));
+      } catch {}
+      return true;
+    }
+    return false;
   })(${JSON.stringify({ sel: COMPOSER_SELECTOR, text: prompt })})`;
 
   const insertedViaScript = await (page.evaluate(insertScript) as Promise<boolean>).catch(
@@ -2409,18 +3211,28 @@ async function insertPromptIntoComposer(page: Page, prompt: string): Promise<voi
       await page.keyboard.insertText(prompt);
     });
   }
-  await sleep(120);
+  await sleepAbortable(220, signal);
 }
 
-async function triggerSend(page: Page): Promise<void> {
+async function triggerSend(page: Page): Promise<boolean> {
   const sendBtn = page.locator(SEND_BUTTON_SELECTOR).filter({ visible: true }).first();
   if ((await sendBtn.count()) > 0 && (await sendBtn.isEnabled().catch(() => false))) {
     await sendBtn.click({ force: true, timeout: 5_000 }).catch(async () => {
       await page.keyboard.press("Enter");
     });
-    return;
+    return true;
   }
-  await page.keyboard.press("Enter");
+  const hasText = await page
+    .locator(COMPOSER_SELECTOR)
+    .filter({ visible: true })
+    .first()
+    .evaluate(
+      (el) => ((el as { innerText?: string }).innerText || el.textContent || "").trim().length > 0,
+    )
+    .catch(() => false);
+  if (!hasText) return false;
+  await page.keyboard.press("Enter").catch(() => {});
+  return true;
 }
 
 function normalizeConversationUrl(url: string): string {
@@ -2497,10 +3309,10 @@ export async function waitForConversationHydrated(
       if (signal?.aborted) throw new ChatGptTurnCancelledError();
       const snap = await readTurnSnapshot(page);
       if (snap.assistantCount > 0) {
-        await sleep(250);
+        await sleepAbortable(250, signal);
         return;
       }
-      await sleep(150);
+      await sleepAbortable(150, signal);
     }
     return;
   }
@@ -2513,15 +3325,15 @@ export async function waitForConversationHydrated(
     if (signal?.aborted) throw new ChatGptTurnCancelledError();
     const snap = await readTurnSnapshot(page);
     if (snap.assistantCount > 0) {
-      await sleep(200);
+      await sleepAbortable(200, signal);
       return;
     }
     const title = await page.title().catch(() => "");
     if (title && title !== "New chat" && title !== "ChatGPT") {
-      await sleep(200);
+      await sleepAbortable(200, signal);
       return;
     }
-    await sleep(150);
+    await sleepAbortable(150, signal);
   }
 }
 
@@ -2535,7 +3347,7 @@ async function waitForStopGone(page: Page, timeoutMs: number, signal?: AbortSign
       .isVisible()
       .catch(() => false);
     if (!visible) return;
-    await sleep(200);
+    await sleepAbortable(200, signal);
   }
 }
 
@@ -2563,6 +3375,12 @@ async function checkInlineAlertError(page: Page): Promise<void> {
   }
 }
 
+export function isBareEmptyCodeFence(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /^`{3,}[a-zA-Z0-9_+-]*\s*(?:`{3,}\s*)?$/.test(trimmed);
+}
+
 /**
  * Holds back an actively typing trailing line, unclosed code fence, or live Markdown table
  * while ChatGPT is streaming so incomplete cells and partial fences are never emitted.
@@ -2583,7 +3401,14 @@ export function trimUnfinishedTailBlock(text: string): string {
     end -= 1;
   }
   if (end <= 0) return "";
-  return `${lines.slice(0, end).join("\n")}\n`;
+  let out = `${lines.slice(0, end).join("\n")}\n`;
+  if ((out.match(/```/g)?.length ?? 0) % 2 === 1) {
+    const lastFence = out.lastIndexOf("```");
+    if (lastFence <= 0) return "";
+    out = out.slice(0, lastFence).replace(/\n+$/, "\n");
+  }
+  if (!out.trim() || isBareEmptyCodeFence(out)) return "";
+  return out;
 }
 
 /**
@@ -2629,6 +3454,24 @@ export function computeStreamDelta(emitted: string, next: string): string {
   return "";
 }
 
+export interface DomStreamFreezeState {
+  frozen: boolean;
+}
+
+// A virtualized ChatGPT code widget may rewrite or split text while it streams.
+// Freeze DOM deltas on the first rewrite to avoid splicing fragments together.
+export function computeDomStreamDelta(
+  emitted: string,
+  candidate: string,
+  freeze: DomStreamFreezeState,
+): string {
+  if (freeze.frozen || !candidate) return "";
+  if (!emitted) return candidate;
+  if (candidate.startsWith(emitted)) return candidate.slice(emitted.length);
+  freeze.frozen = true;
+  return "";
+}
+
 export function buildExtractLatestAssistantStateScript(
   previousAssistantCount: number,
   knownAssistantIds: ReadonlyArray<string> = [],
@@ -2643,7 +3486,7 @@ export function buildExtractLatestAssistantStateScript(
   return `((cfg) => {
     const turns = Array.from(document.querySelectorAll(cfg.turnSelector));
     if (turns.length === 0) {
-      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false };
+      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false, isThinkingInProgress: false };
     }
     const getTurnId = (el) => {
       const turnKey = el.getAttribute("data-turn-key");
@@ -2678,7 +3521,7 @@ export function buildExtractLatestAssistantStateScript(
       root = turns[turns.length - 1];
     }
     if (!root) {
-      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false };
+      return { hasAssistantTurn: false, text: "", statusText: "", hasCompletionControl: false, isThinkingInProgress: false };
     }
     const isRendered = (el) => {
       if (!el || el.isConnected === false) return false;
@@ -2769,25 +3612,61 @@ export function buildExtractLatestAssistantStateScript(
       if (
         tag === "button" ||
         tag === "svg" ||
+        tag === "style" ||
+        tag === "script" ||
         el.getAttribute("aria-hidden") === "true" ||
-        el.hasAttribute("hidden")
+        el.hasAttribute("hidden") ||
+        el.classList?.contains?.("sr-only") ||
+        el.getAttribute("data-markdown-copy") === "exclude" ||
+        el.hasAttribute("data-user-message-bubble") ||
+        el.getAttribute("data-conversation-role") === "user" ||
+        el.getAttribute("data-message-author-role") === "user" ||
+        el.hasAttribute("data-streaming-response-status") ||
+        (el.getAttribute("data-testid") || "").startsWith("cot-v5")
       ) {
         return "";
       }
       const readCodeBlockHeaderLang = (nodeEl) => {
-        const widget = nodeEl.closest && nodeEl.closest('[data-client-defined-widget="code_block"]');
+        const widget = nodeEl.closest && nodeEl.closest('[data-client-defined-widget="code_block"], [data-code-block="true"]');
         if (!widget || !widget.querySelectorAll) return "";
         const candidates = Array.from(widget.querySelectorAll("span, div"));
         for (const cand of candidates) {
-          if (cand.closest && cand.closest("pre, .cm-content, button")) continue;
-          if (cand.querySelector && cand.querySelector("pre, .cm-content")) continue;
+          if (cand.closest && cand.closest("pre, code, .cm-content, button")) continue;
+          if (cand.querySelector && cand.querySelector("pre, code, .cm-content")) continue;
           const label = (cand.textContent ?? "").trim();
-          if (/^[a-zA-Z0-9_+-]{1,32}$/.test(label)) {
+          if (/^[a-zA-Z0-9_+-]{1,32}$/.test(label) && !/^(?:code|copy|copied|edit|wrap|run|plaintext)$/i.test(label)) {
             return label;
           }
         }
         return "";
       };
+      if (
+        el.getAttribute("data-code-block") === "true" ||
+        el.getAttribute("data-client-defined-widget") === "code_block"
+      ) {
+        const cmContent = el.querySelector(".cm-content");
+        const codeEl = el.querySelector("code");
+        const preEl = el.querySelector("pre");
+        let rawCode = "";
+        if (cmContent) {
+          const lines = Array.from(cmContent.querySelectorAll(".cm-line"));
+          rawCode = lines.length > 0 ? lines.map((l) => l.textContent ?? "").join("\\n") : cmContent.textContent ?? "";
+        } else if (codeEl) {
+          rawCode = codeEl.textContent ?? "";
+        } else if (preEl) {
+          rawCode = preEl.textContent ?? "";
+        }
+        if (!rawCode.trim()) return "";
+        const langMatch = codeEl?.className?.match?.(/language-([a-zA-Z0-9_+-]+)/);
+        const lang =
+          el.getAttribute("data-language") ||
+          el.querySelector("[data-language]")?.getAttribute("data-language") ||
+          codeEl?.getAttribute?.("data-language") ||
+          langMatch?.[1] ||
+          readCodeBlockHeaderLang(el) ||
+          "";
+        return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
+      }
       if (tag === "pre") {
         const cmContent = el.querySelector(".cm-content");
         const codeEl = el.querySelector("code");
@@ -2802,6 +3681,7 @@ export function buildExtractLatestAssistantStateScript(
           for (const ch of el.childNodes) buf += serializeNode(ch);
           rawCode = buf;
         }
+        if (!rawCode.trim()) return "";
         const langMatch = codeEl?.className?.match(/language-([a-zA-Z0-9_+-]+)/);
         const lang = langMatch?.[1] ?? el.getAttribute("data-language") ?? readCodeBlockHeaderLang(el);
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
@@ -2812,14 +3692,18 @@ export function buildExtractLatestAssistantStateScript(
           lines.length > 0
             ? lines.map((l) => l.textContent ?? "").join("\\n")
             : el.textContent ?? "";
+        if (!rawCode.trim()) return "";
         const lang = el.getAttribute("data-language") ?? readCodeBlockHeaderLang(el);
         return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
       }
       if (tag === "code") {
         const rawCode = el.textContent ?? "";
-        if (rawCode.includes("\\n")) {
+        const codeLangAttr = el.getAttribute("data-language") || "";
+        const isBlockCode = Boolean(codeLangAttr) || Boolean(el.classList?.contains?.("block")) || rawCode.includes("\\n");
+        if (isBlockCode) {
+          if (!rawCode.trim()) return "";
           const langMatch = el.className?.match?.(/language-([a-zA-Z0-9_+-]+)/);
-          const lang = langMatch?.[1] ?? "";
+          const lang = codeLangAttr || langMatch?.[1] || readCodeBlockHeaderLang(el) || "";
           return "\\n\`\`\`" + lang + "\\n" + rawCode.replace(/\\n$/, "") + "\\n\`\`\`\\n";
         }
         return "\`" + rawCode + "\`";
@@ -2918,7 +3802,7 @@ export function buildExtractLatestAssistantStateScript(
     const parts = allRoots
       .map((mdRoot) => serializeNode(mdRoot).replace(/\\n{3,}/g, "\\n\\n").trim())
       .filter(Boolean);
-    const raw = parts.join("\\n\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+    let raw = parts.join("\\n\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
 
     const lastAnswerRoot = allRoots[allRoots.length - 1];
     const hasFooterButton = Array.from(root.querySelectorAll(cfg.completionSelector)).some((btn) => {
@@ -2945,6 +3829,32 @@ export function buildExtractLatestAssistantStateScript(
       }
       return true;
     });
+    const isThinkingInProgress =
+      Boolean(root.querySelector('[data-talvt-turn-state="in_progress"]')) ||
+      streamingStatusContainers.length > 0 ||
+      (/^(?:Thinking|Reasoning|Searching|Analyzing|Working)\\b/i.test(statusText) &&
+        allRoots.length === 0);
+
+    // Strictly assistant-scoped fallback ONLY after thinking finished and a footer action appeared,
+    // never serializing the outer grouped root (which contains the user's message & .sr-only headers).
+    if (!raw && !isThinkingInProgress && hasFooterButton) {
+      const assistantEls = Array.from(
+        root.querySelectorAll('[data-conversation-role="assistant"], [data-message-author-role="assistant"]'),
+      ).filter((el) => {
+        if (!isRendered(el)) return false;
+        if (el.parentElement?.closest?.('[data-conversation-role="assistant"], [data-message-author-role="assistant"]')) {
+          return false;
+        }
+        if (activityContainers.some((c) => c.contains(el))) return false;
+        if (el.closest('[data-streaming-response-status], [data-testid^="cot-v5"]')) return false;
+        return true;
+      });
+      const fallbackParts = assistantEls
+        .map((el) => serializeNode(el).replace(/\\n{3,}/g, "\\n\\n").trim())
+        .filter(Boolean);
+      raw = fallbackParts.join("\\n\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+    }
+
     const talvtComplete =
       raw.length > 0 &&
       Boolean(root.querySelector('[data-talvt-turn-state="complete"]')) &&
@@ -2956,6 +3866,7 @@ export function buildExtractLatestAssistantStateScript(
       text: raw,
       statusText,
       hasCompletionControl,
+      isThinkingInProgress,
     };
   })(${JSON.stringify(args)})`;
 }
@@ -2969,6 +3880,7 @@ async function extractLatestAssistantState(
   text: string;
   statusText: string;
   hasCompletionControl: boolean;
+  isThinkingInProgress: boolean;
 }> {
   const script = buildExtractLatestAssistantStateScript(previousAssistantCount, knownAssistantIds);
   return await (
@@ -2977,37 +3889,51 @@ async function extractLatestAssistantState(
       text: string;
       statusText: string;
       hasCompletionControl: boolean;
+      isThinkingInProgress: boolean;
     }>
   ).catch(() => ({
     hasAssistantTurn: false,
     text: "",
     statusText: "",
     hasCompletionControl: false,
+    isThinkingInProgress: false,
   }));
 }
 
 export async function fetchLatestServerAssistantMarkdown(
   page: Page,
   conversationUrl: string,
+  fallbackConvId?: string,
+  knownPrevIds: ReadonlyArray<string> = [],
 ): Promise<{
   readonly id: string;
   readonly markdown: string | null;
   readonly isComplete: boolean;
   readonly rateLimited?: boolean;
 } | null> {
-  if (!conversationUrl || !conversationUrl.startsWith(CHATGPT_ORIGIN)) return null;
-  const convMatch = /\/c\/([a-f0-9-]{8,})/i.exec(conversationUrl);
-  if (!convMatch?.[1]) return null;
-  const convId = convMatch[1];
+  const candidates = [conversationUrl, page.url()];
+  let convId = "";
+  for (const cand of candidates) {
+    if (!cand || !cand.startsWith(CHATGPT_ORIGIN)) continue;
+    const match = /\/c\/([a-f0-9-]{8,})/i.exec(cand);
+    if (match?.[1]) {
+      convId = match[1];
+      break;
+    }
+  }
+  if (!convId && fallbackConvId && /^[a-f0-9-]{8,}$/i.test(fallbackConvId)) {
+    convId = fallbackConvId;
+  }
+  if (!convId) return null;
 
   const payload = await (
     page.evaluate(
-      `((id) => (async () => {
+      `((cfg) => (async () => {
         try {
           const sess = await fetch("/api/auth/session", { credentials: "include" }).then((r) => r.json()).catch(() => null);
           const token = sess && typeof sess.accessToken === "string" ? sess.accessToken : "";
           if (!token) return null;
-          const res = await fetch("/backend-api/conversation/" + encodeURIComponent(id), {
+          const res = await fetch("/backend-api/conversation/" + encodeURIComponent(cfg.id), {
             credentials: "include",
             headers: { authorization: "Bearer " + token },
           });
@@ -3016,63 +3942,63 @@ export async function fetchLatestServerAssistantMarkdown(
           const conv = await res.json();
           const mapping = conv && typeof conv.mapping === "object" ? conv.mapping : null;
           if (!mapping) return null;
+          const knownSet = new Set(Array.isArray(cfg.knownPrevIds) ? cfg.knownPrevIds : []);
+          const extractPartsText = (content) => {
+            if (!content || typeof content !== "object") return "";
+            const ct = typeof content.content_type === "string" ? content.content_type : "";
+            if (ct !== "text" && ct !== "multimodal_text") return "";
+            const parts = Array.isArray(content.parts) ? content.parts : [];
+            const out = [];
+            for (const p of parts) {
+              if (typeof p === "string") out.push(p);
+              else if (p && typeof p === "object") {
+                if (typeof p.text === "string") out.push(p.text);
+                else if (typeof p.content === "string") out.push(p.content);
+                else if (typeof p.value === "string") out.push(p.value);
+              }
+            }
+            if (out.length === 0 && typeof content.text === "string") out.push(content.text);
+            return out.join("\\n").trim();
+          };
+          const isValidMsg = (msg) =>
+            Boolean(
+              msg &&
+                msg.id &&
+                !knownSet.has(String(msg.id)) &&
+                msg.author &&
+                msg.author.role === "assistant" &&
+                msg.channel !== "analysis" &&
+                !(
+                  msg.metadata &&
+                  (msg.metadata.is_thinking_preamble_message ||
+                    msg.metadata.is_visually_hidden_from_conversation)
+                ) &&
+                extractPartsText(msg.content).length > 0,
+            );
           let nodeId = conv.current_node;
           const seen = new Set();
           let chosen = null;
           while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
             seen.add(nodeId);
             const node = mapping[nodeId];
-            const msg = node && node.message;
-            if (
-              msg &&
-              msg.author &&
-              msg.author.role === "assistant" &&
-              !(msg.metadata && (msg.metadata.is_thinking_preamble_message || msg.metadata.is_visually_hidden_from_conversation)) &&
-              msg.content &&
-              msg.content.content_type === "text" &&
-              Array.isArray(msg.content.parts)
-            ) {
-              const joined = msg.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
-              if (joined) {
-                chosen = msg;
-                break;
-              }
+            if (node?.message?.author?.role === "user") break;
+            if (node && isValidMsg(node.message)) {
+              chosen = node.message;
+              break;
             }
             nodeId = node.parent;
           }
-          if (!chosen) {
-            const allMsgs = Object.values(mapping)
-              .map((n) => n && n.message)
-              .filter(
-                (m) =>
-                  m &&
-                  m.author &&
-                  m.author.role === "assistant" &&
-                  !(m.metadata && (m.metadata.is_thinking_preamble_message || m.metadata.is_visually_hidden_from_conversation)) &&
-                  m.content &&
-                  m.content.content_type === "text" &&
-                  Array.isArray(m.content.parts),
-              );
-            allMsgs.sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0));
-            for (const m of allMsgs) {
-              const joined = m.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
-              if (joined) {
-                chosen = m;
-                break;
-              }
-            }
-          }
           if (!chosen) return null;
-          const rawText = chosen.content.parts.filter((p) => typeof p === "string").join("\\n").trim();
+          const rawText = extractPartsText(chosen.content);
           return {
             id: String(chosen.id || ""),
             rawText,
-            isComplete: chosen.status === "finished_successfully",
+            isComplete: chosen.status === "finished_successfully" || Boolean(chosen.end_turn),
           };
         } catch {
           return null;
         }
-      })())(${JSON.stringify(convId)})`,
+      })())(${JSON.stringify({ id: convId, knownPrevIds })})`,
     ) as Promise<{
       id?: string;
       rawText?: string;
@@ -3097,4 +4023,21 @@ export async function fetchLatestServerAssistantMarkdown(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ChatGptTurnCancelledError());
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ChatGptTurnCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

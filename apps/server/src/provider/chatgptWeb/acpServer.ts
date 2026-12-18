@@ -8,6 +8,7 @@ import * as NodeReadline from "node:readline";
 import {
   CHATGPT_ORIGIN,
   ChatGptAuthRequiredError,
+  ChatGptTransientError,
   ChatGptTurnCancelledError,
   ChatGptWebBrowserEngine,
   computeStreamDelta,
@@ -25,7 +26,7 @@ import {
   buildAgentSystemEnvelope,
   discoverAllPluginsAndSkills,
   discoverSkillsForCwd,
-  extractStreamableProse,
+  extractT3PromptContext,
   looksLikeInabilityRefusal,
   parseAssistantTurnOutput,
 } from "./toolProtocol.ts";
@@ -33,7 +34,60 @@ import {
 const AUTH_METHOD_SIGNIN = "chatgpt-browser-signin";
 const AUTH_METHOD_FRESH = "chatgpt-browser-fresh";
 const MAX_TOOL_ROUNDS = 80;
-const AGENT_RUNTIME_PROMPT_VERSION = 3;
+const AGENT_RUNTIME_PROMPT_VERSION = 4;
+const PLAN_TOOLS = new Set([
+  "read_file",
+  "list_files",
+  "glob",
+  "grep",
+  "view_image",
+  "inspect_media",
+  "search_web",
+  "fetch_url",
+  "search_plugins_skills",
+  "mcp_list",
+  "mcp_list_tools",
+  "ask_question",
+  "ask_user_question",
+  "propose_plan",
+  "exit_plan_mode",
+  "update_plan",
+]);
+
+const CHATGPT_WEB_AVAILABLE_COMMANDS = [
+  {
+    name: "grill-me",
+    description:
+      "Relentless interactive interview to sharpen a plan or design (uses interactive questions)",
+    input: { hint: "[topic or plan]" },
+  },
+  {
+    name: "plan",
+    description: "Switch to Plan mode (read-only investigation & structured plan) or plan a task",
+    input: { hint: "[optional task]" },
+  },
+  {
+    name: "auto",
+    description: "Switch to Full Autonomous mode (files, terminal, sudo, MCPs, self-repair loop)",
+  },
+  {
+    name: "ask",
+    description: "Switch to Ask mode (confirm before major edits)",
+  },
+  {
+    name: "chat",
+    description: "Switch to Web Chat Only mode (no local tools)",
+  },
+  {
+    name: "new",
+    description: "Start a fresh ChatGPT Web conversation in this thread",
+    input: { hint: "[optional prompt]" },
+  },
+  {
+    name: "status",
+    description: "Show ChatGPT Web session health, model, mode, MCPs, and browser state",
+  },
+] as const;
 
 const LEGACY_CHATGPT_MODEL_ALIASES: Readonly<Record<string, string>> = {
   "chatgpt-web/gpt-6.2-sol-instant": "chatgpt-web/gpt-6.2-instant",
@@ -63,12 +117,26 @@ interface AcpSessionState {
   model: string;
   thoughtLevel: string;
   mode: AgentMode;
+  lastModeAnnounced?: AgentMode;
   executor: ChatGptWebToolExecutor;
   hasStartedConversation: boolean;
   runtimePromptVersion: number | undefined;
   conversationUrl: string | undefined;
+  checkpoint?: PersistedCheckpoint;
   activeAbort: AbortController | null;
   activePromise: Promise<void> | null;
+}
+
+interface PersistedCheckpoint {
+  readonly round: number;
+  readonly lastUpdatedAt: string;
+  readonly completedToolCalls: number;
+  readonly lastToolSummary?: string;
+  readonly inFlightTool?: string;
+  readonly recentTools?: ReadonlyArray<string>;
+  readonly userGoal?: string;
+  readonly pendingPromptText?: string;
+  readonly conversationUrl?: string;
 }
 
 interface PersistedSessionRecord {
@@ -80,6 +148,7 @@ interface PersistedSessionRecord {
   readonly hasStartedConversation: boolean;
   readonly runtimePromptVersion?: number;
   readonly conversationUrl?: string;
+  readonly checkpoint?: PersistedCheckpoint;
   readonly updatedAt: string;
 }
 
@@ -119,6 +188,7 @@ function writePersistedSession(profileDir: string, session: AcpSessionState): vo
         ? { runtimePromptVersion: session.runtimePromptVersion }
         : {}),
       ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
+      ...(session.checkpoint ? { checkpoint: session.checkpoint } : {}),
       updatedAt: new Date().toISOString(),
     };
     const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
@@ -127,6 +197,16 @@ function writePersistedSession(profileDir: string, session: AcpSessionState): vo
   } catch {
     // Best-effort persistence.
   }
+}
+
+function writePersistedCheckpoint(
+  profileDir: string,
+  session: AcpSessionState,
+  checkpoint: PersistedCheckpoint | undefined,
+): void {
+  if (checkpoint) session.checkpoint = checkpoint;
+  else delete session.checkpoint;
+  writePersistedSession(profileDir, session);
 }
 
 function deletePersistedSession(profileDir: string, sessionId: string): void {
@@ -147,7 +227,14 @@ class RpcError extends Error {
   }
 }
 
-export async function runChatGptWebAcpServer(): Promise<void> {
+export async function runChatGptWebAcpServer(
+  createBrowserEngine: (
+    options: ConstructorParameters<typeof ChatGptWebBrowserEngine>[0],
+  ) => Pick<
+    ChatGptWebBrowserEngine,
+    "sendTurn" | "recoverPage" | "close" | "signInInteractive" | "logout"
+  > = (options) => new ChatGptWebBrowserEngine(options),
+): Promise<void> {
   const defaultProfile = NodePath.join(NodeOS.homedir(), ".t3", "chatgpt-web", "default");
   const profileDir = expandHome(process.env.CHATGPT_WEB_PROFILE_DIR?.trim() || defaultProfile);
   const browserPath = process.env.CHATGPT_WEB_BROWSER_PATH?.trim() || undefined;
@@ -156,7 +243,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
     process.env.CHATGPT_WEB_USE_TEMP_CHATS === "true";
   const label = process.env.CHATGPT_WEB_LABEL?.trim() || "ChatGPT Web";
 
-  const browserEngine = new ChatGptWebBrowserEngine({
+  const browserEngine = createBrowserEngine({
     profileDir,
     ...(browserPath ? { browserPath } : {}),
   });
@@ -172,10 +259,12 @@ export async function runChatGptWebAcpServer(): Promise<void> {
     fsRead: boolean;
     fsWrite: boolean;
     terminal: boolean;
+    elicitationForm: boolean;
   } = {
     fsRead: false,
     fsWrite: false,
     terminal: false,
+    elicitationForm: false,
   };
 
   const writeMessage = (payload: Record<string, unknown>): void => {
@@ -190,20 +279,42 @@ export async function runChatGptWebAcpServer(): Promise<void> {
     writeMessage({ method, params });
   };
 
-  const rpcCallClient = (method: string, params: Record<string, unknown>): Promise<unknown> =>
+  const rpcCallClient = (
+    method: string,
+    params: Record<string, unknown>,
+    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+  ): Promise<unknown> =>
     new Promise((resolve, reject) => {
+      if (opts?.signal?.aborted) {
+        reject(new ChatGptTurnCancelledError());
+        return;
+      }
       const id = nextOutgoingId++;
+      const timeoutMs = opts?.timeoutMs ?? 90_000;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (onAbort) opts?.signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
         pendingOutgoing.delete(id);
+        cleanup();
         reject(new Error(`Client RPC timed out for ${method}.`));
-      }, 90_000);
+      }, timeoutMs);
+      const onAbort = opts?.signal
+        ? () => {
+            pendingOutgoing.delete(id);
+            cleanup();
+            reject(new ChatGptTurnCancelledError());
+          }
+        : undefined;
+      if (onAbort) opts?.signal?.addEventListener("abort", onAbort, { once: true });
       pendingOutgoing.set(id, {
         resolve: (val) => {
-          clearTimeout(timer);
+          cleanup();
           resolve(val);
         },
         reject: (err) => {
-          clearTimeout(timer);
+          cleanup();
           reject(err);
         },
       });
@@ -212,6 +323,13 @@ export async function runChatGptWebAcpServer(): Promise<void> {
 
   const emitSessionUpdate = (sessionId: string, update: Record<string, unknown>): void => {
     sendNotification("session/update", { sessionId, update });
+  };
+
+  const advertiseCommands = (sessionId: string): void => {
+    emitSessionUpdate(sessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: CHATGPT_WEB_AVAILABLE_COMMANDS,
+    });
   };
 
   const availableModels = () => {
@@ -334,11 +452,13 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       const caps = (params.clientCapabilities ?? {}) as {
         fs?: { readTextFile?: boolean; writeTextFile?: boolean };
         terminal?: boolean;
+        elicitation?: { form?: unknown };
       };
       clientCaps = {
         fsRead: caps.fs?.readTextFile === true,
         fsWrite: caps.fs?.writeTextFile === true,
         terminal: caps.terminal === true,
+        elicitationForm: Boolean(caps.elicitation?.form),
       };
       return {
         protocolVersion: 1,
@@ -418,6 +538,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         supportsClientFsRead: clientCaps.fsRead,
         supportsClientFsWrite: clientCaps.fsWrite,
         supportsClientTerminal: clientCaps.terminal,
+        supportsElicitationForm: clientCaps.elicitationForm,
         mcpServers,
         rpcCall: rpcCallClient,
         emitUpdate: (update) => emitSessionUpdate(sessionId, update),
@@ -455,6 +576,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       };
       sessions.set(sessionId, session);
       writePersistedSession(profileDir, session);
+      setImmediate(() => advertiseCommands(sessionId));
 
       return {
         sessionId,
@@ -530,6 +652,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
               ? persisted.runtimePromptVersion
               : undefined,
           conversationUrl: persistedUrl,
+          ...(persisted?.checkpoint ? { checkpoint: persisted.checkpoint } : {}),
           activeAbort: null,
           activePromise: null,
         };
@@ -537,6 +660,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
       }
 
       writePersistedSession(profileDir, session);
+      setImmediate(() => advertiseCommands(sessionId));
       return {
         configOptions: buildConfigOptions(session),
         modes: buildSessionModes(session.mode),
@@ -673,18 +797,162 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         return;
       }
 
+      const { userPrompt: cleanUserPrompt, contextBlock: t3ContextBlock } =
+        extractT3PromptContext(userText);
+      let effectiveUserPrompt = cleanUserPrompt;
+
+      const setSessionMode = (nextMode: AgentMode): void => {
+        session.mode = nextMode;
+        writePersistedSession(profileDir, session);
+        emitSessionUpdate(session.id, {
+          sessionUpdate: "current_mode_update",
+          currentModeId: nextMode,
+        });
+        emitSessionUpdate(session.id, {
+          sessionUpdate: "config_option_update",
+          configOptions: buildConfigOptions(session),
+        });
+      };
+
+      const trimmedPrompt = cleanUserPrompt.trim();
+      const slashMatch = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmedPrompt);
+      if (slashMatch && initialImages.length === 0) {
+        const cmdName = slashMatch[1]!.toLowerCase();
+        const cmdRest = (slashMatch[2] ?? "").trim();
+
+        if (cmdName === "status") {
+          const authState = readSessionState(profileDir);
+          const t3ToolNames = await session.executor.listT3CodeToolNames().catch(() => []);
+          const mcps = session.executor
+            .listServerSummaries()
+            .map((s) => `${s.name} (${s.transport})`);
+          const cp = session.checkpoint;
+          const statusReport = [
+            "### ChatGPT Web Agent Status",
+            `- **Account**: ${authState?.email ?? (authState?.logged_in ? "Signed in" : "Not signed in")}`,
+            `- **Model / Effort**: \`${session.model}\` (\`${session.thoughtLevel}\`)`,
+            `- **Mode**: \`${session.mode}\``,
+            `- **Conversation**: ${session.conversationUrl ?? "New conversation (not started yet)"}`,
+            `- **T3 Native Tools**: ${t3ToolNames.length > 0 ? `${t3ToolNames.length} tools connected` : "T3 tool discovery unavailable"}`,
+            `- **Attached MCPs (${mcps.length})**: ${mcps.join(", ") || "none"}`,
+            `- **Checkpoint**: ${cp ? `Round ${cp.round}, ${cp.completedToolCalls} tools (${cp.lastToolSummary ?? "active"})` : "None pending"}`,
+          ].join("\n");
+          emitSessionUpdate(session.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: statusReport },
+          });
+          writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
+          return;
+        }
+
+        if (cmdName === "new") {
+          session.hasStartedConversation = false;
+          session.conversationUrl = undefined;
+          session.runtimePromptVersion = undefined;
+          delete session.lastModeAnnounced;
+          delete session.checkpoint;
+          writePersistedSession(profileDir, session);
+          if (!cmdRest) {
+            emitSessionUpdate(session.id, {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "Started a fresh ChatGPT Web conversation for this thread.",
+              },
+            });
+            writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
+            return;
+          }
+          effectiveUserPrompt = cmdRest;
+        } else if (
+          cmdName === "auto" ||
+          cmdName === "ask" ||
+          cmdName === "plan" ||
+          cmdName === "chat"
+        ) {
+          const nextMode = cmdName as AgentMode;
+          setSessionMode(nextMode);
+          if (!cmdRest) {
+            const desc: Record<AgentMode, string> = {
+              auto: "Full autonomous execution (files, terminal, sudo, MCPs, self-repair loop).",
+              ask: "Supervised execution (asks before major edits).",
+              plan: "Read-only investigation & structured planning via `propose_plan`.",
+              chat: "Direct ChatGPT Web chat without local tools.",
+            };
+            emitSessionUpdate(session.id, {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `Switched mode to **\`${nextMode}\`**. ${desc[nextMode]}`,
+              },
+            });
+            writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
+            return;
+          }
+          effectiveUserPrompt = cmdRest;
+        } else if (cmdName === "mode") {
+          const mArg = cmdRest.toLowerCase();
+          if (mArg === "auto" || mArg === "ask" || mArg === "plan" || mArg === "chat") {
+            setSessionMode(mArg);
+            emitSessionUpdate(session.id, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `Switched mode to **\`${mArg}\`**.` },
+            });
+          } else {
+            emitSessionUpdate(session.id, {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `Current mode: **\`${session.mode}\`**. Available: \`/auto\`, \`/plan\`, \`/ask\`, \`/chat\`, \`/grill-me\`, \`/new\`, \`/status\`.`,
+              },
+            });
+          }
+          writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
+          return;
+        } else if (cmdName === "grill-me") {
+          const grillSkillPath = NodePath.join(
+            NodeOS.homedir(),
+            ".agents",
+            "mattpocock-skills",
+            "skills",
+            "productivity",
+            "grill-me",
+            "SKILL.md",
+          );
+          let grillGuide =
+            "Interview the user relentlessly about every aspect of this plan/design until reaching shared understanding, resolving each branch of the decision tree one question at a time. Inspect the codebase directly for anything answerable from code; use `ask_question` with your recommended answer listed first.";
+          try {
+            if (NodeFS.existsSync(grillSkillPath)) {
+              grillGuide = NodeFS.readFileSync(grillSkillPath, "utf8").slice(0, 3_500);
+            }
+          } catch {
+            // Use fallback grill-me guide.
+          }
+          effectiveUserPrompt = [
+            '<t3_skill_command name="grill-me">',
+            grillGuide,
+            "Use `ask_question` for interactive questions (one focused decision branch at a time, recommended option first). First inspect relevant codebase/files yourself before asking anything discoverable in code.",
+            "</t3_skill_command>",
+            cmdRest
+              ? `Topic / target to grill on:\n${cmdRest}`
+              : "Start the grill-me interview on our current task / design in the workspace.",
+          ].join("\n\n");
+        }
+      }
+
       const target = resolveChatGptWebModelTarget(session.model, session.thoughtLevel);
       const useTools = session.mode !== "chat";
       let systemHeader = "";
+      let t3ToolNames: ReadonlyArray<string> = [];
       if (
         useTools &&
         (!session.hasStartedConversation ||
           session.runtimePromptVersion !== AGENT_RUNTIME_PROMPT_VERSION)
       ) {
         const index = discoverAllPluginsAndSkills(session.cwd);
-        const t3ToolNames = await session.executor.listT3CodeToolNames().catch(() => []);
+        t3ToolNames = await session.executor.listT3CodeToolNames().catch(() => []);
         const upgradeBanner = session.hasStartedConversation
-          ? "[T3 Code runtime upgraded: use these updated autonomous tools and clean Markdown rules for this turn and all following turns.]\n"
+          ? "[T3 Code runtime upgraded: use these updated autonomous tools, interactive planning, and clean Markdown rules for this turn and all following turns.]\n"
           : "";
         systemHeader = `${upgradeBanner}${buildAgentSystemEnvelope({
           cwd: session.cwd,
@@ -693,13 +961,61 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           pluginCount: index.pluginCount,
           skillCount: index.skillCount,
           t3CodeToolCount: t3ToolNames.length,
+          t3CodeToolNames: t3ToolNames,
+          mode: session.mode,
+          supportsElicitation: clientCaps.elicitationForm,
         })}\n\n`;
       }
 
-      let nextPromptText = `${systemHeader}${userText}`;
+      const modeDirective =
+        useTools &&
+        (session.mode !== session.lastModeAnnounced ||
+          session.mode === "plan" ||
+          session.mode === "ask")
+          ? session.mode === "plan"
+            ? '<t3_mode mode="plan">\nYou are in READ-ONLY PLAN MODE. Only use read-only inspection tools (`read_file`, `list_files`, `glob`, `grep`, `search_web`, `fetch_url`, `search_plugins_skills`, `mcp_list`, `ask_question`) and publish your finished plan via `propose_plan`. Do NOT modify files or run mutating bash commands.\n</t3_mode>\n\n'
+            : session.mode === "ask"
+              ? '<t3_mode mode="ask">\nYou are in ASK (SUPERVISED) MODE. Use `ask_question` before destructive or major multi-file changes.\n</t3_mode>\n\n'
+              : '<t3_mode mode="auto">\nYou are in AUTO (FULL AUTONOMOUS) MODE. Execute completely end-to-end and self-repair any errors.\n</t3_mode>\n\n'
+          : "";
+      const wrappedT3Context =
+        useTools && t3ContextBlock
+          ? `<t3_turn_context>\n${t3ContextBlock}\n</t3_turn_context>\n\n`
+          : "";
+
+      let nextPromptText = `${systemHeader}${modeDirective}${wrappedT3Context}${effectiveUserPrompt}`;
       let nextImages: ReadonlyArray<string> = initialImages;
       let sentRefusalRetry = false;
       let malformedRetryCount = 0;
+      let transientTurnRetries = 0;
+      const priorCheckpoint = session.checkpoint;
+      let totalCompletedTools = priorCheckpoint?.completedToolCalls ?? 0;
+      const recentTools = priorCheckpoint?.recentTools?.slice(-8) ?? [];
+      const userGoal = effectiveUserPrompt.trim();
+      if (useTools && priorCheckpoint?.pendingPromptText) {
+        const recentNote = priorCheckpoint.recentTools?.length
+          ? ` Recent tools: ${priorCheckpoint.recentTools.join(" -> ")}.`
+          : "";
+        const goalNote = priorCheckpoint.userGoal ? `\nGoal: ${priorCheckpoint.userGoal}` : "";
+        const interruptedToolNote = priorCheckpoint.inFlightTool
+          ? `The ${priorCheckpoint.inFlightTool} call may have performed work before interruption. Check its effects before running it again.`
+          : "";
+        nextPromptText = [
+          nextPromptText,
+          "<t3_resumed_checkpoint>",
+          `Resuming after interruption at round ${priorCheckpoint.round} (${priorCheckpoint.completedToolCalls} tool calls completed; last: ${priorCheckpoint.lastToolSummary ?? "none"}).${recentNote}${goalNote}`,
+          interruptedToolNote,
+          priorCheckpoint.pendingPromptText ?? "",
+          "</t3_resumed_checkpoint>",
+        ].join("\n");
+      } else if (useTools) {
+        writePersistedCheckpoint(profileDir, session, {
+          round: 0,
+          lastUpdatedAt: new Date().toISOString(),
+          completedToolCalls: 0,
+          userGoal,
+        });
+      }
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
         if (abortController.signal.aborted) {
@@ -707,66 +1023,77 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           return;
         }
 
-        let rawBuffer = "";
-        let streamedText = "";
         let lastThought = "";
-
-        const result = await browserEngine.sendTurn({
-          prompt: nextPromptText,
-          model: target,
-          imagePaths: nextImages,
-          useTemporaryChats,
-          newConversation: !session.hasStartedConversation,
-          ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
-          signal: abortController.signal,
-          onThought: (thoughtText) => {
-            if (thoughtText && thoughtText !== lastThought) {
-              const delta = thoughtText.startsWith(lastThought)
-                ? thoughtText.slice(lastThought.length)
-                : `\n${thoughtText}`;
-              lastThought = thoughtText;
-              if (delta.trim()) {
-                emitSessionUpdate(session.id, {
-                  sessionUpdate: "agent_thought_chunk",
-                  content: { type: "text", text: delta },
-                });
+        let result;
+        try {
+          result = await browserEngine.sendTurn({
+            prompt: nextPromptText,
+            model: target,
+            imagePaths: nextImages,
+            useTemporaryChats,
+            newConversation: !session.hasStartedConversation,
+            ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
+            signal: abortController.signal,
+            onThought: (thoughtText) => {
+              if (thoughtText && thoughtText !== lastThought) {
+                const delta = computeStreamDelta(lastThought, thoughtText);
+                lastThought = thoughtText;
+                if (delta.trim()) {
+                  emitSessionUpdate(session.id, {
+                    sessionUpdate: "agent_thought_chunk",
+                    content: { type: "text", text: delta },
+                  });
+                }
               }
+            },
+          });
+        } catch (turnErr) {
+          if (turnErr instanceof ChatGptTurnCancelledError || abortController.signal.aborted) {
+            throw turnErr;
+          }
+          const msg = turnErr instanceof Error ? turnErr.message : String(turnErr);
+          const isTransient =
+            turnErr instanceof ChatGptTransientError ||
+            /did not start a response|empty response|did not finish hydrating|page closed unexpectedly|Target page, context or browser has been closed|timeout/i.test(
+              msg,
+            );
+          if (isTransient && transientTurnRetries < 3) {
+            transientTurnRetries += 1;
+            if (transientTurnRetries === 1) {
+              await browserEngine.recoverPage().catch(() => {});
+            } else {
+              await browserEngine.close().catch(() => {});
             }
-          },
-          onDelta: (delta) => {
-            if (!delta) return;
-            rawBuffer += delta;
-            // Buffer short initial refusals so an auto-retried turn never flashes a false inability message.
-            if (
-              useTools &&
-              !sentRefusalRetry &&
-              rawBuffer.length < 500 &&
-              looksLikeInabilityRefusal(rawBuffer)
-            ) {
-              return;
-            }
-            const nextSafe = extractStreamableProse(rawBuffer).replace(/^\n+/, "");
-            const chunk = computeStreamDelta(streamedText, nextSafe);
-            if (chunk.length > 0) {
-              streamedText = nextSafe;
-              emitSessionUpdate(session.id, {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: chunk },
-              });
-            }
-          },
-        });
+            round -= 1;
+            continue;
+          }
+          throw turnErr;
+        }
+        transientTurnRetries = 0;
+        if (abortController.signal.aborted) throw new ChatGptTurnCancelledError();
 
         // Mark conversation established and persist conversation URL for seamless resume across restarts.
         session.hasStartedConversation = true;
         if (useTools) {
           session.runtimePromptVersion = AGENT_RUNTIME_PROMPT_VERSION;
+          session.lastModeAnnounced = session.mode;
         }
         if (result.conversationUrl.startsWith(`${CHATGPT_ORIGIN}/c/`)) {
           session.conversationUrl = result.conversationUrl;
         }
         writePersistedSession(profileDir, session);
 
+        if (!useTools) {
+          emitSessionUpdate(session.id, {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: result.text },
+          });
+          writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
+          return;
+        }
+
+        // ACP appends message chunks permanently. Decode a completed response before
+        // publishing prose or dispatching calls from a ChatGPT code widget.
         const parsed = parseAssistantTurnOutput(result.text);
 
         if (
@@ -790,28 +1117,30 @@ export async function runChatGptWebAcpServer(): Promise<void> {
           continue;
         }
 
-        if (
-          parsed.toolCalls.length === 0 &&
-          useTools &&
-          parsed.malformedToolCallCount > 0 &&
-          malformedRetryCount < 2
-        ) {
+        if (parsed.malformedToolCallCount > 0) {
+          if (malformedRetryCount >= 2) {
+            throw new Error(
+              "ChatGPT Web returned an incomplete tool call after two attempts to repair it.",
+            );
+          }
           malformedRetryCount += 1;
           nextPromptText = [
             "<t3_system_reminder>",
-            "Your previous tool call block was malformed or truncated and could not be parsed as valid JSON.",
-            "Re-emit ONLY the intended tool call(s) as valid JSON inside fenced ```t3_tool_call ... ``` blocks now.",
+            "Your previous tool batch was malformed or truncated. No tools from that response were executed.",
+            "Re-emit the entire intended batch as valid fenced t3_tool_call blocks.",
             "</t3_system_reminder>",
           ].join("\n");
           nextImages = [];
           continue;
         }
 
-        const remainder = computeUnstreamedRemainder(streamedText, parsed.visibleText);
-        if (remainder.length > 0) {
+        if (parsed.visibleText) {
           emitSessionUpdate(session.id, {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: remainder },
+            content: {
+              type: "text",
+              text: round > 0 ? `\n\n${parsed.visibleText}` : parsed.visibleText,
+            },
           });
         }
 
@@ -823,6 +1152,7 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         }
 
         if (parsed.toolCalls.length === 0) {
+          writePersistedCheckpoint(profileDir, session, undefined);
           writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
           return;
         }
@@ -832,37 +1162,61 @@ export async function runChatGptWebAcpServer(): Promise<void> {
         // Execute tool batch sequentially to preserve deterministic ordering.
         const resultBlocks: string[] = [];
         const attachedImages: string[] = [];
+        let hasToolError = false;
+
+        const toolContinuation = () => {
+          const repairNote = hasToolError
+            ? " One or more tools returned an error. Inspect the result, fix the problem, and verify."
+            : "";
+          return `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task.${repairNote} If more tools are needed, emit fenced \`\`\`t3_tool_call blocks; otherwise provide a verified answer in Markdown.`;
+        };
 
         for (const call of parsed.toolCalls) {
           if (abortController.signal.aborted) {
             writeMessage({ id: requestId, result: { stopReason: "cancelled" } });
             return;
           }
-          if (
-            session.mode === "plan" &&
-            (call.name === "bash" ||
-              call.name === "shell" ||
-              call.name === "run_command" ||
-              call.name === "write_file" ||
-              call.name === "edit_file" ||
-              call.name === "delete_file" ||
-              call.name === "move_file")
-          ) {
+          if (session.mode === "plan" && !PLAN_TOOLS.has(call.name)) {
+            hasToolError = true;
             resultBlocks.push(
-              `<tool_result name="${call.name}" status="error">\nSession is in Read-Only Plan mode; mutating tools (${call.name}) are disabled.\n</tool_result>`,
+              `<tool_result name="${call.name}" status="error">\nSession is in Read-Only Plan mode. Use read-only tools or call propose_plan.\n</tool_result>`,
             );
             continue;
           }
+          if (session.checkpoint) {
+            writePersistedCheckpoint(profileDir, session, {
+              ...session.checkpoint,
+              lastUpdatedAt: new Date().toISOString(),
+              inFlightTool: call.name,
+            });
+          }
           const outcome = await session.executor.execute(call, abortController.signal);
+          if (abortController.signal.aborted && !outcome.ok) {
+            throw new ChatGptTurnCancelledError();
+          }
+          if (!outcome.ok) hasToolError = true;
+          recentTools.push(`${outcome.name}:${outcome.ok ? "ok" : "err"}`);
+          if (recentTools.length > 8) recentTools.shift();
           resultBlocks.push(
             `<tool_result name="${outcome.name}" status="${outcome.ok ? "ok" : "error"}">\n${outcome.outputText}\n</tool_result>`,
           );
           if (outcome.imagePathsToAttach) {
             attachedImages.push(...outcome.imagePathsToAttach);
           }
+          totalCompletedTools += 1;
+          writePersistedCheckpoint(profileDir, session, {
+            round: round + 1,
+            lastUpdatedAt: new Date().toISOString(),
+            completedToolCalls: totalCompletedTools,
+            lastToolSummary: outcome.name,
+            recentTools: [...recentTools],
+            userGoal,
+            pendingPromptText: toolContinuation(),
+            ...(session.conversationUrl ? { conversationUrl: session.conversationUrl } : {}),
+          });
         }
 
-        nextPromptText = `<t3_tool_results>\n${resultBlocks.join("\n\n")}\n</t3_tool_results>\nContinue the task. If more tools are needed, emit fenced \`\`\`t3_tool_call blocks; otherwise provide a thorough, verified answer using clean GitHub-Flavored Markdown only (no <card>, <box>, <row>, <icon>, <text>, <caption>, or <escape> tags).`;
+        nextPromptText = toolContinuation();
         nextImages = attachedImages;
       }
 
@@ -973,44 +1327,6 @@ export async function runChatGptWebAcpServer(): Promise<void> {
   }
 
   await cleanup();
-}
-
-function computeUnstreamedRemainder(streamedText: string, finalVisible: string): string {
-  const direct = computeStreamDelta(streamedText, finalVisible);
-  if (direct.length > 0 || finalVisible.length <= streamedText.length + 32) {
-    return direct;
-  }
-  const stripMd = (s: string) => s.replace(/[#*`|>_\-\s]+/g, "");
-  const normStreamed = stripMd(streamedText);
-  if (normStreamed.length < 10) {
-    return `\n\n${finalVisible}`;
-  }
-  const normChars: Array<{ readonly ch: string; readonly idx: number }> = [];
-  for (let i = 0; i < finalVisible.length; i += 1) {
-    const ch = finalVisible[i]!;
-    if (!/[#*`|>_\-\s]/.test(ch)) {
-      normChars.push({ ch, idx: i });
-    }
-  }
-  const normFinal = normChars.map((x) => x.ch).join("");
-  for (const tailLen of [40, 16, 10]) {
-    if (normStreamed.length < tailLen) continue;
-    const tail = normStreamed.slice(-tailLen);
-    const matchPos = normFinal.lastIndexOf(tail);
-    if (matchPos !== -1) {
-      const afterCharIdx = matchPos + tail.length;
-      return afterCharIdx < normChars.length
-        ? finalVisible.slice(normChars[afterCharIdx]!.idx)
-        : "";
-    }
-  }
-  // If substantial prefix of finalVisible was already streamed under slightly different markdown,
-  // avoid duplicating the entire message.
-  const headSlice = normStreamed.slice(0, Math.min(36, normStreamed.length));
-  if (headSlice.length >= 12 && normFinal.includes(headSlice)) {
-    return "";
-  }
-  return `\n\n${finalVisible}`;
 }
 
 function extractPromptBlocks(

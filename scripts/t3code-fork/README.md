@@ -12,6 +12,10 @@ Personal fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) maint
 6. **Built-in Google Colab CLI Plugin, Skill & App-Level MCP Server (`colab-cli`)** — Automatically provisions the local `colab-cli` plugin, `colab-operator` skill, and zero-dependency `app:colab-cli` stdio MCP server across all T3 Code providers (`PluginHttp` / `PluginService` bootstrap).
 7. **Built-in Google Flow Director Plugin, Skill & App-Level MCP Server (`google-flow`)** — Automatically provisions the local `google-flow` plugin, `google-flow-director` skill, `gflow_acp.py` ACP bridge, and `app:google-flow` stdio MCP server with multi-account credit rotation, Nano Banana 3 + Gemini Omni 1.2 Flash generation, ffmpeg contact-sheet visual QA, and local video editing.
 
+## Shared slash commands
+
+Portable Markdown and TOML prompt commands are imported with their resources into `~/.t3/commands`. Every provider receives the same shared `/t3:<namespace>:<command>` entries, in addition to its own native commands. T3 expands shared commands before sending the prompt to the selected provider; provider-specific tools and hooks still require their original capabilities. The importer runs during custom builds and can be rerun with `python3 scripts/t3code-fork/import-commands.py`.
+
 ## Commands
 
 - **Check for upstream updates:**

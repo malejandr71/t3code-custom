@@ -1,3 +1,4 @@
+import { withSharedCommands } from "../plugins/SharedCommands.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -267,7 +268,8 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     provider.driver === ProviderDriverKind.make("zcode") ||
     provider.driver === ProviderDriverKind.make("chatgptWeb") ||
     provider.driver === ProviderDriverKind.make("googleGemini") ||
-    provider.driver === ProviderDriverKind.make("googleFlow")
+    provider.driver === ProviderDriverKind.make("googleFlow") ||
+    provider.driver === ProviderDriverKind.make("nvidiaBuild")
   ) {
     // Only completed ACP discovery provides nativeSessions and inventory; placeholder probes cannot establish auth for agents without sign-in.
     return !(
@@ -1018,6 +1020,7 @@ export const layer = Layer.effect(
             instance.driverKind === "chatgptWeb" ||
             instance.driverKind === "googleGemini" ||
             instance.driverKind === "googleFlow" ||
+            instance.driverKind === "nvidiaBuild" ||
             !(yield* isCurrentInstance(instance))
           )
             return false;
@@ -1695,12 +1698,24 @@ export const layer = Layer.effect(
       if (instance) yield* refreshOneUsage(instance, fresh);
     });
 
+    const includeSharedCommands = (providers: ReadonlyArray<ServerProvider>) =>
+      withSharedCommands(config.baseDir, providers).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
+
     return {
-      getProviders: Ref.get(providersRef),
+      getProviders: Ref.get(providersRef).pipe(Effect.flatMap(includeSharedCommands)),
       refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refresh(provider).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(includeSharedCommands),
+        ),
       refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refreshInstance(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(includeSharedCommands),
+        ),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
         reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
@@ -1709,7 +1724,10 @@ export const layer = Layer.effect(
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
         applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refreshWorkspaceSnapshot(input).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(includeSharedCommands),
+        ),
       prepareUpdate,
       refreshAfterUpdate,
       preloadAdapter: (instanceId) => preloadAdapter(instanceId).pipe(Effect.asVoid),
@@ -1727,7 +1745,7 @@ export const layer = Layer.effect(
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
       get streamChanges() {
-        return Stream.fromPubSub(changesPubSub);
+        return Stream.fromPubSub(changesPubSub).pipe(Stream.mapEffect(includeSharedCommands));
       },
     } satisfies ProviderRegistry["Service"];
   }),

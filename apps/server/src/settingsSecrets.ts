@@ -5,8 +5,10 @@ import {
   CloudSpeechCredentials,
   CodexSettings,
   EasDeviceHostConfig,
+  NvidiaBuildSettings,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
+  ProviderDriverKind,
   type ServerSettings,
   type SettingsSecretValue,
   SimlockDeviceHostConfig,
@@ -40,6 +42,7 @@ export const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 const providerSecretFields = new Map([
   ["codex", secretSettingsFields(CodexSettings)],
   ["chatgptWeb", secretSettingsFields(ChatGptWebSettings)],
+  ["nvidiaBuild", secretSettingsFields(NvidiaBuildSettings)],
   ["claudeAgent", secretSettingsFields(ClaudeSettings)],
   ["antigravity", secretSettingsFields(AntigravitySettings)],
   ...[
@@ -317,6 +320,7 @@ const destination = (url: unknown) => {
 const providerSecretDestinations = new Map<string, readonly [secret: string, url: string]>([
   [openCodeClient.driverKind, ["serverPassword", "serverUrl"]],
   [openCode2Client.driverKind, ["serverPassword", "serverUrl"]],
+  [ProviderDriverKind.make("nvidiaBuild"), ["apiKey", "baseUrl"]],
 ]);
 
 /**
