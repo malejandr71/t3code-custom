@@ -93,6 +93,27 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
+// Gemini Web instances sign in with the account's Google session; the server reads the local
+// gateway key from the account, so the API-key and Google Cloud fields do not apply.
+const GEMINI_WEB_HIDDEN_FIELDS: ReadonlySet<string> = new Set([
+  "authMethod",
+  "apiKey",
+  "gcpProject",
+  "gcpLocation",
+]);
+
+function isGeminiWebInstance(instance: ProviderInstanceConfig): boolean {
+  return (
+    instance.driver === "antigravity" &&
+    (instance.environment ?? []).some(
+      (variable) =>
+        variable.name === "AGX_HOME" &&
+        typeof variable.value === "string" &&
+        variable.value.trim().length > 0,
+    )
+  );
+}
+
 function ProviderStatusDiagnostic({
   detail,
   children,
@@ -1415,6 +1436,7 @@ export function ProviderInstanceCard({
       onChange={updateConfig}
       managed={instanceLocks && { keys: instanceLocks.configKeys, reason: instanceLocks.reason }}
       environmentId={environmentId}
+      hiddenFields={isGeminiWebInstance(instance) ? GEMINI_WEB_HIDDEN_FIELDS : undefined}
     />
   ) : (
     <SettingsRow

@@ -582,6 +582,8 @@ interface ProviderSettingsFormProps {
   readonly managed?: { readonly keys: ReadonlySet<string>; readonly reason: string } | undefined;
   /** Where the secret providers offered for `SettingsSecretValue` fields are configured. */
   readonly environmentId?: EnvironmentId | undefined;
+  /** Config keys this instance does not use, left out of the form. */
+  readonly hiddenFields?: ReadonlySet<string> | undefined;
 }
 
 function SecretSettingsControl({
@@ -990,9 +992,12 @@ export function ProviderSettingsForm({
   onChange,
   managed,
   environmentId,
+  hiddenFields,
 }: ProviderSettingsFormProps) {
   const resolve = useMessages();
-  const fields = deriveProviderSettingsFields(definition, value ?? {}, resolve);
+  const fields = deriveProviderSettingsFields(definition, value ?? {}, resolve).filter(
+    (field) => !hiddenFields?.has(field.key),
+  );
   const isLocalAcp =
     definition.driverKind === "acpRegistry" &&
     readProviderConfigString(value, "source") === "local";
