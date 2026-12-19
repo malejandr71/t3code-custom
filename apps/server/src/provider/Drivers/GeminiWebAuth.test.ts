@@ -43,7 +43,6 @@ describe("makeGeminiWebAuth", () => {
         command: "sh",
         args: [file],
         environment: { PATH: HOST_PATH, CALLS: log },
-        isSignedIn: Effect.succeed(false),
         onSignedIn: Effect.sync(() => {
           signedIn += 1;
         }),
@@ -53,7 +52,7 @@ describe("makeGeminiWebAuth", () => {
       NodeAssert.equal(started.phase, "waiting");
       NodeAssert.deepEqual(
         started.methods?.map((method) => method.name),
-        ["Sign in with Google"],
+        ["Sign in with Google", "Use another Google account"],
       );
       const done = yield* settled(controller);
       NodeAssert.equal(done?.phase, "succeeded");
@@ -63,26 +62,27 @@ describe("makeGeminiWebAuth", () => {
     }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   );
 
-  it.effect("picks another account when signing in again, and reports the helper's error", () =>
-    Effect.gen(function* () {
-      const { file, log } = yield* helper(
-        'echo "$@" >> "$CALLS"\necho "Browser window was closed before signing in." >&2\nexit 1\n',
-      );
-      const controller = yield* makeGeminiWebAuth({
-        instanceId: ProviderInstanceId.make("gemini_web_test"),
-        command: "sh",
-        args: [file],
-        environment: { PATH: HOST_PATH, CALLS: log },
-        isSignedIn: Effect.succeed(true),
-        onSignedIn: Effect.void,
-        onSignedOut: Effect.void,
-      });
-      yield* controller.start("owner");
-      const done = yield* settled(controller);
-      NodeAssert.equal(done?.phase, "failed");
-      NodeAssert.equal(done?.message, "Browser window was closed before signing in.");
-      const fs = yield* FileSystem.FileSystem;
-      NodeAssert.equal((yield* fs.readFileString(log)).trim(), "--sign-in --fresh");
-    }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+  it.effect(
+    "starts from an empty profile for another account, and reports the helper's error",
+    () =>
+      Effect.gen(function* () {
+        const { file, log } = yield* helper(
+          'echo "$@" >> "$CALLS"\necho "Browser window was closed before signing in." >&2\nexit 1\n',
+        );
+        const controller = yield* makeGeminiWebAuth({
+          instanceId: ProviderInstanceId.make("gemini_web_test"),
+          command: "sh",
+          args: [file],
+          environment: { PATH: HOST_PATH, CALLS: log },
+          onSignedIn: Effect.void,
+          onSignedOut: Effect.void,
+        });
+        yield* controller.start("owner", Effect.void, "gemini-web-other-account");
+        const done = yield* settled(controller);
+        NodeAssert.equal(done?.phase, "failed");
+        NodeAssert.equal(done?.message, "Browser window was closed before signing in.");
+        const fs = yield* FileSystem.FileSystem;
+        NodeAssert.equal((yield* fs.readFileString(log)).trim(), "--sign-in --fresh");
+      }).pipe(Effect.scoped, Effect.provide(TestLayer)),
   );
 });

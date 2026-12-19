@@ -17,13 +17,20 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type { ProviderAuthController } from "../ProviderAuthService.ts";
 
 export const GEMINI_WEB_SIGN_IN_METHOD = "gemini-web";
+export const GEMINI_WEB_OTHER_ACCOUNT_METHOD = "gemini-web-other-account";
 
 const SIGN_IN_METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {
     id: GEMINI_WEB_SIGN_IN_METHOD,
     name: "Sign in with Google",
     description:
-      "Opens a browser window for this account's Google sign-in and imports its Gemini Web session.",
+      "Opens this account's browser window and imports its Gemini Web session. Also use it when Google asks to verify the network (\"I'm not a robot\").",
+    type: "agent",
+  },
+  {
+    id: GEMINI_WEB_OTHER_ACCOUNT_METHOD,
+    name: "Use another Google account",
+    description: "Clears this account's saved browser profile and opens a fresh Google sign-in.",
     type: "agent",
   },
 ];
@@ -34,7 +41,6 @@ export interface GeminiWebAuthOptions {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
-  readonly isSignedIn: Effect.Effect<boolean>;
   readonly onSignedIn: Effect.Effect<void>;
   readonly onSignedOut: Effect.Effect<void>;
 }
@@ -134,7 +140,7 @@ export const makeGeminiWebAuth = Effect.fn("makeGeminiWebAuth")(function* (
     );
 
   const controller: ProviderAuthController = {
-    start: (_ownerSessionId, _stopSessions, _methodId) =>
+    start: (_ownerSessionId, _stopSessions, methodId) =>
       lock.withPermits(1)(
         Effect.gen(function* () {
           if (running !== undefined) {
@@ -143,8 +149,9 @@ export const makeGeminiWebAuth = Effect.fn("makeGeminiWebAuth")(function* (
           const flowId = yield* random
             .uuidV4()
             .pipe(Effect.mapError(() => setupError("start", "Could not start Google sign-in.")));
-          // Signing in again from a signed-in account means picking another Google account.
-          const fresh = yield* options.isSignedIn;
+          // The saved profile keeps the account and Google's network verification; only an
+          // explicit account change starts from an empty profile.
+          const fresh = methodId === GEMINI_WEB_OTHER_ACCOUNT_METHOD;
           const waiting: ProviderAuthState = {
             ...idle,
             phase: "waiting",
