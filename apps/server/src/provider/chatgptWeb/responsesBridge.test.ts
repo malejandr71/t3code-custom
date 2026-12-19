@@ -15,6 +15,8 @@ import {
   renderToolCatalog,
   resolveToolCall,
   toolCallItem,
+  classifyFailure,
+  isInputTooLarge,
 } from "./responsesBridge.ts";
 
 const imageDir = NodePath.join(NodeOS.tmpdir(), "t3-bridge-test-images");
@@ -214,5 +216,24 @@ describe("buildCodexModelCatalog", () => {
       NodeAssert.notEqual(model.tool_mode, "code_mode_only");
       NodeAssert.ok(model.base_instructions || model.model_messages);
     }
+  });
+});
+
+describe("classifyFailure", () => {
+  it("does not report an oversized message as a usage limit", () => {
+    const message = "Message exceeded ChatGPT Web input size limit (HTTP 413).";
+    NodeAssert.equal(classifyFailure(new Error(message)).code, "context_length_exceeded");
+    NodeAssert.equal(isInputTooLarge(message), true);
+  });
+
+  it("still reports real rate limits", () => {
+    NodeAssert.equal(
+      classifyFailure(new Error("You've reached your usage limit for GPT-6.2 Sol.")).code,
+      "rate_limit_exceeded",
+    );
+    NodeAssert.equal(
+      classifyFailure(new Error("ChatGPT Web returned an empty response.")).code,
+      "chatgpt_web_error",
+    );
   });
 });
