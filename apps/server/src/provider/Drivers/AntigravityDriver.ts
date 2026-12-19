@@ -107,6 +107,7 @@ import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvi
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
+import { applyGeminiWebAccount, readGeminiWebAccount } from "./GeminiWebModels.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -571,7 +572,22 @@ export const AntigravityDriver: ProviderDriver<
       }
       return antigravityManagedMaintenanceCapabilities(state, updateManagedRuntime);
     });
-    const classifyModels = (draft: ServerProviderDraft) =>
+    // Gemini Web instances (API-key auth against an AGX gateway) show the account's Web models.
+    const geminiWebHome =
+      auth.authMethod === "gemini-api-key"
+        ? processEnvironment.AGX_HOME?.trim() || undefined
+        : undefined;
+    const withGeminiWebAccount = (draft: ServerProviderDraft) =>
+      geminiWebHome === undefined
+        ? Effect.succeed(draft)
+        : readGeminiWebAccount(geminiWebHome).pipe(
+            Effect.map((account) => applyGeminiWebAccount(draft, account)),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+    const classifyModels = (rawDraft: ServerProviderDraft) =>
+      withGeminiWebAccount(rawDraft).pipe(Effect.flatMap((draft) => classifyDraftModels(draft)));
+    const classifyDraftModels = (draft: ServerProviderDraft) =>
       Effect.all([
         currentCatalog,
         managedRuntimeState,
