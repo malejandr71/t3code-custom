@@ -12,6 +12,15 @@ Personal fork of [`pingdotgg/t3code`](https://github.com/pingdotgg/t3code) maint
 6. **Built-in Google Colab CLI Plugin, Skill & App-Level MCP Server (`colab-cli`)** — Automatically provisions the local `colab-cli` plugin, `colab-operator` skill, and zero-dependency `app:colab-cli` stdio MCP server across all T3 Code providers (`PluginHttp` / `PluginService` bootstrap).
 7. **Built-in Google Flow Director Plugin, Skill & App-Level MCP Server (`google-flow`)** — Automatically provisions the local `google-flow` plugin, `google-flow-director` skill, `gflow_acp.py` ACP bridge, and `app:google-flow` stdio MCP server with multi-account credit rotation, Nano Banana 3 + Gemini Omni 1.2 Flash generation, ffmpeg contact-sheet visual QA, and local video editing.
 
+## ChatGPT Web inside real Codex, Gemini Web inside real Antigravity
+
+Both web providers run inside the vendor's own agent harness, so every tool, skill, MCP server, plugin, subagent and approval works exactly as in Codex or Antigravity. Only the model calls go to the web session.
+
+- **ChatGPT Web**: T3 instance `chatgpt_web_codex` (driver `codex`, setup `existing`, binary `~/.t3/chatgpt-web/bin/codex-chatgpt-web`). The launcher [`chatgpt-web/codex-chatgpt-web`](chatgpt-web/codex-chatgpt-web) starts the local Responses bridge (`apps/server/src/provider/chatgptWeb/bridgeMain.ts`, port 18790) and runs the managed Codex CLI with `model_provider=chatgpt_web` and the Web model catalog, passed as `-c` overrides so `~/.codex/config.toml` is untouched. Requests go to your ChatGPT plan through the signed-in browser profile, never to the Codex API, so they use no Codex quota.
+  - `codex-chatgpt-web --signin` signs in; `--bridge-status` / `--bridge-start` / `--bridge-stop` manage the bridge; logs are in `~/.t3/chatgpt-web/bridge.log`; `CHATGPT_WEB_BRIDGE_DEBUG=1` saves the last request and prompt.
+- **Gemini Web**: T3 instances `gemini_web_<account>` (driver `antigravity`, sign-in method _Gemini API key_ set to the account's AGX gateway key, environment `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<slot port>`). The real `agy acp` runs and its model calls go to the AGX gateway (`agx-gateway@<slot>.service`). [`agx/agx-model-tier-fallback.patch`](agx/agx-model-tier-fallback.patch) maps Antigravity's API-key model names onto the account's Gemini Web tiers. After adding an instance, press **Connect** once in Settings to load its models.
+- `google.com/sorry` / HTTP 429 `google_verification_required` means Google is blocking your network's IP for every account; it clears with time or another IP and is not fixable in code.
+
 ## Shared slash commands
 
 Portable Markdown and TOML prompt commands are imported with their resources into `~/.t3/commands`. Every provider receives the same shared `/t3:<namespace>:<command>` entries, in addition to its own native commands. T3 expands shared commands before sending the prompt to the selected provider; provider-specific tools and hooks still require their original capabilities. The importer runs during custom builds and can be rerun with `python3 scripts/t3code-fork/import-commands.py`.

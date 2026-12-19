@@ -24,14 +24,36 @@ export const CHATGPT_ORIGIN =
 const CHATGPT_HOME_URL = `${CHATGPT_ORIGIN}/`;
 const DEFAULT_IDLE_CLOSE_MS = 5 * 60 * 1_000;
 
+// Editable code widgets (CodeMirror) inside assistant replies also match the generic editor
+// selectors and come first in DOM order, so typing would land in the previous answer's code block.
+// Never match inside a reply. ChatGPT also renamed the composer form attribute, so match both.
+const OUTSIDE_CONVERSATION_TURN = [
+  ":not(.cm-content)",
+  ":not([data-message-author-role] *)",
+  ":not(article *)",
+  ':not([data-testid^="conversation-turn"] *)',
+  ":not([data-dil-response] *)",
+  ":not([data-code-block] *)",
+  ":not([data-client-defined-widget] *)",
+].join("");
+const COMPOSER_FORM = [
+  "form[data-chatgpt-composer]",
+  "form[data-composer-placement]",
+  "form[data-thread-find-composer]",
+];
 const COMPOSER_SELECTOR = [
-  'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"][role="textbox"]',
+  ...COMPOSER_FORM.map(
+    (form) => `${form} [data-composer-markdown][contenteditable="true"][role="textbox"]`,
+  ),
+  '[data-composer-input] [contenteditable="true"][role="textbox"]',
   '[data-testid="prompt-textarea"]',
   "#prompt-textarea",
-  'form[data-chatgpt-composer] [contenteditable="true"]',
+  ...COMPOSER_FORM.map((form) => `${form} [contenteditable="true"]`),
   '[contenteditable="true"][data-lexical-editor="true"]',
   '[contenteditable="true"][role="textbox"]',
-].join(", ");
+]
+  .map((selector) => `${selector}${OUTSIDE_CONVERSATION_TURN}`)
+  .join(", ");
 
 const EFFORT_CONTROL_SELECTOR = [
   'button[aria-haspopup="menu"][data-tone="neutral"]',
@@ -53,12 +75,15 @@ const PRIMARY_STOP_ICON_PATH =
   "M4.5 5.75C4.5 5.05964 5.05964 4.5 5.75 4.5H14.25C14.9404 4.5 15.5 5.05964 15.5 5.75V14.25C15.5 14.9404 14.9404 15.5 14.25 15.5H5.75C5.05964 15.5 4.5 14.9404 4.5 14.25V5.75Z";
 const STOP_BUTTON_SELECTOR = [
   'button[data-testid="stop-button"]',
-  `form[data-chatgpt-composer] button[type="button"].size-token-button-composer:has(svg.icon-primary-action > path[d="${PRIMARY_STOP_ICON_PATH}"])`,
+  ...COMPOSER_FORM.map(
+    (form) =>
+      `${form} button[type="button"].size-token-button-composer:has(svg.icon-primary-action > path[d="${PRIMARY_STOP_ICON_PATH}"])`,
+  ),
   'button[aria-label*="Stop generating" i]',
   'button[aria-label*="Stop streaming" i]',
 ].join(", ");
 const SEND_BUTTON_SELECTOR = [
-  'form[data-chatgpt-composer] button[type="submit"]',
+  ...COMPOSER_FORM.map((form) => `${form} button[type="submit"]`),
   'button[type="submit"][data-testid="send-button"]',
   'button[data-testid="send-button"]',
   'button[aria-label*="Send prompt" i]',
