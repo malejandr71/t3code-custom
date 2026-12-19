@@ -1,0 +1,26 @@
+--- a/src/vertex_gateway.py	2026-12-19 08:09:38.220988378 +0200
++++ b/src/vertex_gateway.py	2026-12-19 08:09:38.221907687 +0200
+@@ -539,6 +539,23 @@
+         except ValueError:
+             continue
+ 
++    # 3. Gemini API model names this account does not have (e.g. Antigravity's API-key defaults
++    #    such as gemini-3.1-pro-preview) map to the account's matching tier instead of failing.
++    if low.startswith("gemini-"):
++        if "lite" in low:
++            tier_alias = "gemini-2.5-flash-lite"
++        elif "flash" in low or "hydrogen" in low or "helium" in low:
++            tier_alias = "gemini-2.5-flash"
++        elif "carbon" in low or "ultra" in low or "deep" in low:
++            tier_alias = "gemini-4-carbon"
++        else:
++            tier_alias = "gemini-2.5-pro"
++        if tier_alias != low:
++            try:
++                return resolve_vertex_model(tier_alias, state, default_model)
++            except VertexApiError:
++                pass
++
+     catalog = build_vertex_model_catalog(state)
+     avail_slugs = [item["baseModelId"] for item in catalog[:10]]
+     raise VertexApiError(
