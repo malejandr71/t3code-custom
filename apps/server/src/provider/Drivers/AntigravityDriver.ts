@@ -21,6 +21,7 @@ import {
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
   NodeRuntimeUnavailableError,
   nodeRuntimeUnavailableMessage,
@@ -107,7 +108,13 @@ import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvi
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
-import { applyGeminiWebAccount, readGeminiWebAccount } from "./GeminiWebModels.ts";
+import { makeGeminiWebAuth } from "./GeminiWebAuth.ts";
+import {
+  applyGeminiWebAccount,
+  GEMINI_WEB_AUTH_TYPE,
+  readGeminiWebAccount,
+  readGeminiWebGateway,
+} from "./GeminiWebModels.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
 const decodeSettings = Schema.decodeSync(AntigravitySettings);
@@ -377,6 +384,26 @@ export type AntigravityDriverEnv =
   | Path.Path
   | ProviderEventLoggers.ProviderEventLoggers;
 
+/** What AGX's sign-in helper needs to find the account, its gateway and its browser profile. */
+function geminiWebHelperEnvironment(
+  environment: NodeJS.ProcessEnv,
+  agxHome: string,
+  instanceId: string,
+  displayName: string | undefined,
+): NodeJS.ProcessEnv {
+  const folder = agxHome.replace(/\/+$/, "").split("/").at(-1) ?? "";
+  const account = folder.startsWith("agx-google-") ? folder.slice("agx-google-".length) : folder;
+  const port = /:(\d+)\/?$/.exec(environment.GOOGLE_GEMINI_BASE_URL?.trim() ?? "")?.[1];
+  return {
+    ...environment,
+    AGX_HOME: agxHome,
+    ...(port ? { AGX_GATEWAY_PORT: port } : {}),
+    AGX_INSTANCE_ID: account || instanceId,
+    AGX_LABEL: displayName?.trim() || instanceId,
+    ...(/^\d+$/.test(account) ? { AGX_GOOGLE_SLOT: account } : {}),
+  };
+}
+
 export const AntigravityDriver: ProviderDriver<
   AntigravitySettings,
   AntigravityDriverEnv,
@@ -410,16 +437,50 @@ export const AntigravityDriver: ProviderDriver<
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
-    const auth: AntigravityAuthConfig = {
-      authMethod: settings.authMethod,
-      // The instance registry has already read a referenced key from its secret provider.
-      apiKey: settingsSecretLiteral(settings.apiKey),
-      gcpProject: settings.gcpProject,
-      gcpLocation: settings.gcpLocation,
-    };
+    // A Gemini Web instance (AGX_HOME names an AGX account) sends its model calls to that
+    // account's local gateway, which signs in to gemini.google.com with the account's browser
+    // session. Its only credential is the gateway's local key, read from the account.
+    const configuredAgxHome = environment?.find((entry) => entry.name === "AGX_HOME")?.value.trim();
+    const geminiWebHome = configuredAgxHome
+      ? expandHomePath(configuredAgxHome, yield* HostProcess.HomeDirectory)
+      : undefined;
+    const geminiWebGateway =
+      geminiWebHome === undefined
+        ? undefined
+        : yield* readGeminiWebGateway(geminiWebHome).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          );
+    const auth: AntigravityAuthConfig =
+      geminiWebHome === undefined
+        ? {
+            authMethod: settings.authMethod,
+            // The instance registry has already read a referenced key from its secret provider.
+            apiKey: settingsSecretLiteral(settings.apiKey),
+            gcpProject: settings.gcpProject,
+            gcpLocation: settings.gcpLocation,
+          }
+        : {
+            authMethod: "gemini-api-key",
+            apiKey: geminiWebGateway?.apiKey ?? settingsSecretLiteral(settings.apiKey),
+            gcpProject: "",
+            gcpLocation: "",
+          };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
+    const geminiWebEnvironment =
+      geminiWebHome !== undefined &&
+      geminiWebGateway?.port !== undefined &&
+      !environment?.some((entry) => entry.name === "GOOGLE_GEMINI_BASE_URL")
+        ? [
+            {
+              name: "GOOGLE_GEMINI_BASE_URL",
+              value: `http://127.0.0.1:${geminiWebGateway.port}`,
+              sensitive: false,
+            },
+          ]
+        : [];
     const processEnvironment = yield* withVendorCliInstallPath(
-      yield* mergeProviderInstanceEnvironment(environment),
+      yield* mergeProviderInstanceEnvironment([...(environment ?? []), ...geminiWebEnvironment]),
     );
     const hostPlatform = yield* HostProcess.Platform;
     const userHome = resolveAntigravityUserHome(
@@ -468,7 +529,7 @@ export const AntigravityDriver: ProviderDriver<
     const rememberedMetadata =
       cachedStatus?.instanceId === instanceId &&
       cachedStatus.driver === DRIVER &&
-      cachedStatus.auth.type === auth.authMethod
+      cachedStatus.auth.type === (geminiWebHome ? GEMINI_WEB_AUTH_TYPE : auth.authMethod)
         ? { version: cachedStatus.version, slashCommands: cachedStatus.slashCommands }
         : undefined;
     for (const directory of [
@@ -561,11 +622,7 @@ export const AntigravityDriver: ProviderDriver<
       }
       return antigravityManagedMaintenanceCapabilities(state, updateManagedRuntime);
     });
-    // Gemini Web instances (API-key auth against an AGX gateway) show the account's Web models.
-    const geminiWebHome =
-      auth.authMethod === "gemini-api-key"
-        ? processEnvironment.AGX_HOME?.trim() || undefined
-        : undefined;
+    // Gemini Web instances show the account's Web models and its Gemini Web sign-in.
     const withGeminiWebAccount = (draft: ServerProviderDraft) =>
       geminiWebHome === undefined
         ? Effect.succeed(draft)
@@ -982,6 +1039,37 @@ export const AntigravityDriver: ProviderDriver<
       yield* runtime.drainEvents;
     }, Effect.scoped);
 
+    const geminiWebAuth =
+      geminiWebHome === undefined
+        ? undefined
+        : yield* makeGeminiWebAuth({
+            instanceId,
+            command: "python3",
+            args: [
+              expandHomePath(
+                processEnvironment.AGX_ACP_SCRIPT?.trim() ||
+                  "~/.local/opt/agx/google-provider/agx_acp.py",
+                yield* HostProcess.HomeDirectory,
+              ),
+            ],
+            environment: geminiWebHelperEnvironment(
+              processEnvironment,
+              geminiWebHome,
+              instanceId,
+              displayName,
+            ),
+            isSignedIn: readGeminiWebAccount(geminiWebHome).pipe(
+              Effect.map((account) => account.loggedIn),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            ),
+            onSignedIn: Effect.suspend(() => provider.onSignedIn),
+            onSignedOut: Effect.suspend(() => provider.onSignedOut),
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(SecureRandom.SecureRandom, random),
+          );
+
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
       instanceId,
       makeRuntime: makeDisposableRuntime,
@@ -1370,7 +1458,7 @@ export const AntigravityDriver: ProviderDriver<
             ),
       orchestrationAdapter,
       textGeneration,
-      auth: authFlow.controller,
+      auth: geminiWebAuth ?? authFlow.controller,
       invalidateCaches: installation.invalidateUpdateCheck,
       refreshModels,
     } satisfies ProviderInstance;
