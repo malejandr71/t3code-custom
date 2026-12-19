@@ -1069,11 +1069,6 @@ export const AntigravityDriver: ProviderDriver<
               instanceId,
               displayName,
             ),
-            isSignedIn: readGeminiWebAccount(geminiWebHome).pipe(
-              Effect.map((account) => account.loggedIn),
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-            ),
             onSignedIn: Effect.suspend(() => provider.onSignedIn),
             onSignedOut: Effect.suspend(() => provider.onSignedOut),
           }).pipe(
