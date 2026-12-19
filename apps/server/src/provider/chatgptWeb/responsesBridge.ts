@@ -660,7 +660,7 @@ class SseWriter {
   }
 }
 
-function classifyFailure(error: unknown): { code: string; message: string } {
+export function classifyFailure(error: unknown): { code: string; message: string } {
   const message = error instanceof Error ? error.message : String(error);
   if (error instanceof ChatGptAuthRequiredError) {
     return {
@@ -668,8 +668,26 @@ function classifyFailure(error: unknown): { code: string; message: string } {
       message: `ChatGPT Web is signed out. Run \`codex-chatgpt-web --signin\` (or sign in from T3 Code) and try again. ${message}`,
     };
   }
-  if (/limit|too many|rate/i.test(message)) return { code: "rate_limit_exceeded", message };
+  // An oversized message is not a usage limit; reporting it as one makes Codex show
+  // "Usage limit reached" and wait for a reset that never comes.
+  if (isInputTooLarge(message)) {
+    return {
+      code: "context_length_exceeded",
+      message: `The conversation is too long for one ChatGPT Web message, even after shortening it. Compact the thread (/compact) or start a new one. ${message}`,
+    };
+  }
+  if (
+    /rate.?limit|too many requests|usage limit|reached (?:your|the) (?:\w+ )?limit|HTTP 429/i.test(
+      message,
+    )
+  ) {
+    return { code: "rate_limit_exceeded", message };
+  }
   return { code: "chatgpt_web_error", message };
+}
+
+export function isInputTooLarge(message: string): boolean {
+  return /input size limit|HTTP 413|message (?:is )?too long/i.test(message);
 }
 
 function estimateTokens(chars: number): number {
@@ -772,6 +790,7 @@ export async function startResponsesBridge(
     let repairs = 0;
     let schemaLookups = 0;
     let transientRetries = 0;
+    let sizeReductions = 0;
 
     for (;;) {
       if (signal.aborted) throw new ChatGptTurnCancelledError();
@@ -852,6 +871,17 @@ export async function startResponsesBridge(
           /did not start a response|empty response|did not finish hydrating|page closed unexpectedly|has been closed|timeout/i.test(
             message,
           );
+        // ChatGPT Web refuses messages over its input size (HTTP 413). Shorten the middle of the
+        // prompt (older transcript), keeping the instructions at the start and the newest items.
+        if (isInputTooLarge(message) && sizeReductions < 3 && !messageItemId) {
+          sizeReductions += 1;
+          const target = Math.max(20_000, Math.floor(promptText.length * 0.6));
+          log(
+            `[bridge] message too large for ChatGPT Web (${promptText.length}ch); retrying at ${target}ch`,
+          );
+          promptText = truncateMiddle(promptText, target);
+          continue;
+        }
         if (transient && transientRetries < 2 && !messageItemId) {
           transientRetries += 1;
           log(`[bridge] transient failure (${message}); retry ${transientRetries}`);
