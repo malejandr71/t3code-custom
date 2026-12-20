@@ -1,19 +1,13 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off - shared server-side app-level MCP store
-import { execFileSync } from "node:child_process";
-import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Shared server-side app-level MCP store read synchronously by provider adapters.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
 export type T3AppMcpTransport = "http" | "sse" | "stdio";
 
-export type T3AppMcpAuthType =
-  | "none"
-  | "bearer"
-  | "api-key"
-  | "env-bearer"
-  | "headers"
-  | "oauth";
+export type T3AppMcpAuthType = "none" | "bearer" | "api-key" | "env-bearer" | "headers" | "oauth";
 
 export type T3AppMcpOrigin =
   | "t3-custom"
@@ -83,7 +77,7 @@ const RESERVED_MCP_NAMES = new Set([
 ]);
 
 export function getRealHomeDir(): string {
-  return process.env.T3CODE_REAL_HOME || os.homedir();
+  return process.env.T3CODE_REAL_HOME || NodeOS.homedir();
 }
 
 export function resolveDefaultT3BaseDir(baseDir?: string): string {
@@ -91,11 +85,11 @@ export function resolveDefaultT3BaseDir(baseDir?: string): string {
   if (process.env.T3CODE_HOME && process.env.T3CODE_HOME.trim().length > 0) {
     return process.env.T3CODE_HOME.trim();
   }
-  return path.join(getRealHomeDir(), ".t3");
+  return NodePath.join(getRealHomeDir(), ".t3");
 }
 
 export function getAppMcpServersPath(baseDir?: string): string {
-  return path.join(resolveDefaultT3BaseDir(baseDir), "userdata", "app-mcp-servers.json");
+  return NodePath.join(resolveDefaultT3BaseDir(baseDir), "userdata", "app-mcp-servers.json");
 }
 
 export function sanitizeMcpServerKey(raw: string): string {
@@ -121,7 +115,10 @@ function parseServerRecord(raw: unknown): T3AppMcpServerRecord | null {
   const r = raw as Record<string, unknown>;
   const name = typeof r.name === "string" ? r.name.trim() : "";
   if (!name) return null;
-  const id = typeof r.id === "string" && r.id.trim() ? r.id.trim() : `app:${sanitizeMcpServerKey(name).toLowerCase()}`;
+  const id =
+    typeof r.id === "string" && r.id.trim()
+      ? r.id.trim()
+      : `app:${sanitizeMcpServerKey(name).toLowerCase()}`;
   const rawTransport = typeof r.transport === "string" ? r.transport.toLowerCase() : "";
   const url = typeof r.url === "string" && r.url.trim() ? r.url.trim() : undefined;
   const command = typeof r.command === "string" && r.command.trim() ? r.command.trim() : undefined;
@@ -222,10 +219,10 @@ function parseServerRecord(raw: unknown): T3AppMcpServerRecord | null {
 export function loadAppMcpStoreSync(baseDir?: string): T3AppMcpStoreFile {
   const filePath = getAppMcpServersPath(baseDir);
   try {
-    if (!fs.existsSync(filePath)) {
+    if (!NodeFS.existsSync(filePath)) {
       return { version: 1, servers: [] };
     }
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as Record<string, unknown>;
     const rawServers = Array.isArray(parsed.servers) ? parsed.servers : [];
     const servers: T3AppMcpServerRecord[] = [];
     for (const item of rawServers) {
@@ -245,7 +242,7 @@ export function loadAppMcpStoreSync(baseDir?: string): T3AppMcpStoreFile {
 export async function loadAppMcpStore(baseDir?: string): Promise<T3AppMcpStoreFile> {
   const filePath = getAppMcpServersPath(baseDir);
   try {
-    const raw = await fsp.readFile(filePath, "utf8");
+    const raw = await NodeFSP.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const rawServers = Array.isArray(parsed.servers) ? parsed.servers : [];
     const servers: T3AppMcpServerRecord[] = [];
@@ -268,8 +265,8 @@ export async function saveAppMcpStore(
   store: T3AppMcpStoreFile,
 ): Promise<void> {
   const filePath = getAppMcpServersPath(baseDir);
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  await fsp.writeFile(filePath, `${JSON.stringify(store, null, 2)}\n`, {
+  await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true });
+  await NodeFSP.writeFile(filePath, `${JSON.stringify(store, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
@@ -280,7 +277,7 @@ function runHeadersHelperSync(helperCmd: string): Record<string, string> {
     const parts = helperCmd.trim().split(/\s+/).filter(Boolean);
     const bin = parts[0];
     if (!bin) return {};
-    const out = execFileSync(bin, parts.slice(1), {
+    const out = NodeChildProcess.execFileSync(bin, parts.slice(1), {
       encoding: "utf8",
       timeout: 2500,
       stdio: ["ignore", "pipe", "ignore"],
@@ -296,15 +293,15 @@ function runHeadersHelperSync(helperCmd: string): Record<string, string> {
 
 function resolveExecutablePathSync(cmd: string): string | undefined {
   if (!cmd) return undefined;
-  if (path.isAbsolute(cmd)) {
-    return fs.existsSync(cmd) ? cmd : undefined;
+  if (NodePath.isAbsolute(cmd)) {
+    return NodeFS.existsSync(cmd) ? cmd : undefined;
   }
   const pathEnv = process.env.PATH || "";
-  for (const dir of pathEnv.split(path.delimiter)) {
+  for (const dir of pathEnv.split(NodePath.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, cmd);
+    const candidate = NodePath.join(dir, cmd);
     try {
-      fs.accessSync(candidate, fs.constants.X_OK);
+      NodeFS.accessSync(candidate, NodeFS.constants.X_OK);
       return candidate;
     } catch {
       // continue
@@ -338,7 +335,9 @@ export function resolveHeadersForAppMcpSync(rec: T3AppMcpServerRecord): Record<s
   return headers;
 }
 
-export function resolveActiveAppMcpServersSync(baseDir?: string): ReadonlyArray<T3ResolvedAppMcpServer> {
+export function resolveActiveAppMcpServersSync(
+  baseDir?: string,
+): ReadonlyArray<T3ResolvedAppMcpServer> {
   if (baseDir === undefined && process.env.VITEST) {
     return [];
   }
@@ -387,9 +386,7 @@ export function resolveActiveAppMcpServersSync(baseDir?: string): ReadonlyArray<
 }
 
 /** Format active T3 App MCP servers for Claude Agent SDK `mcpServers` map. */
-export function buildClaudeAppMcpServers(
-  baseDir?: string,
-): Record<
+export function buildClaudeAppMcpServers(baseDir?: string): Record<
   string,
   | {
       type: "http" | "sse";
@@ -422,7 +419,9 @@ export function buildClaudeAppMcpServers(
       out[srv.safeName] = {
         type: "stdio",
         command: srv.command,
-        ...(srv.args.length > 0 ? { args: [...srv.args] } : {}),
+        // Always send `args`: Claude Code spreads it, and a missing array crashes the server
+        // start with "Spread syntax requires ...iterable not be null or undefined".
+        args: [...srv.args],
         ...(Object.keys(srv.env).length > 0 ? { env: { ...srv.env } } : {}),
       };
     } else if (srv.url) {
@@ -451,7 +450,9 @@ export function buildCodexAppMcpConfigEntries(
         args: [...srv.args],
         ...(Object.keys(srv.env).length > 0 ? { env: { ...srv.env } } : {}),
         ...(srv.cwd ? { cwd: srv.cwd } : {}),
-        ...(srv.timeoutMs ? { tool_timeout_sec: Math.max(10, Math.round(srv.timeoutMs / 1000)) } : {}),
+        ...(srv.timeoutMs
+          ? { tool_timeout_sec: Math.max(10, Math.round(srv.timeoutMs / 1000)) }
+          : {}),
         enabled: true,
       };
     } else if (srv.url) {
@@ -463,7 +464,9 @@ export function buildCodexAppMcpConfigEntries(
         ...(srv.bearerTokenEnvVar && !srv.resolvedHeaders.Authorization
           ? { bearer_token_env_var: srv.bearerTokenEnvVar }
           : {}),
-        ...(srv.timeoutMs ? { tool_timeout_sec: Math.max(10, Math.round(srv.timeoutMs / 1000)) } : {}),
+        ...(srv.timeoutMs
+          ? { tool_timeout_sec: Math.max(10, Math.round(srv.timeoutMs / 1000)) }
+          : {}),
         enabled: true,
       };
     }
@@ -504,7 +507,7 @@ export function buildAcpAppMcpServers(baseDir?: string): {
   for (const srv of resolveActiveAppMcpServersSync(baseDir)) {
     if (srv.transport === "stdio") {
       const cmd = srv.absoluteCommand ?? srv.command;
-      if (!cmd || !path.isAbsolute(cmd)) continue;
+      if (!cmd || !NodePath.isAbsolute(cmd)) continue;
       stdioServers.push({
         type: "stdio",
         name: srv.safeName,

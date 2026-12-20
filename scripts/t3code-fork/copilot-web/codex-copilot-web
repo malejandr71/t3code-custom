@@ -24,6 +24,7 @@ CATALOG="$STATE_DIR/codex-models.json"
 TOKEN_FILE="$STATE_DIR/bridge-token"
 LOG_FILE="$STATE_DIR/bridge.log"
 PID_FILE="$STATE_DIR/bridge.pid"
+LOCK_FILE="$STATE_DIR/bridge.lock"
 
 find_node() {
   if [ -n "${COPILOT_WEB_NODE:-}" ]; then echo "$COPILOT_WEB_NODE"; return; fi
@@ -69,18 +70,26 @@ start_bridge() {
     exit 1
   fi
   (
+    exec 9>"$LOCK_FILE"
+    flock -x 9
+    bridge_healthy && exit 0
     cd "$STATE_DIR"
-    setsid "$node" "$BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null &
-    echo $! > "$PID_FILE"
+    setsid "$node" "$BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+    pid=$!
+    for _ in $(seq 1 60); do
+      if bridge_healthy; then
+        if kill -0 "$pid" 2>/dev/null; then
+          echo "$pid" > "$PID_FILE"
+        fi
+        exit 0
+      fi
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    echo "codex-copilot-web: the bridge did not start; see $LOG_FILE" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    exit 1
   )
-  local i
-  for i in $(seq 1 60); do
-    bridge_healthy && return 0
-    sleep 0.25
-  done
-  echo "codex-copilot-web: the bridge did not start; see $LOG_FILE" >&2
-  tail -n 20 "$LOG_FILE" >&2 || true
-  exit 1
 }
 
 case "${1:-}" in
@@ -107,7 +116,14 @@ case "${1:-}" in
     exit 0
     ;;
   --bridge-stop)
-    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then kill "$(cat "$PID_FILE")"; fi
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+    else
+      listener_pid="$(ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | head -n 1 || true)"
+      if [ -n "$listener_pid" ] && ps -p "$listener_pid" -o args= 2>/dev/null | grep -q 'copilotWeb/bridgeMain.ts'; then
+        kill "$listener_pid" 2>/dev/null || true
+      fi
+    fi
     rm -f "$PID_FILE"
     exit 0
     ;;
