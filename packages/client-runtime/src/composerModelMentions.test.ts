@@ -43,6 +43,30 @@ describe("rankComposerModelMentions", () => {
     expect(rank("gpt").toSorted()).toEqual(["opencode:traex-gpt", "traex:gpt"]);
   });
 
+  it("puts the user's starred model first when another instance matches the name exactly", () => {
+    const sameAccount = [
+      {
+        id: "antigravity_md393:neon",
+        name: "Gemini Neon",
+        slug: "gemini-4-neon",
+        driverKind: "antigravity",
+        providerDisplayName: "md393",
+      },
+      {
+        id: "gemini_web_md393:neon",
+        name: "Neon",
+        slug: "gemini-4-neon",
+        driverKind: "antigravity",
+        providerDisplayName: "Gemini Web · md393",
+        isFavorite: true,
+      },
+    ];
+    const ranked = (query: string) =>
+      rankComposerModelMentions(sameAccount, query, (model) => model).map((model) => model.id);
+    expect(ranked("gemini neon")).toEqual(["gemini_web_md393:neon", "antigravity_md393:neon"]);
+    expect(ranked("neon md393")).toEqual(["gemini_web_md393:neon", "antigravity_md393:neon"]);
+  });
+
   it("finds a model by its provider-qualified slug even when the display name omits it", () => {
     const candidate = {
       name: "Kimi K2.5",

@@ -114,6 +114,7 @@ export function useComposerMenuItems({
   readonly modelMentions: {
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
+    readonly favoriteKeys?: ReadonlySet<string>;
   };
 }) {
   const gt = useGT();
@@ -249,6 +250,7 @@ export function useComposerMenuItems({
         ...matchComposerModelItems({
           instanceEntries: modelMentions.instanceEntries,
           modelOptionsByInstance: modelMentions.modelOptionsByInstance,
+          ...(modelMentions.favoriteKeys ? { favoriteKeys: modelMentions.favoriteKeys } : {}),
           query: composerTrigger.query,
         }),
         ...matchComposerProjectItems({
