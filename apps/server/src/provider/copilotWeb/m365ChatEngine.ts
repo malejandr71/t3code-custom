@@ -1,0 +1,945 @@
+/// <reference lib="dom" />
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- Playwright + SignalR ChatHub session driver for Microsoft 365 Copilot Chat (copilot.cloud.microsoft/chat).
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import type { BrowserContext, Page, WebSocket as PwWebSocket } from "playwright-core";
+
+import {
+  CopilotAuthRequiredError,
+  CopilotModelUnavailableError,
+  CopilotRefusedError,
+  CopilotTransientError,
+  CopilotTurnCancelledError,
+  type CopilotSendTurnOptions,
+  type CopilotSendTurnResult,
+  type CopilotTurnImage,
+} from "./browserEngine.ts";
+import type { CopilotWebModelSpec } from "./modelCatalog.ts";
+
+export const M365_COPILOT_CHAT_URL = "https://copilot.cloud.microsoft/chat";
+
+const M365_COMPOSER_SELECTOR =
+  '#m365-chat-editor-target-element, [role="textbox"][aria-label*="Copilot" i], [contenteditable="true"][role="textbox"]';
+const M365_MODEL_TRIGGER_SELECTOR = 'button[aria-label*="Model Selector" i]';
+const M365_TEMP_CHAT_SELECTOR = 'button[aria-label="Temporary chat" i]';
+const M365_NEW_CHAT_SELECTOR =
+  'button:has-text("New chat"), a:has-text("New chat"), button[aria-label="New chat" i]';
+const M365_STOP_BUTTON_SELECTOR = 'button[aria-label*="Stop" i], button[title*="Stop" i]';
+const M365_SEND_BUTTON_SELECTOR =
+  'button[aria-label="Send" i], button[aria-label*="Submit" i], button[data-testid*="send" i]';
+/** Any open modal surface that would intercept pointer events on the composer. */
+const M365_MODAL_DIALOG_SELECTOR =
+  'dialog[open], [role="alertdialog"], [role="dialog"][aria-modal="true"]';
+/** "Leave temporary chat?" confirmation shown when starting a new chat from a temporary chat. */
+const M365_LEAVE_TEMP_DIALOG_AUTOMATION_ID = "leaveTemporaryChatDialog";
+/** One-time "Before we get started…" image consent (accepted on the user's instruction). */
+const M365_IMAGE_CONSENT_TEXT =
+  /permission of any people in the images|help you analyze and edit your images/i;
+const M365_ADD_BUTTON_SELECTOR = 'button[aria-label="Add" i]';
+const M365_FILE_INPUT_SELECTOR = 'input[type="file"]';
+const M365_ATTACHMENT_CHIP_SELECTOR = '[aria-label^="Remove attachment" i]';
+const M365_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+};
+
+const IGNORED_MESSAGE_TYPES = new Set([
+  "NetworkInfo",
+  "Progress",
+  "ReferencesListComplete",
+  "HintInvocation",
+  "InternalSearchQuery",
+  "InternalSearchResult",
+  "RenderCardRequest",
+  "ActionRequest",
+  "Disengaged",
+  "Loader",
+]);
+
+interface ActiveM365Turn {
+  accumulated: string;
+  thoughts: string;
+  done: boolean;
+  finalText?: string;
+  error?: string;
+  refused?: boolean;
+  onDelta?: ((delta: string) => void) | undefined;
+  onThought?: ((thought: string) => void) | undefined;
+  resolveWait?: () => void;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isMicrosoftAuthHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host.includes("login.microsoftonline.com") ||
+      host.includes("login.live.com") ||
+      host.includes("account.live.com") ||
+      host.includes("login.microsoft.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CopilotTurnCancelledError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CopilotTurnCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Temporary chats are opt-in (`M365_COPILOT_TEMP_CHAT=1`): Copilot hides the upload button in
+ * them, so an agent there cannot look at screenshots or video frames.
+ */
+function shouldUseTemporaryChat(): boolean {
+  return ["1", "true"].includes((process.env.M365_COPILOT_TEMP_CHAT ?? "").toLowerCase());
+}
+
+interface M365DialogClickPlan {
+  readonly found: boolean;
+  readonly automationId: string;
+  readonly buttonIndex: number;
+  readonly buttonLabel: string;
+  readonly text: string;
+}
+
+/**
+ * Inspects the top-most visible modal dialog and picks the button to press.
+ * `confirm` picks the affirmative action (Leave / Continue / OK…); otherwise the
+ * dismissive one (Cancel / Stay / Close…). Runs in the page.
+ */
+function planDialogClick(args: {
+  readonly selector: string;
+  readonly confirm: boolean;
+  readonly onlyAutomationId?: string;
+}): M365DialogClickPlan {
+  const none = { found: false, automationId: "", buttonIndex: -1, buttonLabel: "", text: "" };
+  const dialogs = [...document.querySelectorAll<HTMLElement>(args.selector)].filter((el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+  });
+  const dialog = dialogs.at(-1);
+  if (!dialog) return none;
+  const automationId = dialog.getAttribute("data-automation-id") ?? "";
+  const text = (dialog.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 400);
+  if (args.onlyAutomationId && automationId !== args.onlyAutomationId) {
+    return { ...none, found: true, automationId, text };
+  }
+  const buttons = [...dialog.querySelectorAll<HTMLButtonElement>("button")].filter((b) => {
+    const rect = b.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && !b.disabled;
+  });
+  const label = (b: HTMLButtonElement) =>
+    `${b.textContent ?? ""} ${b.getAttribute("aria-label") ?? ""}`.trim().replace(/\s+/g, " ");
+  const negative = /\b(cancel|stay|keep|close|dismiss|back|no|not now)\b/i;
+  const positive =
+    /\b(leave|continue|new chat|start|yes|ok|okay|confirm|discard|end|exit|got it|accept)\b/i;
+  let index = -1;
+  if (args.confirm) {
+    index = buttons.findIndex((b) => positive.test(label(b)) && !negative.test(label(b)));
+    if (index < 0) {
+      const nonNegative = buttons
+        .map((b, i) => ({ b, i }))
+        .filter(({ b }) => !negative.test(label(b)));
+      index = nonNegative.at(-1)?.i ?? -1;
+    }
+  } else {
+    index = buttons.findIndex((b) => negative.test(label(b)));
+  }
+  return {
+    found: true,
+    automationId,
+    buttonIndex: index,
+    buttonLabel: index >= 0 ? label(buttons[index]!) : "",
+    text,
+  };
+}
+
+function isPlaywrightUiError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "TimeoutError" ||
+    /locator\.|page\.|Timeout \d+ms exceeded|intercepts pointer events|Target (page|closed)|Execution context was destroyed/i.test(
+      err.message,
+    )
+  );
+}
+
+function modelLabelMatchesAria(ariaLabel: string, uiLabel: string): boolean {
+  const pattern = new RegExp(`^${escapeRegExp(uiLabel)}(?:,|\\s*$)`, "i");
+  return pattern.test(ariaLabel.trim());
+}
+
+interface SignalRMessageItem {
+  author?: string;
+  messageType?: string | null;
+  contentType?: string | null;
+  responseIdentifier?: string | null;
+  addToChainOfThought?: boolean;
+  text?: string | null;
+}
+
+interface SignalRFrame {
+  type?: number;
+  target?: string;
+  error?: string;
+  arguments?: Array<{
+    cursor?: unknown;
+    messages?: SignalRMessageItem[];
+  }>;
+  item?: {
+    messages?: SignalRMessageItem[];
+    result?: {
+      value?: string;
+      message?: string;
+    };
+  };
+}
+
+export class M365CopilotChatSession {
+  private readonly getContext: (signal?: AbortSignal) => Promise<BrowserContext>;
+  private readonly log: (line: string) => void;
+  private page: Page | undefined;
+  private wsAttachedPages = new WeakSet<Page>();
+  private activeChatHubSockets = new Set<PwWebSocket>();
+  private activeTurn: ActiveM365Turn | undefined;
+  private activeModelLabel: string | undefined;
+  private hasSentTurn = false;
+
+  constructor(options: {
+    readonly getContext: (signal?: AbortSignal) => Promise<BrowserContext>;
+    readonly log: (line: string) => void;
+  }) {
+    this.getContext = options.getContext;
+    this.log = options.log;
+  }
+
+  resetState(): void {
+    this.page = undefined;
+    this.activeChatHubSockets.clear();
+    this.activeTurn = undefined;
+    this.activeModelLabel = undefined;
+    this.hasSentTurn = false;
+  }
+
+  async recoverPage(): Promise<void> {
+    this.activeModelLabel = undefined;
+    const page = this.page;
+    if (page && !page.isClosed()) {
+      // Prefer a non-destructive recovery: close overlays and stop a stuck generation, but keep
+      // the current conversation so a retried incremental (delta) prompt still has its context.
+      const cleared = await this.dismissBlockingDialogs(page, {
+        confirmLeaveTemporaryChat: false,
+      }).catch(() => false);
+      const stopBtn = page.locator(M365_STOP_BUTTON_SELECTOR).first();
+      if (await stopBtn.isVisible().catch(() => false)) {
+        await stopBtn.click({ timeout: 2_000 }).catch(() => {});
+        await sleep(800).catch(() => {});
+      }
+      const composerUsable =
+        cleared &&
+        isMicrosoftAuthHost(page.url()) === false &&
+        /copilot\.cloud\.microsoft\/chat/i.test(page.url()) &&
+        (await page
+          .locator(M365_COMPOSER_SELECTOR)
+          .first()
+          .isEditable({ timeout: 2_000 })
+          .catch(() => false));
+      if (composerUsable && this.hasSentTurn) {
+        this.log("[m365-copilot] Recovered page in place (conversation kept)");
+        return;
+      }
+    }
+    this.hasSentTurn = false;
+    this.activeChatHubSockets.clear();
+    if (this.page && !this.page.isClosed()) {
+      await this.page
+        .goto(M365_COPILOT_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 })
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Closes any modal dialog covering the chat UI. The "Leave temporary chat?" dialog is
+   * confirmed when `confirmLeaveTemporaryChat` is set (we asked for a new chat), otherwise
+   * cancelled. Unknown dialogs are cancelled / escaped. Returns true when no dialog remains.
+   */
+  private async dismissBlockingDialogs(
+    page: Page,
+    options: { readonly confirmLeaveTemporaryChat: boolean },
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (signal?.aborted) throw new CopilotTurnCancelledError();
+      const probe = await page
+        .evaluate(planDialogClick, { selector: M365_MODAL_DIALOG_SELECTOR, confirm: false })
+        .catch(() => undefined);
+      if (!probe?.found) return true;
+
+      const isLeaveTemp = probe.automationId === M365_LEAVE_TEMP_DIALOG_AUTOMATION_ID;
+      const isImageConsent = M365_IMAGE_CONSENT_TEXT.test(probe.text);
+      const confirm = (isLeaveTemp && options.confirmLeaveTemporaryChat) || isImageConsent;
+      const plan = confirm
+        ? await page
+            .evaluate(planDialogClick, { selector: M365_MODAL_DIALOG_SELECTOR, confirm: true })
+            .catch(() => probe)
+        : probe;
+
+      let clicked = false;
+      if (plan.buttonIndex >= 0) {
+        const button = page
+          .locator(M365_MODAL_DIALOG_SELECTOR)
+          .last()
+          .locator("button:visible")
+          .nth(plan.buttonIndex);
+        clicked = await button
+          .click({ timeout: 3_000 })
+          .then(() => true)
+          .catch(() =>
+            button
+              .click({ timeout: 2_000, force: true })
+              .then(() => true)
+              .catch(() => false),
+          );
+      }
+      if (!clicked) {
+        await page.keyboard.press("Escape").catch(() => {});
+      }
+      this.log(
+        `[m365-copilot] ${confirm ? "Confirmed" : "Dismissed"} dialog ${probe.automationId || (isImageConsent ? "imageConsent" : "(unnamed)")}${
+          clicked ? ` via "${plan.buttonLabel}"` : " via Escape"
+        }`,
+      );
+      if (isLeaveTemp && confirm) this.activeModelLabel = undefined;
+      await sleep(700, signal);
+    }
+    const stillOpen = await page
+      .locator(M365_MODAL_DIALOG_SELECTOR)
+      .first()
+      .isVisible()
+      .catch(() => false);
+    return !stillOpen;
+  }
+
+  /** Focuses the composer even if an overlay briefly intercepts pointer events. */
+  private async focusComposer(page: Page, signal?: AbortSignal): Promise<void> {
+    const composer = page.locator(M365_COMPOSER_SELECTOR).first();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
+      const ok = await composer
+        .click({ timeout: 4_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (ok) return;
+      if (signal?.aborted) throw new CopilotTurnCancelledError();
+    }
+    // Last resort: focus programmatically (the paste path below also focuses via DOM).
+    const focused = await page
+      .evaluate((sel) => {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        if (!el) return false;
+        el.focus();
+        return document.activeElement === el || el.contains(document.activeElement);
+      }, M365_COMPOSER_SELECTOR)
+      .catch(() => false);
+    if (!focused) {
+      throw new CopilotTransientError(
+        "M365 Copilot Chat composer is blocked and cannot be focused.",
+      );
+    }
+  }
+
+  private attachChatHubTap(page: Page): void {
+    if (this.wsAttachedPages.has(page)) return;
+    this.wsAttachedPages.add(page);
+
+    page.on("websocket", (ws: PwWebSocket) => {
+      if (!/chathub/i.test(ws.url())) return;
+      this.activeChatHubSockets.add(ws);
+      ws.on("close", () => {
+        this.activeChatHubSockets.delete(ws);
+      });
+
+      ws.on("framereceived", (ev) => {
+        if (typeof ev.payload !== "string") return;
+        const turn = this.activeTurn;
+        if (!turn || turn.done) return;
+
+        for (const rawPart of ev.payload.split("\u001e").filter(Boolean)) {
+          let frame: SignalRFrame;
+          try {
+            frame = JSON.parse(rawPart) as SignalRFrame;
+          } catch {
+            continue;
+          }
+
+          if (frame.type === 1 && frame.target === "update") {
+            const arg = frame.arguments?.[0];
+            if (!Array.isArray(arg?.messages)) continue;
+            for (const msg of arg.messages) {
+              if (msg.author !== "bot" || typeof msg.text !== "string") continue;
+              const msgType = msg.messageType ?? "";
+              if (
+                msgType === "Reasoning" ||
+                msgType === "InternalThinking" ||
+                msg.contentType === "ChainOfThought" ||
+                msg.addToChainOfThought === true
+              ) {
+                const cleaned = msg.text.trim();
+                if (cleaned && cleaned !== turn.thoughts) {
+                  turn.thoughts = cleaned;
+                  turn.onThought?.(cleaned);
+                }
+                continue;
+              }
+              if (msgType && IGNORED_MESSAGE_TYPES.has(msgType)) continue;
+              if (msg.contentType === "EarlyProgress") continue;
+              if (msgType && msgType !== "Chat") continue;
+
+              if (arg.cursor) {
+                turn.accumulated += msg.text;
+                turn.onDelta?.(msg.text);
+              } else if (
+                msg.text.startsWith(turn.accumulated) &&
+                msg.text.length > turn.accumulated.length
+              ) {
+                const delta = msg.text.slice(turn.accumulated.length);
+                turn.accumulated = msg.text;
+                turn.onDelta?.(delta);
+              } else if (msg.text.length > turn.accumulated.length) {
+                turn.accumulated = msg.text;
+              }
+            }
+            continue;
+          }
+
+          if (frame.type === 2) {
+            const messages = Array.isArray(frame.item?.messages) ? frame.item!.messages : [];
+            const botMsgs = messages.filter(
+              (m) =>
+                m.author === "bot" &&
+                (!m.messageType || m.messageType === "Chat") &&
+                m.contentType !== "EarlyProgress" &&
+                typeof m.text === "string" &&
+                m.text.trim().length > 0,
+            );
+            const resultVal = frame.item?.result?.value ?? "";
+            const resultMsg = frame.item?.result?.message ?? "";
+            const finalCandidate =
+              botMsgs.at(-1)?.text ?? (resultVal === "Success" ? resultMsg : "");
+
+            if (finalCandidate) {
+              if (
+                finalCandidate.startsWith(turn.accumulated) &&
+                finalCandidate.length > turn.accumulated.length
+              ) {
+                const tail = finalCandidate.slice(turn.accumulated.length);
+                turn.accumulated = finalCandidate;
+                turn.onDelta?.(tail);
+              }
+              turn.finalText = finalCandidate;
+            } else if (turn.accumulated.trim()) {
+              turn.finalText = turn.accumulated;
+            } else if (resultVal && resultVal !== "Success") {
+              turn.error = `M365 Copilot Chat returned ${resultVal}${resultMsg ? `: ${resultMsg}` : ""}`;
+              if (/Unauthorized|Authentication/i.test(resultVal)) {
+                turn.refused = false;
+              } else if (/Throttled|RateLimit|Quota/i.test(resultVal)) {
+                turn.refused = true;
+              }
+            }
+
+            turn.done = true;
+            turn.resolveWait?.();
+            return;
+          }
+
+          if (frame.type === 3) {
+            if (frame.error) {
+              turn.error = `M365 Copilot Chat stream error: ${frame.error}`;
+              turn.done = true;
+              turn.resolveWait?.();
+            } else if (!turn.done && turn.accumulated.trim()) {
+              turn.finalText = turn.accumulated;
+              turn.done = true;
+              turn.resolveWait?.();
+            }
+            return;
+          }
+        }
+      });
+    });
+  }
+
+  private async ensurePage(signal?: AbortSignal): Promise<Page> {
+    if (signal?.aborted) throw new CopilotTurnCancelledError();
+    const context = await this.getContext(signal);
+
+    if (!this.page || this.page.isClosed()) {
+      const existing = context
+        .pages()
+        .find((p) => !p.isClosed() && /copilot\.cloud\.microsoft\/chat/i.test(p.url()));
+      this.page = existing ?? (await context.newPage());
+    }
+
+    this.attachChatHubTap(this.page);
+
+    if (!/copilot\.cloud\.microsoft\/chat/i.test(this.page.url())) {
+      await this.page.goto(M365_COPILOT_CHAT_URL, {
+        waitUntil: "domcontentloaded",
+        timeout: 60_000,
+      });
+    }
+
+    if (isMicrosoftAuthHost(this.page.url())) {
+      throw new CopilotAuthRequiredError(
+        "Microsoft M365 Copilot session expired. Run `codex-m365-copilot --signin`.",
+      );
+    }
+
+    // Wait for composer + model selector to mount.
+    const deadline = Date.now() + 45_000;
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw new CopilotTurnCancelledError();
+      if (isMicrosoftAuthHost(this.page.url())) {
+        throw new CopilotAuthRequiredError(
+          "Microsoft M365 Copilot session expired. Run `codex-m365-copilot --signin`.",
+        );
+      }
+      const ready = await this.page
+        .evaluate(
+          ({ composerSel, modelSel }) => {
+            const c = document.querySelector(composerSel);
+            const m = document.querySelector(modelSel);
+            const hasSignInOnly =
+              !c &&
+              [...document.querySelectorAll("button, a")].some(
+                (el) => (el.textContent ?? "").trim().toLowerCase() === "sign in",
+              );
+            return {
+              hasComposer: Boolean(c && c.getBoundingClientRect().width > 80),
+              hasModel: Boolean(m && !m.hasAttribute("disabled")),
+              hasSignInOnly,
+            };
+          },
+          { composerSel: M365_COMPOSER_SELECTOR, modelSel: M365_MODEL_TRIGGER_SELECTOR },
+        )
+        .catch(() => ({ hasComposer: false, hasModel: false, hasSignInOnly: false }));
+
+      if (ready.hasSignInOnly) {
+        throw new CopilotAuthRequiredError(
+          "Microsoft M365 Copilot is signed out. Run `codex-m365-copilot --signin`.",
+        );
+      }
+      if (ready.hasComposer && ready.hasModel) {
+        return this.page;
+      }
+      await sleep(750, signal);
+    }
+
+    throw new CopilotTransientError("M365 Copilot Chat did not finish loading.");
+  }
+
+  private async startFreshChatIfNeeded(
+    page: Page,
+    newConversation: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const wantTemp = shouldUseTemporaryChat();
+
+    // Clear anything left over from a previous turn before touching the UI.
+    await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: newConversation }, signal);
+
+    if (newConversation && this.hasSentTurn) {
+      const newChatBtn = page.locator(M365_NEW_CHAT_SELECTOR).first();
+      let reset = false;
+      if (await newChatBtn.isVisible().catch(() => false)) {
+        await newChatBtn.click({ timeout: 5_000 }).catch(() => {});
+        // In a temporary chat, Copilot asks "Leave temporary chat?" — confirm it.
+        const dialogDeadline = Date.now() + 3_000;
+        while (Date.now() < dialogDeadline) {
+          const leaveDialogVisible = await page
+            .locator(`[data-automation-id="${M365_LEAVE_TEMP_DIALOG_AUTOMATION_ID}"]`)
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (leaveDialogVisible) break;
+          await sleep(250, signal);
+        }
+        reset = await this.dismissBlockingDialogs(
+          page,
+          { confirmLeaveTemporaryChat: true },
+          signal,
+        );
+        await sleep(1_200, signal);
+      }
+      if (!reset) {
+        // Fallback: a fresh navigation always yields a new chat.
+        await page.goto(M365_COPILOT_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+        await this.ensurePage(signal);
+        await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: true }, signal);
+      }
+      this.activeModelLabel = undefined;
+      this.hasSentTurn = false;
+    }
+
+    if (!wantTemp && !this.hasSentTurn) {
+      // A page left in a temporary chat (older bridge default) has no upload button: start a
+      // regular chat instead. Nothing was sent in this conversation yet, so nothing is lost.
+      const composer = page.locator(M365_COMPOSER_SELECTOR).first();
+      const aria = (await composer.getAttribute("aria-label").catch(() => "")) ?? "";
+      if (/temporarily/i.test(aria)) {
+        const tempBtn = page.locator(M365_TEMP_CHAT_SELECTOR).first();
+        if (await tempBtn.isVisible().catch(() => false)) {
+          await tempBtn.click({ timeout: 4_000 }).catch(() => {});
+          await sleep(1_200, signal);
+          await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: true }, signal);
+        }
+        const stillTemp = /temporarily/i.test(
+          (await composer.getAttribute("aria-label").catch(() => "")) ?? "",
+        );
+        if (stillTemp) {
+          await page.goto(M365_COPILOT_CHAT_URL, {
+            waitUntil: "domcontentloaded",
+            timeout: 60_000,
+          });
+          await this.ensurePage(signal);
+        }
+        this.activeModelLabel = undefined;
+      }
+    }
+
+    if (wantTemp && !this.hasSentTurn) {
+      const composer = page.locator(M365_COMPOSER_SELECTOR).first();
+      const aria = (await composer.getAttribute("aria-label").catch(() => "")) ?? "";
+      if (!/temporarily/i.test(aria)) {
+        const tempBtn = page.locator(M365_TEMP_CHAT_SELECTOR).first();
+        if (await tempBtn.isVisible().catch(() => false)) {
+          await tempBtn.click({ timeout: 4_000 }).catch(() => {});
+          await sleep(1_200, signal);
+          this.activeModelLabel = undefined;
+        }
+      }
+    }
+  }
+
+  private async ensureModelSelected(
+    page: Page,
+    target: CopilotWebModelSpec,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
+    const trigger = page.locator(M365_MODEL_TRIGGER_SELECTOR).first();
+    if (!(await trigger.isVisible().catch(() => false))) {
+      throw new CopilotTransientError("M365 Copilot model selector button is not visible.");
+    }
+
+    const currentAria = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
+    if (modelLabelMatchesAria(currentAria, target.uiLabel)) {
+      this.activeModelLabel = target.uiLabel;
+      return;
+    }
+
+    // Open menu (retry until Fluent UI popover renders menu items after hydration).
+    let menuReady = false;
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      if (signal?.aborted) throw new CopilotTurnCancelledError();
+      await trigger.click({ timeout: 5_000 }).catch(() => {});
+      await sleep(900, signal);
+      const hasMenuItems = await page
+        .locator('[role="menu"] [role="menuitemradio"]:has-text("Auto")')
+        .first()
+        .isVisible()
+        .catch(() => false);
+      if (hasMenuItems) {
+        menuReady = true;
+        break;
+      }
+      await page.keyboard.press("Escape").catch(() => {});
+      await sleep(1_500, signal);
+    }
+
+    if (!menuReady) {
+      throw new CopilotTransientError("M365 Copilot model menu did not populate.");
+    }
+
+    // Expand GPT submenu via hover (and ArrowRight fallback).
+    const exactOption = page
+      .locator('[role="menu"] [role="menuitemradio"]')
+      .filter({ hasText: new RegExp(`^${escapeRegExp(target.uiLabel)}$`) })
+      .first();
+
+    if (!(await exactOption.isVisible().catch(() => false))) {
+      const gptRow = page
+        .locator('[role="menu"] [role="menuitem"][aria-haspopup="menu"]')
+        .filter({ hasText: /GPT|OpenAI/i })
+        .first();
+      if (await gptRow.isVisible().catch(() => false)) {
+        await gptRow.hover({ timeout: 4_000 }).catch(() => {});
+        await sleep(800, signal);
+        if (!(await exactOption.isVisible().catch(() => false))) {
+          await gptRow.focus().catch(() => {});
+          await page.keyboard.press("ArrowRight").catch(() => {});
+          await sleep(700, signal);
+        }
+      }
+    }
+
+    if (!(await exactOption.isVisible().catch(() => false))) {
+      await page.keyboard.press("Escape").catch(() => {});
+      this.activeModelLabel = undefined;
+      throw new CopilotModelUnavailableError(target.uiLabel, currentAria);
+    }
+
+    await exactOption.click({ timeout: 4_000 });
+    await sleep(600, signal);
+
+    const updatedAria = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
+    if (!modelLabelMatchesAria(updatedAria, target.uiLabel)) {
+      this.activeModelLabel = undefined;
+      throw new CopilotModelUnavailableError(target.uiLabel, updatedAria);
+    }
+
+    this.activeModelLabel = target.uiLabel;
+    this.log(`[m365-copilot] Selected model: ${target.uiLabel} (${updatedAria})`);
+  }
+
+  /**
+   * Uploads the turn's images through the composer's Add menu (its hidden file input), accepts
+   * the one-time image consent, and waits until every attachment chip is ready to send.
+   */
+  private async attachImages(
+    page: Page,
+    images: ReadonlyArray<CopilotTurnImage>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const usable = images.filter((img) => M365_IMAGE_EXTENSIONS[img.mimeType] !== undefined);
+    if (usable.length === 0) return;
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "m365-upload-"));
+    try {
+      const files = usable.map((img, index) => {
+        const file = NodePath.join(
+          dir,
+          `image-${index + 1}.${M365_IMAGE_EXTENSIONS[img.mimeType]}`,
+        );
+        NodeFS.writeFileSync(file, img.data);
+        return file;
+      });
+      const chipsBefore = await page
+        .locator(M365_ATTACHMENT_CHIP_SELECTOR)
+        .count()
+        .catch(() => 0);
+
+      const input = page.locator(M365_FILE_INPUT_SELECTOR).first();
+      if ((await input.count().catch(() => 0)) === 0) {
+        await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
+        const add = page.locator(M365_ADD_BUTTON_SELECTOR).first();
+        if (!(await add.isVisible().catch(() => false))) {
+          throw new CopilotTransientError(
+            "M365 Copilot Chat shows no upload button here (temporary chats cannot take images).",
+          );
+        }
+        await add.click({ timeout: 5_000 });
+        const inputDeadline = Date.now() + 6_000;
+        while ((await input.count().catch(() => 0)) === 0 && Date.now() < inputDeadline) {
+          await sleep(200, signal);
+        }
+        await page.keyboard.press("Escape").catch(() => {});
+      }
+      if ((await input.count().catch(() => 0)) === 0) {
+        throw new CopilotTransientError("M365 Copilot Chat did not open its file upload input.");
+      }
+      await input.setInputFiles(files);
+
+      const sendBtn = page.locator(M365_SEND_BUTTON_SELECTOR).first();
+      const deadline = Date.now() + 90_000;
+      for (;;) {
+        await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
+        const chips = await page
+          .locator(M365_ATTACHMENT_CHIP_SELECTOR)
+          .count()
+          .catch(() => 0);
+        const sendReady = await sendBtn.isEnabled().catch(() => false);
+        if (chips >= chipsBefore + files.length && sendReady) break;
+        if (Date.now() > deadline) {
+          throw new CopilotTransientError(
+            `M365 Copilot Chat did not finish uploading ${files.length} image(s) (${chips - chipsBefore} ready).`,
+          );
+        }
+        await sleep(500, signal);
+      }
+      this.log(`[m365-copilot] Attached ${files.length} image(s)`);
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  private async fillAndSubmitPrompt(
+    page: Page,
+    prompt: string,
+    signal?: AbortSignal,
+    images: ReadonlyArray<CopilotTurnImage> = [],
+  ): Promise<void> {
+    const composer = page.locator(M365_COMPOSER_SELECTOR).first();
+    await this.focusComposer(page, signal);
+    await page.keyboard.press("Control+A").catch(() => {});
+    await page.keyboard.press("Backspace").catch(() => {});
+
+    // Instant ClipboardEvent paste handles large Codex prompts (25KB+) cleanly in Lexical.
+    const pastedLen = await page
+      .evaluate(
+        ({ sel, text }) => {
+          const el = document.querySelector(sel) as HTMLElement | null;
+          if (!el) return 0;
+          el.focus();
+          const dt = new DataTransfer();
+          dt.setData("text/plain", text);
+          el.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData: dt,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          return (el.innerText ?? el.textContent ?? "").trim().length;
+        },
+        { sel: M365_COMPOSER_SELECTOR, text: prompt },
+      )
+      .catch(() => 0);
+
+    await sleep(250, signal);
+    const verifiedLen = await composer
+      .evaluate((el) => ((el as HTMLElement).innerText ?? el.textContent ?? "").trim().length)
+      .catch(() => pastedLen);
+
+    if (verifiedLen < Math.min(20, prompt.trim().length)) {
+      await this.focusComposer(page, signal);
+      await page.keyboard.insertText(prompt);
+      await sleep(300, signal);
+    }
+
+    await this.attachImages(page, images, signal);
+
+    const sendBtn = page.locator(M365_SEND_BUTTON_SELECTOR).first();
+    const canClickSend =
+      (await sendBtn.isVisible().catch(() => false)) &&
+      (await sendBtn.isEnabled().catch(() => false));
+    if (canClickSend) {
+      await sendBtn.click({ timeout: 4_000 }).catch(async () => {
+        await page.keyboard.press("Enter");
+      });
+    } else {
+      await page.keyboard.press("Enter");
+    }
+  }
+
+  async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    try {
+      return await this.runTurn(turn);
+    } catch (err) {
+      if (
+        err instanceof CopilotTurnCancelledError ||
+        err instanceof CopilotAuthRequiredError ||
+        err instanceof CopilotModelUnavailableError ||
+        err instanceof CopilotRefusedError ||
+        err instanceof CopilotTransientError
+      ) {
+        throw err;
+      }
+      if (turn.signal?.aborted) throw new CopilotTurnCancelledError();
+      if (isPlaywrightUiError(err)) {
+        // UI hiccup (overlay, re-render, navigation): force a fresh page state next time
+        // and let the bridge's transient-retry path recover instead of failing the turn.
+        this.activeModelLabel = undefined;
+        const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
+        throw new CopilotTransientError(`M365 Copilot Chat UI was blocked: ${message}`);
+      }
+      throw err;
+    }
+  }
+
+  private async runTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    if (turn.signal?.aborted) throw new CopilotTurnCancelledError();
+    const page = await this.ensurePage(turn.signal);
+
+    await this.startFreshChatIfNeeded(page, Boolean(turn.newConversation), turn.signal);
+    await this.ensureModelSelected(page, turn.model, turn.signal);
+
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const wsTurn: ActiveM365Turn = {
+      accumulated: "",
+      thoughts: "",
+      done: false,
+      onDelta: turn.onDelta,
+      onThought: turn.onThought,
+      resolveWait: resolveDone,
+    };
+    this.activeTurn = wsTurn;
+
+    try {
+      await this.fillAndSubmitPrompt(page, turn.prompt, turn.signal, turn.images ?? []);
+      this.hasSentTurn = true;
+
+      const deadline = Date.now() + 240_000;
+      while (Date.now() < deadline && !wsTurn.done) {
+        if (turn.signal?.aborted) {
+          const stopBtn = page.locator(M365_STOP_BUTTON_SELECTOR).first();
+          if (await stopBtn.isVisible().catch(() => false)) {
+            await stopBtn.click({ timeout: 2_000 }).catch(() => {});
+          }
+          throw new CopilotTurnCancelledError();
+        }
+        await Promise.race([donePromise, sleep(750, turn.signal)]);
+      }
+
+      if (wsTurn.error) {
+        if (wsTurn.refused) throw new CopilotRefusedError(wsTurn.error);
+        throw new CopilotTransientError(wsTurn.error);
+      }
+
+      const finalText = (wsTurn.finalText ?? wsTurn.accumulated).trim();
+      if (!finalText) {
+        throw new CopilotTransientError(
+          "M365 Copilot Chat returned an empty response or timed out.",
+        );
+      }
+
+      this.log(
+        `[m365-copilot] Turn complete: model=${turn.model.id} (${turn.model.uiLabel}) chars=${finalText.length}`,
+      );
+      return {
+        text: finalText,
+        ...(wsTurn.thoughts ? { thought: wsTurn.thoughts } : {}),
+        deckUrl: page.url(),
+        modelUsed: turn.model.id,
+      };
+    } finally {
+      if (this.activeTurn === wsTurn) {
+        this.activeTurn = undefined;
+      }
+    }
+  }
+}

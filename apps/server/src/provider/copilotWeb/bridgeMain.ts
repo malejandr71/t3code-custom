@@ -3,7 +3,11 @@
 import * as NodeFS from "node:fs";
 
 import { expandHome } from "../chatgptWeb/browserEngine.ts";
-import { buildCopilotCodexModelCatalog, startCopilotApiBridge } from "./apiBridge.ts";
+import {
+  buildCopilotCodexModelCatalog,
+  buildM365CodexModelCatalog,
+  startCopilotApiBridge,
+} from "./apiBridge.ts";
 import {
   CopilotWebBrowserEngine,
   DEFAULT_COPILOT_PROFILE_DIR,
@@ -32,6 +36,11 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
 
   if (command === "catalog") {
     process.stdout.write(`${JSON.stringify(buildCopilotCodexModelCatalog(profileDir), null, 2)}\n`);
+    return;
+  }
+
+  if (command === "m365-catalog") {
+    process.stdout.write(`${JSON.stringify(buildM365CodexModelCatalog(), null, 2)}\n`);
     return;
   }
 

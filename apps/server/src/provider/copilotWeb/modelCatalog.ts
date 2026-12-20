@@ -1,6 +1,9 @@
+export type CopilotWebBackend = "powerpoint" | "m365-chat";
+
 export interface CopilotWebModelSpec {
   readonly id: string;
   readonly slug: string;
+  readonly backend?: CopilotWebBackend;
   readonly xavierModelId?: string;
   readonly displayName: string;
   readonly uiGroup?: "Claude" | "GPT" | "Image generation";
@@ -14,6 +17,38 @@ export interface CopilotWebModelSpec {
 }
 
 export const DEFAULT_COPILOT_WEB_MODEL_ID = "claude-opus-5.5";
+export const DEFAULT_M365_COPILOT_MODEL_ID = "m365-gpt-6.2";
+
+export const M365_COPILOT_CHAT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
+  {
+    id: "m365-gpt-6.2",
+    slug: "m365-gpt-6.2",
+    backend: "m365-chat",
+    displayName: "GPT-6.2 (M365 Copilot)",
+    uiGroup: "GPT",
+    uiLabel: "GPT-6.2",
+    description:
+      "OpenAI GPT-6.2 via Microsoft 365 Copilot Chat (general-purpose, full Codex agent).",
+    contextWindow: 200_000,
+    supportsTools: true,
+    supportsVision: true,
+    aliases: ["m365-gpt62", "m365-gpt-6-2", "copilot-chat-gpt-6.2", "gpt-6.2-m365"],
+  },
+  {
+    id: "m365-gpt-6.2-sol",
+    slug: "m365-gpt-6.2-sol",
+    backend: "m365-chat",
+    displayName: "GPT-6.2 Sol (M365 Copilot)",
+    uiGroup: "GPT",
+    uiLabel: "GPT-6.2 Sol",
+    description:
+      "OpenAI GPT-6.2 Sol via Microsoft 365 Copilot Chat (general-purpose, full Codex agent).",
+    contextWindow: 200_000,
+    supportsTools: true,
+    supportsVision: true,
+    aliases: ["m365-gpt62sol", "m365-gpt-6-2-sol", "copilot-chat-gpt-6.2-sol", "gpt-6.2-sol-m365"],
+  },
+];
 
 export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
   {
@@ -141,14 +176,39 @@ export function resolveCopilotWebModel(
   if (!key) {
     return catalog.find((m) => m.id === DEFAULT_COPILOT_WEB_MODEL_ID) ?? catalog[0]!;
   }
-  const exact = catalog.find(
+
+  // Always check explicit M365 Copilot Chat models first (by id, slug, or alias).
+  const m365Exact = M365_COPILOT_CHAT_MODELS.find(
     (m) =>
       normalizeKey(m.id) === key ||
       normalizeKey(m.slug) === key ||
-      normalizeKey(m.uiLabel) === key ||
       m.aliases.some((alias) => normalizeKey(alias) === key),
   );
-  if (exact) return exact;
+  if (m365Exact) return m365Exact;
+  if (key.includes("m365") || key.startsWith("copilot-chat")) {
+    if (key.includes("sol")) {
+      return (
+        M365_COPILOT_CHAT_MODELS.find((m) => m.id === "m365-gpt-6.2-sol") ??
+        M365_COPILOT_CHAT_MODELS[0]!
+      );
+    }
+    return (
+      M365_COPILOT_CHAT_MODELS.find((m) => m.id === "m365-gpt-6.2") ?? M365_COPILOT_CHAT_MODELS[0]!
+    );
+  }
+
+  const exactId = catalog.find(
+    (m) =>
+      normalizeKey(m.id) === key ||
+      normalizeKey(m.slug) === key ||
+      m.aliases.some((alias) => normalizeKey(alias) === key),
+  );
+  if (exactId) return exactId;
+
+  const exactLabel = catalog.find(
+    (m) => m.backend !== "m365-chat" && normalizeKey(m.uiLabel) === key,
+  );
+  if (exactLabel) return exactLabel;
 
   // Map standard Claude Code model slugs cleanly so `claude` CLI works with any tier.
   if (key.includes("opus")) {

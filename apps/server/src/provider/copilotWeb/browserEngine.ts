@@ -7,8 +7,10 @@ import * as NodePath from "node:path";
 import type { BrowserContext, Frame, Page, WebSocket as PwWebSocket } from "playwright-core";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
+import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
+  M365_COPILOT_CHAT_MODELS,
   type CopilotWebModelSpec,
   resolveCopilotWebModel,
 } from "./modelCatalog.ts";
@@ -88,9 +90,17 @@ export interface CopilotWebEngineOptions {
   readonly log?: (line: string) => void;
 }
 
+/** An image the turn carries (a user attachment or a tool result such as `view_image`). */
+export interface CopilotTurnImage {
+  readonly mimeType: string;
+  readonly data: Buffer;
+}
+
 export interface CopilotSendTurnOptions {
   readonly prompt: string;
   readonly model: CopilotWebModelSpec;
+  /** Images to upload with this turn. Only the M365 Copilot Chat backend can attach them. */
+  readonly images?: ReadonlyArray<CopilotTurnImage> | undefined;
   readonly newConversation?: boolean;
   readonly allowEditing?: boolean;
   readonly signal?: AbortSignal;
@@ -267,6 +277,7 @@ export class CopilotWebBrowserEngine {
   private wsAttachedPages = new WeakSet<Page>();
   private activeAugLoopSockets = new Set<PwWebSocket>();
   private modelContractReady = false;
+  private readonly m365Session: M365CopilotChatSession;
 
   constructor(options: CopilotWebEngineOptions) {
     this.options = {
@@ -276,6 +287,10 @@ export class CopilotWebBrowserEngine {
     this.chromeUserDataDir = NodePath.join(this.options.profileDir, "chrome-profile");
     this.storageStatePath = NodePath.join(this.options.profileDir, "storage-state.json");
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
+    this.m365Session = new M365CopilotChatSession({
+      getContext: (signal) => this.ensureContext(signal),
+      log: this.log,
+    });
   }
 
   get profileDir(): string {
@@ -305,12 +320,14 @@ export class CopilotWebBrowserEngine {
     this.activeWsTurn = undefined;
     this.activeAugLoopSockets.clear();
     this.modelContractReady = false;
+    this.m365Session.resetState();
     if (ctx) {
       await ctx.close().catch(() => {});
     }
   }
 
   async recoverPage(): Promise<void> {
+    await this.m365Session.recoverPage().catch(() => {});
     const deckUrl = this.resolveDeckUrl();
     this.activeModelLabel = undefined;
     this.activeAllowEditing = undefined;
@@ -510,7 +527,7 @@ export class CopilotWebBrowserEngine {
     });
   }
 
-  private async ensurePage(signal?: AbortSignal): Promise<Page> {
+  private async ensureContext(signal?: AbortSignal): Promise<BrowserContext> {
     if (signal?.aborted) throw new CopilotTurnCancelledError();
     const state = readCopilotSessionState(this.options.profileDir);
     if (!state?.logged_in && !NodeFS.existsSync(this.chromeUserDataDir)) {
@@ -540,12 +557,21 @@ export class CopilotWebBrowserEngine {
         this.page = undefined;
         this.activeModelLabel = undefined;
         this.activeAllowEditing = undefined;
+        this.m365Session.resetState();
       });
     }
 
+    return this.context;
+  }
+
+  private async ensurePage(signal?: AbortSignal): Promise<Page> {
+    const context = await this.ensureContext(signal);
+
     if (!this.page || this.page.isClosed()) {
-      const existing = this.context.pages().find((p) => !p.isClosed());
-      this.page = existing ?? (await this.context.newPage());
+      const existing = context
+        .pages()
+        .find((p) => !p.isClosed() && !/copilot\.cloud\.microsoft\/chat/i.test(p.url()));
+      this.page = existing ?? (await context.newPage());
     }
 
     this.attachAugLoopWebSocketTap(this.page);
@@ -582,10 +608,12 @@ export class CopilotWebBrowserEngine {
         )
         .first();
       if (await blankBtn.isVisible().catch(() => false)) {
-        const beforePages = new Set(this.context.pages());
+        const beforePages = new Set(this.context?.pages() ?? []);
         await blankBtn.click({ timeout: 5_000 }).catch(() => {});
         await sleep(8_000, signal);
-        const newTab = this.context.pages().find((p) => !beforePages.has(p) && !p.isClosed());
+        const newTab = (this.context?.pages() ?? []).find(
+          (p) => !beforePages.has(p) && !p.isClosed(),
+        );
         if (newTab) {
           this.page = newTab;
           this.attachAugLoopWebSocketTap(this.page);
@@ -1072,6 +1100,11 @@ export class CopilotWebBrowserEngine {
     });
     await previous;
     try {
+      if (turn.model.backend === "m365-chat") {
+        const res = await this.m365Session.sendTurn(turn);
+        this.resetIdleTimer();
+        return res;
+      }
       return await this.executeTurn(turn);
     } finally {
       release();
@@ -1208,13 +1241,19 @@ export class CopilotWebBrowserEngine {
 
 export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<CopilotWebModelSpec> {
   const saved = readCopilotSessionState(profileDir);
+  const base = [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS];
   if (!saved?.discoveredModels || saved.discoveredModels.length === 0) {
-    return COPILOT_WEB_MODELS;
+    return base;
   }
-  const merged = [...COPILOT_WEB_MODELS];
+  const merged = [...base];
   for (const item of saved.discoveredModels) {
     const existing = resolveCopilotWebModel(item.label, merged);
-    if (existing.uiLabel.toLowerCase() === item.label.toLowerCase()) continue;
+    if (
+      existing.backend !== "m365-chat" &&
+      existing.uiLabel.toLowerCase() === item.label.toLowerCase()
+    ) {
+      continue;
+    }
     const id = item.label
       .toLowerCase()
       .replace(/[^a-z0-9.+-]+/g, "-")
