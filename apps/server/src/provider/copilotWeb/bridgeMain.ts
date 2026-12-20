@@ -1,0 +1,128 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Standalone CLI for the Copilot Web multi-protocol API bridge.
+/** Commands: serve (start the bridge), catalog (print Codex `model_catalog_json`), signin, logout, status. */
+import * as NodeFS from "node:fs";
+
+import { expandHome } from "../chatgptWeb/browserEngine.ts";
+import { buildCopilotCodexModelCatalog, startCopilotApiBridge } from "./apiBridge.ts";
+import {
+  CopilotWebBrowserEngine,
+  DEFAULT_COPILOT_PROFILE_DIR,
+  readCopilotSessionState,
+  resolveCopilotModelCatalog,
+} from "./browserEngine.ts";
+
+function flag(args: ReadonlyArray<string>, name: string): string | undefined {
+  const index = args.indexOf(`--${name}`);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+function hasFlag(args: ReadonlyArray<string>, name: string): boolean {
+  return args.includes(`--${name}`);
+}
+
+function defaultProfileDir(): string {
+  const configured = process.env.COPILOT_WEB_PROFILE_DIR?.trim();
+  return configured ? expandHome(configured) : DEFAULT_COPILOT_PROFILE_DIR;
+}
+
+export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promise<void> {
+  const command = args[0] ?? "serve";
+  const profileDir = expandHome(flag(args, "profile") ?? defaultProfileDir());
+  const browserPath = flag(args, "browser") ?? process.env.COPILOT_WEB_BROWSER_PATH?.trim();
+
+  if (command === "catalog") {
+    process.stdout.write(`${JSON.stringify(buildCopilotCodexModelCatalog(profileDir), null, 2)}\n`);
+    return;
+  }
+
+  if (command === "status") {
+    const state = readCopilotSessionState(profileDir);
+    const catalog = resolveCopilotModelCatalog(profileDir);
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          profileDir,
+          loggedIn: Boolean(state?.logged_in),
+          email: state?.email ?? null,
+          deckUrl: state?.deckUrl ?? null,
+          updatedAt: state?.updatedAt ?? null,
+          models: catalog.map((m) => ({ id: m.id, slug: m.slug, displayName: m.displayName })),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    return;
+  }
+
+  if (command === "signin") {
+    const engine = new CopilotWebBrowserEngine({
+      profileDir,
+      ...(browserPath ? { browserPath } : {}),
+    });
+    const state = await engine.signInInteractive({
+      fresh: hasFlag(args, "fresh"),
+      onProgress: (msg) => process.stderr.write(`[copilot-web] ${msg}\n`),
+    });
+    await engine.close();
+    process.stderr.write(
+      `[copilot-web] Sign-in complete (${state.email ?? "signed in"}, deck: ${state.deckUrl ? "ready" : "home"}).\n`,
+    );
+    return;
+  }
+
+  if (command === "logout") {
+    const engine = new CopilotWebBrowserEngine({
+      profileDir,
+      ...(browserPath ? { browserPath } : {}),
+    });
+    await engine.logout();
+    process.stderr.write(`[copilot-web] Signed out of ${profileDir}.\n`);
+    return;
+  }
+
+  if (command !== "serve") {
+    throw new Error(`Unknown Copilot Web bridge command: ${command}`);
+  }
+
+  const port = Number(flag(args, "port") ?? process.env.COPILOT_WEB_BRIDGE_PORT ?? 18791);
+  const idleMinutes = Number(
+    flag(args, "idle-exit-minutes") ?? process.env.COPILOT_WEB_BRIDGE_IDLE_MINUTES ?? 0,
+  );
+  const bridge = await startCopilotApiBridge({
+    port,
+    profileDir,
+    ...(browserPath ? { browserPath } : {}),
+    ...(process.env.COPILOT_WEB_DECK_URL ? { deckUrl: process.env.COPILOT_WEB_DECK_URL } : {}),
+    ...(process.env.COPILOT_WEB_BRIDGE_TOKEN
+      ? { token: process.env.COPILOT_WEB_BRIDGE_TOKEN }
+      : {}),
+    allowEditingByDefault: ["1", "true"].includes(process.env.COPILOT_WEB_ALLOW_EDITING ?? ""),
+    idleExitMs: Math.max(0, idleMinutes) * 60_000,
+  });
+
+  const shutdown = () => {
+    void bridge.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return NodeFS.realpathSync(entry) === NodeFS.realpathSync(new URL(import.meta.url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  runCopilotWebBridgeCli(process.argv.slice(2)).catch((error: unknown) => {
+    process.stderr.write(
+      `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+    );
+    process.exit(1);
+  });
+}

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# claude-copilot-web — the real Claude Code CLI, backed by Microsoft PowerPoint Copilot Web.
+#
+# Starts the shared local Copilot Web bridge (port 18791) and points Claude Code's
+# ANTHROPIC_BASE_URL at http://127.0.0.1:18791 so all Claude Code tools, MCP servers,
+# skills, plugins, and subagents run natively using PowerPoint Copilot models
+# (Opus 5.5, Sonnet 5.5, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, Auto).
+#
+#   claude-copilot-web [claude args...]
+#   claude-copilot-web --signin
+#   claude-copilot-web --bridge-status
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CODEX_WRAPPER="$SCRIPT_DIR/codex-copilot-web"
+STATE_DIR="${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="${COPILOT_WEB_BRIDGE_PORT:-18791}"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+
+case "${1:-}" in
+  --signin|--signin-fresh|--logout|--probe|--bridge-start|--bridge-status|--bridge-stop)
+    exec "$CODEX_WRAPPER" "$@"
+    ;;
+esac
+
+# Ensure bridge is running and token exists.
+case "${1:-}" in
+  --version|-v|--help|-h) ;;
+  *) "$CODEX_WRAPPER" --bridge-start >/dev/null ;;
+esac
+
+CLAUDE_BIN="${COPILOT_WEB_CLAUDE:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
+if [ ! -x "$CLAUDE_BIN" ]; then
+  echo "claude-copilot-web: Claude Code CLI not found (set COPILOT_WEB_CLAUDE)." >&2
+  exit 1
+fi
+
+TOKEN="$(cat "$TOKEN_FILE")"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+export ANTHROPIC_AUTH_TOKEN="$TOKEN"
+export ANTHROPIC_API_KEY="$TOKEN"
+export ANTHROPIC_MODEL="${COPILOT_WEB_CLAUDE_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="${COPILOT_WEB_OPUS_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="${COPILOT_WEB_SONNET_MODEL:-claude-sonnet-5.5}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="${COPILOT_WEB_HAIKU_MODEL:-claude-sonnet-5.5}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+exec "$CLAUDE_BIN" "$@"
