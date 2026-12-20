@@ -18,6 +18,7 @@ import {
 import {
   FALLBACK_NVIDIA_BUILD_MODELS,
   fetchNvidiaBuildModels,
+  isLikelyNonChatModel,
   normalizeNvidiaBaseUrl,
   type NvidiaBuildModelEntry,
 } from "./modelCatalog.ts";
@@ -411,14 +412,108 @@ function readPersistedSession(
   return undefined;
 }
 
+function sanitizeMessageHistory(messages: ReadonlyArray<OpenAiChatMessage>): OpenAiChatMessage[] {
+  const sanitized: OpenAiChatMessage[] = [];
+  let activeToolIds = new Set<string>();
+
+  for (const msg of messages) {
+    if (msg.role === "tool") {
+      if (activeToolIds.has(msg.tool_call_id)) {
+        sanitized.push(msg);
+        activeToolIds.delete(msg.tool_call_id);
+      }
+      continue;
+    }
+    if (activeToolIds.size > 0) {
+      // Close out an incomplete assistant(tool_calls) turn if tool results were truncated away.
+      const prev = sanitized[sanitized.length - 1];
+      if (prev?.role === "assistant" && prev.tool_calls && prev.tool_calls.length > 0) {
+        const answered = prev.tool_calls.filter((tc) => !activeToolIds.has(tc.id));
+        if (answered.length === 0) {
+          if (prev.content) {
+            const { tool_calls: _drop, ...withoutCalls } = prev;
+            sanitized[sanitized.length - 1] = withoutCalls;
+          } else {
+            sanitized.pop();
+          }
+        } else {
+          sanitized[sanitized.length - 1] = { ...prev, tool_calls: answered };
+        }
+      }
+      activeToolIds = new Set<string>();
+    }
+    sanitized.push(msg);
+    if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
+      activeToolIds = new Set(msg.tool_calls.map((tc) => tc.id));
+    }
+  }
+
+  // Drop trailing unresolved assistant(tool_calls) on load/persist.
+  if (activeToolIds.size > 0) {
+    const prev = sanitized[sanitized.length - 1];
+    if (prev?.role === "assistant" && prev.tool_calls && prev.tool_calls.length > 0) {
+      const answered = prev.tool_calls.filter((tc) => !activeToolIds.has(tc.id));
+      if (answered.length === 0) {
+        if (prev.content) {
+          const { tool_calls: _drop, ...withoutCalls } = prev;
+          sanitized[sanitized.length - 1] = withoutCalls;
+        } else {
+          sanitized.pop();
+        }
+      } else {
+        sanitized[sanitized.length - 1] = { ...prev, tool_calls: answered };
+      }
+    }
+  }
+
+  return sanitized;
+}
+
+function trimMessagesAtTurnBoundary(
+  messages: ReadonlyArray<OpenAiChatMessage>,
+  maxCount: number,
+): OpenAiChatMessage[] {
+  const clean = sanitizeMessageHistory(messages);
+  if (clean.length <= maxCount) return clean;
+  let start = clean.length - maxCount;
+  while (start < clean.length && clean[start]?.role !== "user") {
+    start += 1;
+  }
+  return start < clean.length ? sanitizeMessageHistory(clean.slice(start)) : [];
+}
+
+function flattenMessagesWithoutNativeTools(
+  messages: ReadonlyArray<OpenAiChatMessage>,
+): OpenAiChatMessage[] {
+  const flattened: OpenAiChatMessage[] = [];
+  for (const msg of messages) {
+    if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
+      const callSummary = msg.tool_calls
+        .map((tc) => `[Tool call: ${tc.function.name}(${tc.function.arguments})]`)
+        .join("\n");
+      flattened.push({
+        role: "assistant",
+        content: [msg.content ?? "", callSummary].filter(Boolean).join("\n"),
+      });
+      continue;
+    }
+    if (msg.role === "tool") {
+      flattened.push({
+        role: "user",
+        content: `<tool_result id="${msg.tool_call_id}">\n${msg.content}\n</tool_result>`,
+      });
+      continue;
+    }
+    flattened.push(msg);
+  }
+  return flattened;
+}
+
 function writePersistedSession(dataDir: string, session: AcpSessionState): void {
   const filePath = sessionStorageFile(dataDir, session.id);
   try {
     NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true, mode: 0o700 });
-    const trimmedMessages =
-      session.messages.length > MAX_PERSISTED_MESSAGES
-        ? session.messages.slice(-MAX_PERSISTED_MESSAGES)
-        : session.messages;
+    const trimmedMessages = trimMessagesAtTurnBoundary(session.messages, MAX_PERSISTED_MESSAGES);
     const payload: PersistedSessionRecord = {
       id: session.id,
       cwd: session.cwd,
@@ -532,6 +627,9 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
   const label = process.env.NVIDIA_BUILD_LABEL?.trim() || "Nvidia Build";
 
   let cachedCatalog: ReadonlyArray<NvidiaBuildModelEntry> = FALLBACK_NVIDIA_BUILD_MODELS;
+  let cachedNonChatModels: ReadonlyArray<NvidiaBuildModelEntry> = [];
+  let lastCatalogAuthRejected = false;
+  let lastCatalogErrorMessage: string | undefined;
 
   const refreshCatalog = async (): Promise<ReadonlyArray<NvidiaBuildModelEntry>> => {
     const result = await fetchNvidiaBuildModels({
@@ -540,8 +638,14 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       cacheFile: modelsCacheFile,
     });
     cachedCatalog = result.models;
+    cachedNonChatModels = result.nonChatModels;
+    lastCatalogAuthRejected = result.authRejected;
+    lastCatalogErrorMessage = result.errorMessage;
     return result.models;
   };
+
+  const findNonChatModel = (slug: string): NvidiaBuildModelEntry | undefined =>
+    cachedNonChatModels.find((m) => m.slug === slug);
 
   const sessions = new Map<string, AcpSessionState>();
   const pendingOutgoing = new Map<
@@ -562,6 +666,22 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
     } catch {
       // Ignore closed stdout pipes during shutdown.
     }
+  };
+
+  const writeError = (
+    id: string | number,
+    code: number,
+    message: string,
+    data?: Record<string, unknown>,
+  ): void => {
+    writeMessage({
+      id,
+      error: {
+        code,
+        message,
+        data: { provider: "nvidiaBuild", ...data },
+      },
+    });
   };
 
   const sendNotification = (method: string, params: Record<string, unknown>): void => {
@@ -815,10 +935,12 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       } else {
         const persisted = readPersistedSession(dataDir, sessionId);
         const resolvedCwd = requestedCwd ?? persisted?.cwd ?? NodeOS.homedir();
+        const persistedIsNonChat =
+          persisted?.model !== undefined &&
+          (findNonChatModel(persisted.model) !== undefined ||
+            isLikelyNonChatModel({ slug: persisted.model }));
         const resolvedModel =
-          persisted?.model && models.some((m) => m.slug === persisted.model)
-            ? persisted.model
-            : (persisted?.model ?? defaultModel);
+          persisted?.model && !persistedIsNonChat ? persisted.model : defaultModel;
         const resolvedThought: ThoughtLevel =
           persisted && ["low", "medium", "high"].includes(persisted.thoughtLevel)
             ? persisted.thoughtLevel
@@ -835,7 +957,7 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
           thoughtLevel: resolvedThought,
           mode: resolvedMode,
           executor: createExecutor(sessionId, resolvedCwd, mcpServers),
-          messages: persisted?.messages ? [...persisted.messages] : [],
+          messages: persisted?.messages ? sanitizeMessageHistory(persisted.messages) : [],
           activeAbort: null,
           activePromise: null,
         };
@@ -878,6 +1000,15 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       if (!modelId) {
         throw new RpcError(-32602, "Model ID cannot be empty.");
       }
+      const nonChat = findNonChatModel(modelId);
+      if (nonChat || isLikelyNonChatModel({ slug: modelId })) {
+        const endpoints = nonChat?.supportedEndpoints?.join(", ");
+        const endpointNote = endpoints ? ` (supported endpoints: ${endpoints})` : "";
+        throw new RpcError(
+          -32602,
+          `Model '${modelId}' is not a chat-completions model${endpointNote} and cannot be used in chat.`,
+        );
+      }
       session.model = modelId;
       writePersistedSession(dataDir, session);
       return {};
@@ -907,6 +1038,15 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       const value = String(params.value ?? "").trim();
       if (configId === "model") {
         if (!value) throw new RpcError(-32602, "Model ID cannot be empty.");
+        const nonChat = findNonChatModel(value);
+        if (nonChat || isLikelyNonChatModel({ slug: value })) {
+          const endpoints = nonChat?.supportedEndpoints?.join(", ");
+          const endpointNote = endpoints ? ` (supported endpoints: ${endpoints})` : "";
+          throw new RpcError(
+            -32602,
+            `Model '${value}' is not a chat-completions model${endpointNote} and cannot be used in chat.`,
+          );
+        }
         session.model = value;
       } else if (configId === "thought_level") {
         if (!["low", "medium", "high"].includes(value)) {
@@ -944,24 +1084,38 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
     }
 
     if (!apiKey) {
-      writeMessage({
-        id: requestId,
-        error: {
-          code: -32000,
-          message: `Nvidia Build API key is required for ${label}. Add your nvapi-... key in Settings → Providers → ${label} → Config or NVIDIA_API_KEY.`,
-        },
-      });
+      writeError(
+        requestId,
+        -32000,
+        `Nvidia Build API key is required for ${label}. Add your nvapi-... key in Settings → Providers → ${label} → Config or NVIDIA_API_KEY.`,
+      );
+      return;
+    }
+
+    if (lastCatalogAuthRejected) {
+      writeError(
+        requestId,
+        -32000,
+        `Nvidia Build authentication failed (${lastCatalogErrorMessage ?? "rejected by server"}). Check your NVIDIA_API_KEY in Provider Settings.`,
+      );
+      return;
+    }
+
+    const nonChatEntry = findNonChatModel(session.model);
+    if (nonChatEntry || isLikelyNonChatModel({ slug: session.model })) {
+      const endpoints = nonChatEntry?.supportedEndpoints?.join(", ");
+      const endpointNote = endpoints ? ` (supported endpoints: ${endpoints})` : "";
+      writeError(
+        requestId,
+        -32602,
+        `Model '${session.model}' is not a chat-completions model${endpointNote} and cannot be used in chat. Switch to a chat model such as nvidia/nemotron-3.5-super-vl-120b-a12b, nvidia/nemotron-3.5-lightning-30b-a3b, or qwen/qwen4-35b-a3b.`,
+        { model: session.model },
+      );
       return;
     }
 
     if (session.activeAbort) {
-      writeMessage({
-        id: requestId,
-        error: {
-          code: -32603,
-          message: "Another prompt turn is already in progress on this session.",
-        },
-      });
+      writeError(requestId, -32603, "Another prompt turn is already in progress on this session.");
       return;
     }
 
@@ -977,6 +1131,15 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       }
 
       const modelMeta = findModel(session.model);
+      if (imageDataUrls.length > 0 && modelMeta?.supportsVision === false) {
+        writeError(
+          requestId,
+          -32602,
+          `Model '${session.model}' does not support image inputs. Switch to a vision model such as nvidia/nemotron-3.5-super-vl-120b-a12b or qwen/qwen4-35b-a3b.`,
+          { model: session.model },
+        );
+        return;
+      }
       const useTools = session.mode !== "chat";
       let useNativeTools = useTools && (modelMeta?.supportsTools ?? true);
       const reasoningEffort =
@@ -1020,9 +1183,12 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
             : await buildFallbackSystemPrompt()
           : `You are a helpful assistant running inside T3 Code via ${label}. Format answers cleanly in GitHub-Flavored Markdown.`;
 
+        const historyMessages = useNativeTools
+          ? sanitizeMessageHistory(session.messages)
+          : flattenMessagesWithoutNativeTools(session.messages);
         const requestMessages: OpenAiChatMessage[] = [
           { role: "system", content: systemContent },
-          ...session.messages,
+          ...historyMessages,
         ];
 
         let completionResult;
@@ -1064,6 +1230,9 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
           session.messages.push({
             role: "assistant",
             content: completionResult.content || null,
+            ...(completionResult.reasoningContent
+              ? { reasoning_content: completionResult.reasoningContent }
+              : {}),
             tool_calls: completionResult.toolCalls,
           });
 
@@ -1158,10 +1327,10 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       if (error instanceof NvidiaCancelledError || abortController.signal.aborted) {
         writeMessage({ id: requestId, result: { stopReason: "cancelled" } });
       } else if (error instanceof NvidiaAuthError) {
-        writeMessage({ id: requestId, error: { code: -32000, message: error.message } });
+        writeError(requestId, -32000, error.message, { model: session.model });
       } else {
         const message = error instanceof Error ? error.message : String(error);
-        writeMessage({ id: requestId, error: { code: -32603, message } });
+        writeError(requestId, -32603, message, { model: session.model });
       }
     } finally {
       if (session.activeAbort === abortController) {
@@ -1236,10 +1405,10 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
     } catch (error) {
       if (msg.id !== undefined && msg.id !== null) {
         if (error instanceof RpcError) {
-          writeMessage({ id: msg.id, error: { code: error.code, message: error.message } });
+          writeError(msg.id, error.code, error.message);
         } else {
           const message = error instanceof Error ? error.message : String(error);
-          writeMessage({ id: msg.id, error: { code: -32603, message } });
+          writeError(msg.id, -32603, message);
         }
       }
     }

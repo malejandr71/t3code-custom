@@ -177,7 +177,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
   [PI_DRIVER_KIND]: "default",
   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
   [OPENCODE_2_DRIVER_KIND]: "opencode/big-pickle",
-  [NVIDIA_BUILD_DRIVER_KIND]: "moonshotai/kimi-k3.1-pro",
+  [NVIDIA_BUILD_DRIVER_KIND]: "nvidia/nemotron-3.5-super-vl-120b-a12b",
   [ProviderDriverKind.make("antigravity")]: ANTIGRAVITY_DEFAULT_MODEL,
 };
 

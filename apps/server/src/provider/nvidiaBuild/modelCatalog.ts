@@ -19,6 +19,7 @@ export interface NvidiaBuildModelEntry {
 
 export interface NvidiaBuildCatalogResult {
   readonly models: ReadonlyArray<NvidiaBuildModelEntry>;
+  readonly nonChatModels: ReadonlyArray<NvidiaBuildModelEntry>;
   readonly source: "live" | "cache" | "fallback";
   readonly authRejected: boolean;
   readonly errorMessage?: string;
@@ -35,25 +36,36 @@ interface RawNvidiaModel {
 }
 
 const PREFERRED_DEFAULT_SLUGS: ReadonlyArray<string> = [
-  "moonshotai/kimi-k3.1-pro",
-  "qwen/qwen4-35b-a3b",
-  "nvidia/nemotron-3-ultra-550b-a55b",
   "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "qwen/qwen4-35b-a3b",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  "poolside/laguna-xs-2.1",
+  "moonshotai/kimi-k3.1-pro",
+  "nvidia/nemotron-3-ultra-550b-a55b",
   "z-ai/glm-5.3-flash",
   "minimaxai/minimax-m3.1-flash",
 ];
 
 export const FALLBACK_NVIDIA_BUILD_MODELS: ReadonlyArray<NvidiaBuildModelEntry> = [
   {
-    slug: "moonshotai/kimi-k3.1-pro",
-    name: "moonshotai/kimi-k3.1-pro",
-    shortName: "kimi-k3.1-pro",
-    ownedBy: "moonshotai",
-    contextWindow: 1048576,
+    slug: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    name: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    shortName: "nemotron-3.5-super-vl-120b-a12b",
+    ownedBy: "nvidia",
     supportsTools: true,
     supportsThinking: true,
     supportsVision: true,
     isDefault: true,
+  },
+  {
+    slug: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    name: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    shortName: "nemotron-3.5-lightning-30b-a3b",
+    ownedBy: "nvidia",
+    supportsTools: true,
+    supportsThinking: true,
+    supportsVision: false,
   },
   {
     slug: "qwen/qwen4-35b-a3b",
@@ -66,40 +78,32 @@ export const FALLBACK_NVIDIA_BUILD_MODELS: ReadonlyArray<NvidiaBuildModelEntry> 
     supportsVision: true,
   },
   {
-    slug: "nvidia/nemotron-3-ultra-550b-a55b",
-    name: "nvidia/nemotron-3-ultra-550b-a55b",
-    shortName: "nemotron-3-ultra-550b-a55b",
+    slug: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    name: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    shortName: "nemotron-3-nano-omni-30b-a3b-reasoning",
     ownedBy: "nvidia",
     supportsTools: true,
     supportsThinking: true,
     supportsVision: false,
   },
   {
-    slug: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    name: "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    shortName: "nemotron-3.5-super-vl-120b-a12b",
-    ownedBy: "nvidia",
+    slug: "poolside/laguna-xs-2.1",
+    name: "poolside/laguna-xs-2.1",
+    shortName: "laguna-xs-2.1",
+    ownedBy: "poolside",
+    supportsTools: true,
+    supportsThinking: false,
+    supportsVision: false,
+  },
+  {
+    slug: "moonshotai/kimi-k3.1-pro",
+    name: "moonshotai/kimi-k3.1-pro",
+    shortName: "kimi-k3.1-pro",
+    ownedBy: "moonshotai",
+    contextWindow: 1048576,
     supportsTools: true,
     supportsThinking: true,
     supportsVision: true,
-  },
-  {
-    slug: "z-ai/glm-5.3-flash",
-    name: "z-ai/glm-5.3-flash",
-    shortName: "glm-5.3-flash",
-    ownedBy: "z-ai",
-    supportsTools: true,
-    supportsThinking: true,
-    supportsVision: false,
-  },
-  {
-    slug: "minimaxai/minimax-m3.1-flash",
-    name: "minimaxai/minimax-m3.1-flash",
-    shortName: "minimax-m3.1-flash",
-    ownedBy: "minimaxai",
-    supportsTools: true,
-    supportsThinking: true,
-    supportsVision: false,
   },
 ];
 
@@ -116,12 +120,20 @@ function shortModelLabel(id: string): string {
   return tail || id;
 }
 
-function isLikelyNonChatModel(entry: NvidiaBuildModelEntry): boolean {
+export function isLikelyNonChatModel(
+  entry: Pick<NvidiaBuildModelEntry, "slug" | "supportedEndpoints"> & {
+    readonly modelType?: string;
+  },
+): boolean {
   if (
     entry.supportedEndpoints &&
     entry.supportedEndpoints.length > 0 &&
     !entry.supportedEndpoints.includes("/v1/chat/completions")
   ) {
+    return true;
+  }
+  const modelType = entry.modelType?.toLowerCase() ?? "";
+  if (modelType === "embedding" || modelType === "rerank" || modelType === "decision") {
     return true;
   }
   const lower = entry.slug.toLowerCase();
@@ -131,17 +143,31 @@ function isLikelyNonChatModel(entry: NvidiaBuildModelEntry): boolean {
     lower.includes("rerank") ||
     lower.includes("nemoretriever") ||
     lower.includes("gliner") ||
-    lower.includes("video-detector")
+    lower.includes("video-detector") ||
+    lower.includes("decision") ||
+    lower.includes("decider")
   );
 }
 
 export function parseNvidiaModelsPayload(rawJson: unknown): ReadonlyArray<NvidiaBuildModelEntry> {
-  if (typeof rawJson !== "object" || rawJson === null) return [];
+  return splitNvidiaModelsPayload(rawJson).chatModels;
+}
+
+export function splitNvidiaModelsPayload(rawJson: unknown): {
+  readonly chatModels: ReadonlyArray<NvidiaBuildModelEntry>;
+  readonly nonChatModels: ReadonlyArray<NvidiaBuildModelEntry>;
+} {
+  if (typeof rawJson !== "object" || rawJson === null) {
+    return { chatModels: [], nonChatModels: [] };
+  }
   const data = (rawJson as { readonly data?: unknown }).data;
-  if (!Array.isArray(data)) return [];
+  if (!Array.isArray(data)) {
+    return { chatModels: [], nonChatModels: [] };
+  }
 
   const seen = new Set<string>();
-  const parsed: NvidiaBuildModelEntry[] = [];
+  const chatModels: NvidiaBuildModelEntry[] = [];
+  const nonChatModels: NvidiaBuildModelEntry[] = [];
 
   for (const item of data) {
     if (typeof item !== "object" || item === null) continue;
@@ -165,25 +191,22 @@ export function parseNvidiaModelsPayload(rawJson: unknown): ReadonlyArray<Nvidia
       ? raw.supported_endpoints.filter((ep): ep is string => typeof ep === "string")
       : undefined;
     const modelType = typeof raw.model_type === "string" ? raw.model_type.toLowerCase() : "";
+    const nonChat = isLikelyNonChatModel({
+      slug,
+      ...(supportedEndpoints ? { supportedEndpoints } : {}),
+      ...(modelType ? { modelType } : {}),
+    });
     const supportsVision = modelType === "vlm" || slug.toLowerCase().includes("-vl");
     const supportsTools =
       typeof raw.supports_tools === "boolean"
         ? raw.supports_tools
-        : !isLikelyNonChatModel({
-            slug,
-            name: slug,
-            shortName: shortModelLabel(slug),
-            supportsTools: false,
-            supportsThinking: false,
-            supportsVision,
-            ...(supportedEndpoints ? { supportedEndpoints } : {}),
-          });
+        : !nonChat && !/guard|riva-translate|starcoder2|ising-calibration/i.test(slug);
     const supportsThinking =
       typeof raw.supports_thinking === "boolean"
         ? raw.supports_thinking
-        : /reason|thinking|r1|kimi|qwen|nemotron|glm/i.test(slug);
+        : !nonChat && /reason|thinking|r1|kimi|qwen|nemotron|glm/i.test(slug);
 
-    parsed.push({
+    const entry: NvidiaBuildModelEntry = {
       slug,
       name: slug,
       shortName: shortModelLabel(slug),
@@ -193,10 +216,19 @@ export function parseNvidiaModelsPayload(rawJson: unknown): ReadonlyArray<Nvidia
       supportsThinking,
       supportsVision,
       ...(supportedEndpoints && supportedEndpoints.length > 0 ? { supportedEndpoints } : {}),
-    });
+    };
+
+    if (nonChat) {
+      nonChatModels.push(entry);
+    } else {
+      chatModels.push(entry);
+    }
   }
 
-  return sortAndMarkDefaultModels(parsed);
+  return {
+    chatModels: sortAndMarkDefaultModels(chatModels),
+    nonChatModels: nonChatModels.sort((a, b) => a.slug.localeCompare(b.slug)),
+  };
 }
 
 function sortAndMarkDefaultModels(
@@ -227,23 +259,36 @@ function sortAndMarkDefaultModels(
   );
 }
 
-function readModelCache(
-  cacheFile: string | undefined,
-): ReadonlyArray<NvidiaBuildModelEntry> | null {
+function readModelCache(cacheFile: string | undefined): {
+  readonly models: ReadonlyArray<NvidiaBuildModelEntry>;
+  readonly nonChatModels: ReadonlyArray<NvidiaBuildModelEntry>;
+} | null {
   if (!cacheFile) return null;
   try {
     const raw = JSON.parse(NodeFS.readFileSync(cacheFile, "utf8")) as {
       readonly models?: unknown;
+      readonly nonChatModels?: unknown;
     };
     if (!Array.isArray(raw.models) || raw.models.length === 0) return null;
-    const valid = raw.models.filter(
-      (item): item is NvidiaBuildModelEntry =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as NvidiaBuildModelEntry).slug === "string" &&
-        (item as NvidiaBuildModelEntry).slug.trim().length > 0,
-    );
-    return valid.length > 0 ? sortAndMarkDefaultModels(valid) : null;
+    const isValid = (item: unknown): item is NvidiaBuildModelEntry =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as NvidiaBuildModelEntry).slug === "string" &&
+      (item as NvidiaBuildModelEntry).slug.trim().length > 0;
+
+    const rawModels = raw.models.filter(isValid);
+    const rawNonChat = Array.isArray(raw.nonChatModels) ? raw.nonChatModels.filter(isValid) : [];
+    const models = rawModels.filter((entry) => !isLikelyNonChatModel(entry));
+    const nonChatBySlug = new Map<string, NvidiaBuildModelEntry>();
+    for (const entry of [...rawModels.filter((e) => isLikelyNonChatModel(e)), ...rawNonChat]) {
+      nonChatBySlug.set(entry.slug, entry);
+    }
+    return models.length > 0
+      ? {
+          models: sortAndMarkDefaultModels(models),
+          nonChatModels: [...nonChatBySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug)),
+        }
+      : null;
   } catch {
     return null;
   }
@@ -252,6 +297,7 @@ function readModelCache(
 function writeModelCache(
   cacheFile: string | undefined,
   models: ReadonlyArray<NvidiaBuildModelEntry>,
+  nonChatModels: ReadonlyArray<NvidiaBuildModelEntry>,
 ): void {
   if (!cacheFile || models.length === 0) return;
   try {
@@ -259,7 +305,8 @@ function writeModelCache(
     const tmp = `${cacheFile}.tmp-${process.pid}-${Date.now()}`;
     NodeFS.writeFileSync(
       tmp,
-      `${JSON.stringify({ updatedAt: new Date().toISOString(), models }, null, 2)}\n`,
+      `${JSON.stringify({ updatedAt: new Date().toISOString(), models, nonChatModels }, null, 2)}
+`,
       { mode: 0o600 },
     );
     NodeFS.renameSync(tmp, cacheFile);
@@ -272,7 +319,11 @@ async function queryModelsEndpoint(
   baseUrl: string,
   apiKey: string | undefined,
 ): Promise<
-  | { readonly ok: true; readonly models: ReadonlyArray<NvidiaBuildModelEntry> }
+  | {
+      readonly ok: true;
+      readonly models: ReadonlyArray<NvidiaBuildModelEntry>;
+      readonly nonChatModels: ReadonlyArray<NvidiaBuildModelEntry>;
+    }
   | { readonly ok: false; readonly status: number; readonly message: string }
 > {
   const headers: Record<string, string> = {
@@ -296,15 +347,15 @@ async function queryModelsEndpoint(
       };
     }
     const json = (await response.json()) as unknown;
-    const models = parseNvidiaModelsPayload(json);
-    if (models.length === 0) {
+    const { chatModels, nonChatModels } = splitNvidiaModelsPayload(json);
+    if (chatModels.length === 0) {
       return {
         ok: false,
         status: 200,
-        message: "Nvidia Build /models returned an empty model list.",
+        message: "Nvidia Build /models returned no chat-compatible models.",
       };
     }
-    return { ok: true, models };
+    return { ok: true, models: chatModels, nonChatModels };
   } catch (error) {
     return {
       ok: false,
@@ -324,9 +375,10 @@ export async function fetchNvidiaBuildModels(input: {
 
   const primary = await queryModelsEndpoint(baseUrl, apiKey);
   if (primary.ok) {
-    writeModelCache(input.cacheFile, primary.models);
+    writeModelCache(input.cacheFile, primary.models, primary.nonChatModels);
     return {
       models: primary.models,
+      nonChatModels: primary.nonChatModels,
       source: "live",
       authRejected: false,
     };
@@ -338,9 +390,10 @@ export async function fetchNvidiaBuildModels(input: {
   if (authRejected) {
     const unauthenticated = await queryModelsEndpoint(baseUrl, undefined);
     if (unauthenticated.ok) {
-      writeModelCache(input.cacheFile, unauthenticated.models);
+      writeModelCache(input.cacheFile, unauthenticated.models, unauthenticated.nonChatModels);
       return {
         models: unauthenticated.models,
+        nonChatModels: unauthenticated.nonChatModels,
         source: "live",
         authRejected: true,
         errorMessage: primary.message,
@@ -351,7 +404,8 @@ export async function fetchNvidiaBuildModels(input: {
   const cached = readModelCache(input.cacheFile);
   if (cached) {
     return {
-      models: cached,
+      models: cached.models,
+      nonChatModels: cached.nonChatModels,
       source: "cache",
       authRejected,
       errorMessage: primary.message,
@@ -360,6 +414,7 @@ export async function fetchNvidiaBuildModels(input: {
 
   return {
     models: FALLBACK_NVIDIA_BUILD_MODELS,
+    nonChatModels: [],
     source: "fallback",
     authRejected,
     errorMessage: primary.message,

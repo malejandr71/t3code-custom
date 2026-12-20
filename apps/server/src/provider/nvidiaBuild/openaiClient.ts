@@ -14,6 +14,13 @@ export class NvidiaCancelledError extends Error {
   }
 }
 
+export class NvidiaStreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NvidiaStreamError";
+  }
+}
+
 export class NvidiaToolsUnsupportedError extends Error {
   constructor(message: string) {
     super(message);
@@ -40,6 +47,7 @@ export type OpenAiChatMessage =
   | {
       readonly role: "assistant";
       readonly content: string | null;
+      readonly reasoning_content?: string;
       readonly tool_calls?: ReadonlyArray<OpenAiToolCall>;
     }
   | {
@@ -65,6 +73,7 @@ export interface StreamChatCompletionInput {
   readonly tools?: ReadonlyArray<OpenAiToolDefinition>;
   readonly reasoningEffort?: "low" | "medium" | "high" | undefined;
   readonly maxTokens?: number;
+  readonly retryBaseDelayMs?: number;
   readonly signal?: AbortSignal;
   readonly onDelta?: (textDelta: string) => void;
   readonly onThought?: (thoughtDelta: string) => void;
@@ -117,6 +126,22 @@ function parseErrorMessage(bodyText: string, status: number): string {
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 1_200;
 const REQUEST_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_TOKENS = 16_384;
+const FALLBACK_MAX_TOKENS = 4_096;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+function parseRetryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+  }
+  const at = Date.parse(value);
+  if (!Number.isNaN(at)) {
+    return Math.min(Math.max(at - Date.now(), 0), MAX_RETRY_AFTER_MS);
+  }
+  return undefined;
+}
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 function isRetryableNetworkError(err: unknown): boolean {
@@ -168,9 +193,11 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 export async function streamNvidiaChatCompletion(
   input: StreamChatCompletionInput,
 ): Promise<StreamChatCompletionResult> {
+  const baseDelayMs = input.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
   const attempt = async (
     includeReasoningEffort: boolean,
     retryIndex: number,
+    maxTokens: number,
   ): Promise<StreamChatCompletionResult> => {
     if (input.signal?.aborted) {
       throw new NvidiaCancelledError();
@@ -180,7 +207,7 @@ export async function streamNvidiaChatCompletion(
       model: input.model,
       messages: input.messages,
       stream: true,
-      max_tokens: input.maxTokens ?? 16_384,
+      max_tokens: maxTokens,
       ...(input.tools && input.tools.length > 0 ? { tools: input.tools, tool_choice: "auto" } : {}),
       ...(includeReasoningEffort && input.reasoningEffort
         ? { reasoning_effort: input.reasoningEffort }
@@ -216,8 +243,8 @@ export async function streamNvidiaChatCompletion(
         retryIndex + 1 < MAX_RETRY_ATTEMPTS &&
         (timeoutController.signal.aborted || isRetryableNetworkError(error))
       ) {
-        await sleepWithAbort(RETRY_BASE_DELAY_MS * 2 ** retryIndex, input.signal);
-        return attempt(includeReasoningEffort, retryIndex + 1);
+        await sleepWithAbort(baseDelayMs * 2 ** retryIndex, input.signal);
+        return attempt(includeReasoningEffort, retryIndex + 1, maxTokens);
       }
       if (isAbortError(error) && !timeoutController.signal.aborted) {
         throw new NvidiaCancelledError();
@@ -243,8 +270,9 @@ export async function streamNvidiaChatCompletion(
       }
 
       if (RETRYABLE_HTTP_STATUSES.has(response.status) && retryIndex + 1 < MAX_RETRY_ATTEMPTS) {
-        await sleepWithAbort(RETRY_BASE_DELAY_MS * 2 ** retryIndex, input.signal);
-        return attempt(includeReasoningEffort, retryIndex + 1);
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        await sleepWithAbort(retryAfterMs ?? baseDelayMs * 2 ** retryIndex, input.signal);
+        return attempt(includeReasoningEffort, retryIndex + 1, maxTokens);
       }
 
       if (
@@ -253,7 +281,27 @@ export async function streamNvidiaChatCompletion(
         (response.status === 400 || response.status === 422) &&
         /reasoning_effort|extra_forbidden|unrecognized|unknown field|unsupported/i.test(detail)
       ) {
-        return attempt(false, retryIndex);
+        return attempt(false, retryIndex, maxTokens);
+      }
+
+      if (
+        (response.status === 400 || response.status === 422) &&
+        maxTokens > FALLBACK_MAX_TOKENS &&
+        /max_tokens|max_completion_tokens|context length|maximum context/i.test(detail)
+      ) {
+        return attempt(includeReasoningEffort, retryIndex, FALLBACK_MAX_TOKENS);
+      }
+
+      if (/\bDEGRADED\b/.test(detail)) {
+        throw new Error(
+          `Model '${input.model}' is currently degraded on NVIDIA servers and cannot be invoked right now. Pick another model or retry later. (${detail})`,
+        );
+      }
+
+      if (response.status === 404 && /not found for account/i.test(detail)) {
+        throw new Error(
+          `Model '${input.model}' is not available for your account on Nvidia Build. Pick another model. (${detail})`,
+        );
       }
 
       if (
@@ -363,7 +411,7 @@ export async function streamNvidiaChatCompletion(
           typeof (parsed.error as { message?: unknown }).message === "string"
             ? (parsed.error as { message: string }).message
             : JSON.stringify(parsed.error);
-        throw new Error(`Nvidia Build stream error: ${msg}`);
+        throw new NvidiaStreamError(`Nvidia Build stream error: ${msg}`);
       }
 
       const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
@@ -426,8 +474,28 @@ export async function streamNvidiaChatCompletion(
       return false;
     };
 
+    const isJsonResponse = (response.headers.get("content-type") ?? "")
+      .toLowerCase()
+      .includes("application/json");
+
     try {
-      while (true) {
+      if (isJsonResponse) {
+        let rawBody = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          rawBody += decoder.decode(value, { stream: true });
+        }
+        rawBody += decoder.decode();
+        let compact: string;
+        try {
+          compact = JSON.stringify(JSON.parse(rawBody));
+        } catch {
+          throw new Error(`Nvidia Build API returned invalid JSON: ${rawBody.slice(0, 400)}`);
+        }
+        processSseEvent(`data: ${compact}`);
+      }
+      while (!isJsonResponse) {
         const { done, value } = await reader.read();
         if (done) break;
         sseBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
@@ -452,6 +520,16 @@ export async function streamNvidiaChatCompletion(
     } catch (error) {
       if (input.signal?.aborted || isAbortError(error)) {
         throw new NvidiaCancelledError();
+      }
+      if (
+        error instanceof NvidiaStreamError &&
+        includeReasoningEffort &&
+        input.reasoningEffort &&
+        fullContent === "" &&
+        fullReasoning === "" &&
+        toolCallAccum.size === 0
+      ) {
+        return attempt(false, retryIndex, maxTokens);
       }
       throw error;
     }
@@ -486,5 +564,5 @@ export async function streamNvidiaChatCompletion(
     };
   };
 
-  return attempt(true, 0);
+  return attempt(true, 0, input.maxTokens ?? DEFAULT_MAX_TOKENS);
 }

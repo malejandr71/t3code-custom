@@ -30,7 +30,7 @@ const CUSTOM_MODEL_PLACEHOLDER_BY_KIND: Partial<Record<ProviderDriverKind, strin
   [ProviderDriverKind.make("chatgptWeb")]: "chatgpt-web/gpt-6.2-sol",
   [ProviderDriverKind.make("googleGemini")]: "gemini-4-neon",
   [ProviderDriverKind.make("googleFlow")]: "gemini-omni-1.2-flash",
-  [ProviderDriverKind.make("nvidiaBuild")]: "moonshotai/kimi-k3.1-pro",
+  [ProviderDriverKind.make("nvidiaBuild")]: "nvidia/nemotron-3.5-super-vl-120b-a12b",
   [ProviderDriverKind.make("pi")]: "anthropic/claude-sonnet-5",
 };
 
