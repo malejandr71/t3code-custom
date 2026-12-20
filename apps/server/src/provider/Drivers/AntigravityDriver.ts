@@ -32,6 +32,7 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import { HttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -93,6 +94,7 @@ import {
   makeAntigravityProvider,
 } from "../AntigravityProvider.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
+import { makeGeminiWebUsageProbe } from "../geminiWebUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
@@ -428,6 +430,8 @@ export const AntigravityDriver: ProviderDriver<
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    // Only a Gemini Web account reads usage over HTTP, from its local gateway.
+    const httpClient = Option.getOrUndefined(yield* Effect.serviceOption(HttpClient.HttpClient));
     const host = yield* ProviderHost.ProviderHost;
     const selfInvocation = yield* resolveSelfInvocation();
     const driverScope = yield* Effect.scope;
@@ -1195,16 +1199,26 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
-    const usage = yield* makeAntigravityUsageProbe({
-      profileDirectory,
-      authMethod: auth.authMethod,
-      environment: processEnvironment,
-      executable: installation.acquire(settings.binaryPath, processEnvironment),
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(Path.Path, path),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    );
+    // A Gemini Web account has no Antigravity quota; its gateway reads Gemini's own usage page.
+    const usage =
+      geminiWebHome !== undefined &&
+      geminiWebGateway?.port !== undefined &&
+      geminiWebGateway.apiKey !== undefined &&
+      httpClient !== undefined
+        ? yield* makeGeminiWebUsageProbe({
+            port: geminiWebGateway.port,
+            apiKey: geminiWebGateway.apiKey,
+          }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient))
+        : yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: auth.authMethod,
+            environment: processEnvironment,
+            executable: installation.acquire(settings.binaryPath, processEnvironment),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
     const provider = yield* makeAntigravityProvider(settings, {
       environment: processEnvironment,
       stampIdentity: classifyModels,
