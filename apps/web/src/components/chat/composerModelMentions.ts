@@ -1,6 +1,7 @@
 import { rankComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
 import type { ProviderInstanceId } from "@t3tools/contracts";
 
+import { providerModelKey } from "../../modelOrdering";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { getDisplayModelName, type ModelEsque } from "./providerIconUtils";
@@ -11,6 +12,8 @@ export function matchComposerModelItems(input: {
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   readonly query: string;
+  /** `providerModelKey(instanceId, slug)` of the user's favorite models. */
+  readonly favoriteKeys?: ReadonlySet<string>;
 }): ComposerModelItem[] {
   const candidates: Array<{ entry: ProviderInstanceEntry; option: ModelEsque }> = [];
   for (const entry of input.instanceEntries) {
@@ -29,6 +32,7 @@ export function matchComposerModelItems(input: {
     ...(option.subProvider ? { subProvider: option.subProvider } : {}),
     driverKind: entry.driverKind,
     providerDisplayName: entry.displayName,
+    isFavorite: input.favoriteKeys?.has(providerModelKey(entry.instanceId, option.slug)) === true,
   })).map(({ entry, option }) => ({
     id: `model:${entry.instanceId}:${option.slug}`,
     type: "model",

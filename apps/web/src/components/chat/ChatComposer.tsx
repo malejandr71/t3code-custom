@@ -78,6 +78,8 @@ import { projectEnvironment } from "../../state/projects";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@t3tools/client-runtime/composer-model-mentions";
+import { useEnvironmentModelPreferences } from "~/hooks/useSettings";
+import { providerModelKey } from "../../modelOrdering";
 import { isPasteAsTextShortcut } from "@t3tools/client-runtime/text-paste";
 import {
   detectPastedSecrets,
@@ -1351,6 +1353,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     );
   }
 
+  const { favorites: favoriteModels } = useEnvironmentModelPreferences(environmentId);
+  const favoriteModelKeys = new Set(
+    favoriteModels.map((favorite) => providerModelKey(favorite.provider, favorite.model)),
+  );
+
   const selectedModelForPickerWithCustomFallback = (() => {
     const currentOptions = modelOptionsByInstance.get(selectedInstanceId) ?? [];
     return currentOptions.some((option) => option.slug === selectedModelForPicker)
@@ -1538,7 +1545,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
     workspaceSkillsScanning,
     questionAttachmentTarget,
-    modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
+    modelMentions: {
+      instanceEntries: providerInstanceEntries,
+      modelOptionsByInstance,
+      favoriteKeys: favoriteModelKeys,
+    },
   });
 
   const composerMenuOpen = Boolean(composerTrigger);

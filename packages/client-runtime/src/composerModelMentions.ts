@@ -40,7 +40,13 @@ export function rankComposerModelMentions<T>(
       return tokens.every((token) => token.test(haystack));
     });
     const ranked = rankModelPickerSearch(literal, words, toSearchable);
-    if (ranked.length > 0) return ranked.slice(0, COMPOSER_MODEL_MENTION_LIMIT);
+    // A starred model is the one the user means when several instances serve the same name,
+    // e.g. two accounts' Neon: it comes first even when another instance's name matches exactly.
+    const favoritesFirst = [
+      ...ranked.filter((candidate) => toSearchable(candidate).isFavorite === true),
+      ...ranked.filter((candidate) => toSearchable(candidate).isFavorite !== true),
+    ];
+    if (favoritesFirst.length > 0) return favoritesFirst.slice(0, COMPOSER_MODEL_MENTION_LIMIT);
   }
   return [];
 }
