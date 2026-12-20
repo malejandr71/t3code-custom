@@ -967,6 +967,7 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
 
     const abortController = new AbortController();
     session.activeAbort = abortController;
+    const messagesBeforeTurn = session.messages.length;
 
     try {
       const { userText, imageDataUrls } = extractPromptContent(params.prompt);
@@ -1151,6 +1152,9 @@ export async function runNvidiaBuildAcpServer(): Promise<void> {
       writePersistedSession(dataDir, session);
       writeMessage({ id: requestId, result: { stopReason: "end_turn" } });
     } catch (error) {
+      if (session.messages.length > messagesBeforeTurn) {
+        session.messages.splice(messagesBeforeTurn);
+      }
       if (error instanceof NvidiaCancelledError || abortController.signal.aborted) {
         writeMessage({ id: requestId, result: { stopReason: "cancelled" } });
       } else if (error instanceof NvidiaAuthError) {

@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-date, effecttsgo/extends-native-error -- Standalone ACP worker process outside the Effect runtime.
+// oxlint-disable effecttsgo/global-fetch, effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/extends-native-error -- Standalone ACP worker process outside the Effect runtime.
 
 export class NvidiaAuthError extends Error {
   constructor(message: string) {
@@ -114,10 +114,64 @@ function parseErrorMessage(bodyText: string, status: number): string {
   return trimmed ? `HTTP ${status}: ${trimmed.slice(0, 400)}` : `HTTP ${status}`;
 }
 
+const MAX_RETRY_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 1_200;
+const REQUEST_TIMEOUT_MS = 120_000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+function isRetryableNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = `${err.name} ${err.message}`.toLowerCase();
+  if (
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnrefused") ||
+    msg.includes("socket hang up") ||
+    msg.includes("networkerror") ||
+    msg.includes("timeout")
+  ) {
+    return true;
+  }
+  const cause = (err as { readonly cause?: unknown }).cause;
+  return cause instanceof Error && isRetryableNetworkError(cause);
+}
+
+function formatFetchErrorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { readonly cause?: unknown }).cause;
+  if (cause instanceof Error && cause.message && cause.message !== error.message) {
+    return `${error.message} (${cause.message})`;
+  }
+  return error.message;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new NvidiaCancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new NvidiaCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export async function streamNvidiaChatCompletion(
   input: StreamChatCompletionInput,
 ): Promise<StreamChatCompletionResult> {
-  const attempt = async (includeReasoningEffort: boolean): Promise<StreamChatCompletionResult> => {
+  const attempt = async (
+    includeReasoningEffort: boolean,
+    retryIndex: number,
+  ): Promise<StreamChatCompletionResult> => {
     if (input.signal?.aborted) {
       throw new NvidiaCancelledError();
     }
@@ -133,6 +187,15 @@ export async function streamNvidiaChatCompletion(
         : {}),
     };
 
+    const timeoutController = new AbortController();
+    const timeoutTimer = setTimeout(() => {
+      timeoutController.abort(new Error(`Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`));
+    }, REQUEST_TIMEOUT_MS);
+    const onOuterAbort = () => {
+      timeoutController.abort(input.signal?.reason);
+    };
+    input.signal?.addEventListener("abort", onOuterAbort, { once: true });
+
     let response: Response;
     try {
       response = await fetch(`${input.baseUrl}/chat/completions`, {
@@ -143,16 +206,30 @@ export async function streamNvidiaChatCompletion(
           Authorization: `Bearer ${input.apiKey}`,
         },
         body: JSON.stringify(body),
-        ...(input.signal ? { signal: input.signal } : {}),
+        signal: timeoutController.signal,
       });
     } catch (error) {
-      if (input.signal?.aborted || isAbortError(error)) {
+      if (input.signal?.aborted) {
+        throw new NvidiaCancelledError();
+      }
+      if (
+        retryIndex + 1 < MAX_RETRY_ATTEMPTS &&
+        (timeoutController.signal.aborted || isRetryableNetworkError(error))
+      ) {
+        await sleepWithAbort(RETRY_BASE_DELAY_MS * 2 ** retryIndex, input.signal);
+        return attempt(includeReasoningEffort, retryIndex + 1);
+      }
+      if (isAbortError(error) && !timeoutController.signal.aborted) {
         throw new NvidiaCancelledError();
       }
       throw new Error(
-        `Failed to reach Nvidia Build API (${input.baseUrl}): ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to reach Nvidia Build API (${input.baseUrl}): ${formatFetchErrorDetail(error)}`,
         { cause: error },
       );
+    } finally {
+      // The timeout covers connecting and the response headers. The caller's abort stays linked
+      // so cancelling still stops the streamed body.
+      clearTimeout(timeoutTimer);
     }
 
     if (!response.ok) {
@@ -165,13 +242,18 @@ export async function streamNvidiaChatCompletion(
         );
       }
 
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && retryIndex + 1 < MAX_RETRY_ATTEMPTS) {
+        await sleepWithAbort(RETRY_BASE_DELAY_MS * 2 ** retryIndex, input.signal);
+        return attempt(includeReasoningEffort, retryIndex + 1);
+      }
+
       if (
         includeReasoningEffort &&
         input.reasoningEffort &&
         (response.status === 400 || response.status === 422) &&
         /reasoning_effort|extra_forbidden|unrecognized|unknown field|unsupported/i.test(detail)
       ) {
-        return attempt(false);
+        return attempt(false, retryIndex);
       }
 
       if (
@@ -404,5 +486,5 @@ export async function streamNvidiaChatCompletion(
     };
   };
 
-  return attempt(true);
+  return attempt(true, 0);
 }
