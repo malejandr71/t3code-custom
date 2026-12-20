@@ -10,8 +10,10 @@ import { afterEach, describe, it } from "vite-plus/test";
 import {
   DEFAULT_NVIDIA_BUILD_BASE_URL,
   fetchNvidiaBuildModels,
+  isLikelyNonChatModel,
   normalizeNvidiaBaseUrl,
   parseNvidiaModelsPayload,
+  splitNvidiaModelsPayload,
 } from "./modelCatalog.ts";
 import {
   NvidiaAuthError,
@@ -52,17 +54,27 @@ async function startMockServer(
 }
 
 describe("nvidiaBuild.modelCatalog", () => {
-  it("normalizes base URLs and preserves all returned models sorted by capability", () => {
+  it("normalizes base URLs, filters non-chat models, and picks a working default", () => {
     NodeAssert.equal(normalizeNvidiaBaseUrl(undefined), DEFAULT_NVIDIA_BUILD_BASE_URL);
     NodeAssert.equal(
       normalizeNvidiaBaseUrl("https://integrate.api.nvidia.com/v1///"),
       DEFAULT_NVIDIA_BUILD_BASE_URL,
     );
 
-    const parsed = parseNvidiaModelsPayload({
+    const payload = {
       object: "list",
       data: [
         { id: "nvidia/embed-qa-4", owned_by: "nvidia" },
+        {
+          id: "nvidia/nemotron-3.5-decision-8b",
+          owned_by: "nvidia",
+          supported_endpoints: ["/v1/decisions", "/v1/systemone"],
+        },
+        {
+          id: "perplexity-ai/pplx-decider-v1.3",
+          owned_by: "perplexity-ai",
+          supported_endpoints: ["/v1/decisions", "/v1/systemone"],
+        },
         {
           id: "qwen/qwen4-35b-a3b",
           owned_by: "qwen",
@@ -78,20 +90,49 @@ describe("nvidiaBuild.modelCatalog", () => {
           supports_tools: true,
           supports_thinking: true,
         },
+        {
+          id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+          owned_by: "nvidia",
+          model_type: "vlm",
+          supports_tools: true,
+          supports_thinking: true,
+        },
         { id: "google/gemma-3-12b-it", owned_by: "google" },
+        { id: "nvidia/llama-3.1-nemotron-safety-guard-8b-v3", owned_by: "nvidia" },
+        { id: "nvidia/riva-translate-4b-instruct-v2", owned_by: "nvidia" },
+        { id: "bigcode/starcoder2-15b", owned_by: "bigcode" },
       ],
-    });
+    };
 
-    NodeAssert.equal(parsed.length, 4);
-    NodeAssert.equal(parsed[0]?.slug, "moonshotai/kimi-k3.1-pro");
+    const split = splitNvidiaModelsPayload(payload);
+    NodeAssert.equal(split.chatModels.length, 7);
+    NodeAssert.equal(split.nonChatModels.length, 3);
+    NodeAssert.deepEqual(
+      split.nonChatModels.map((m) => m.slug),
+      ["nvidia/embed-qa-4", "nvidia/nemotron-3.5-decision-8b", "perplexity-ai/pplx-decider-v1.3"],
+    );
+
+    const parsed = parseNvidiaModelsPayload(payload);
+    NodeAssert.equal(parsed[0]?.slug, "nvidia/nemotron-3.5-super-vl-120b-a12b");
     NodeAssert.equal(parsed[0]?.isDefault, true);
     NodeAssert.equal(parsed[0]?.supportsVision, true);
     NodeAssert.equal(parsed[0]?.supportsTools, true);
     NodeAssert.equal(parsed[0]?.supportsThinking, true);
-    NodeAssert.equal(parsed[3]?.slug, "nvidia/embed-qa-4");
+
+    const guard = parsed.find((m) => m.slug === "nvidia/llama-3.1-nemotron-safety-guard-8b-v3");
+    const translate = parsed.find((m) => m.slug === "nvidia/riva-translate-4b-instruct-v2");
+    const starcoder = parsed.find((m) => m.slug === "bigcode/starcoder2-15b");
+    NodeAssert.equal(guard?.supportsTools, false);
+    NodeAssert.equal(translate?.supportsTools, false);
+    NodeAssert.equal(starcoder?.supportsTools, false);
+    NodeAssert.equal(isLikelyNonChatModel({ slug: "nvidia/nemotron-3.5-decision-8b" }), true);
+    NodeAssert.equal(
+      isLikelyNonChatModel({ slug: "nvidia/nemotron-3.5-super-vl-120b-a12b" }),
+      false,
+    );
   });
 
-  it("fetches live models from /models and caches them for offline fallback", async () => {
+  it("fetches live models from /models and filters non-chat entries from legacy caches", async () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "nv-catalog-"));
     tempDirs.push(tmpDir);
     const cacheFile = NodePath.join(tmpDir, "models-cache.json");
@@ -106,9 +147,13 @@ describe("nvidiaBuild.modelCatalog", () => {
             object: "list",
             data: [
               {
-                id: "nvidia/nemotron-3-ultra-550b-a55b",
+                id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 supports_tools: true,
                 supports_thinking: true,
+              },
+              {
+                id: "nvidia/nemotron-3.5-decision-8b",
+                supported_endpoints: ["/v1/decisions", "/v1/systemone"],
               },
               { id: "z-ai/glm-5.3-flash", supports_tools: true, supports_thinking: true },
             ],
@@ -129,19 +174,48 @@ describe("nvidiaBuild.modelCatalog", () => {
     NodeAssert.equal(live.source, "live");
     NodeAssert.equal(live.authRejected, false);
     NodeAssert.equal(live.models.length, 2);
+    NodeAssert.equal(live.nonChatModels.length, 1);
+    NodeAssert.equal(live.nonChatModels[0]?.slug, "nvidia/nemotron-3.5-decision-8b");
     NodeAssert.ok(NodeFS.existsSync(cacheFile));
 
-    // Close server and verify disk cache fallback works.
     await new Promise<void>((resolve) => {
       servers.pop()!.close(() => resolve());
     });
+    NodeFS.writeFileSync(
+      cacheFile,
+      JSON.stringify({
+        updatedAt: "2026-12-20T00:00:00Z",
+        models: [
+          {
+            slug: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            name: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            shortName: "nemotron-3.5-super-vl-120b-a12b",
+            supportsTools: true,
+            supportsThinking: true,
+            supportsVision: true,
+          },
+          {
+            slug: "nvidia/nemotron-3.5-decision-8b",
+            name: "nvidia/nemotron-3.5-decision-8b",
+            shortName: "nemotron-3.5-decision-8b",
+            supportedEndpoints: ["/v1/decisions", "/v1/systemone"],
+            supportsTools: false,
+            supportsThinking: false,
+            supportsVision: false,
+          },
+        ],
+      }),
+    );
     const cached = await fetchNvidiaBuildModels({
       baseUrl,
       apiKey: "nvapi-test-token",
       cacheFile,
     });
     NodeAssert.equal(cached.source, "cache");
-    NodeAssert.equal(cached.models.length, 2);
+    NodeAssert.equal(cached.models.length, 1);
+    NodeAssert.equal(cached.models[0]?.slug, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+    NodeAssert.equal(cached.nonChatModels.length, 1);
+    NodeAssert.equal(cached.nonChatModels[0]?.slug, "nvidia/nemotron-3.5-decision-8b");
   });
 });
 
@@ -196,7 +270,7 @@ describe("nvidiaBuild.openaiClient", () => {
     const result = await streamNvidiaChatCompletion({
       baseUrl,
       apiKey: "nvapi-test",
-      model: "moonshotai/kimi-k3.1-pro",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
       messages: [{ role: "user", content: "Hi" }],
       onThought: (d) => {
         thoughtStream += d;
@@ -216,6 +290,125 @@ describe("nvidiaBuild.openaiClient", () => {
     NodeAssert.equal(result.finishReason, "tool_calls");
   });
 
+  it("retries without reasoning_effort when an SSE 200 response emits invalid_request_error", async () => {
+    const seenEfforts: Array<unknown> = [];
+    const baseUrl = await startMockServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { reasoning_effort?: unknown };
+        seenEfforts.push(parsed.reasoning_effort);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (seenEfforts.length === 1) {
+          res.write(
+            `data: ${JSON.stringify({
+              error: { message: "Invalid request", type: "invalid_request_error", code: 400 },
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        res.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+
+    const result = await streamNvidiaChatCompletion({
+      baseUrl,
+      apiKey: "nvapi-test",
+      model: "qwen/qwen4-35b-a3b",
+      reasoningEffort: "medium",
+      messages: [{ role: "user", content: "Hi" }],
+    });
+
+    NodeAssert.deepEqual(seenEfforts, ["medium", undefined]);
+    NodeAssert.equal(result.content, "OK");
+  });
+
+  it("retries 429 honoring Retry-After and surfaces friendly DEGRADED/account errors", async () => {
+    let calls = 0;
+    const baseUrl = await startMockServer((_req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.5" });
+        res.end(JSON.stringify({ status: 429, title: "Too Many Requests" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Recovered" }, finish_reason: "stop" }] })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    const recovered = await streamNvidiaChatCompletion({
+      baseUrl,
+      apiKey: "nvapi-test",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      messages: [{ role: "user", content: "Hi" }],
+      retryBaseDelayMs: 10,
+    });
+    NodeAssert.equal(calls, 2);
+    NodeAssert.equal(recovered.content, "Recovered");
+
+    const degradedUrl = await startMockServer((_req, res) => {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: 400,
+          title: "Bad Request",
+          detail: "Function id 'abc': DEGRADED function cannot be invoked",
+        }),
+      );
+    });
+    await NodeAssert.rejects(
+      () =>
+        streamNvidiaChatCompletion({
+          baseUrl: degradedUrl,
+          apiKey: "nvapi-test",
+          model: "nvidia/nemotron-3-ultra-550b-a55b",
+          messages: [{ role: "user", content: "Hi" }],
+        }),
+      (err: unknown) => {
+        NodeAssert.ok(err instanceof Error);
+        NodeAssert.match(err.message, /degraded on NVIDIA servers/i);
+        return true;
+      },
+    );
+
+    const notFoundUrl = await startMockServer((_req, res) => {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          status: 404,
+          title: "Not Found",
+          detail: "Function 'xyz': Not found for account 'acct1'",
+        }),
+      );
+    });
+    await NodeAssert.rejects(
+      () =>
+        streamNvidiaChatCompletion({
+          baseUrl: notFoundUrl,
+          apiKey: "nvapi-test",
+          model: "google/gemma-3-12b-it",
+          messages: [{ role: "user", content: "Hi" }],
+        }),
+      (err: unknown) => {
+        NodeAssert.ok(err instanceof Error);
+        NodeAssert.match(err.message, /not available for your account/i);
+        return true;
+      },
+    );
+  });
+
   it("throws typed errors for 401 auth failure and unsupported tools", async () => {
     const authFailUrl = await startMockServer((_req, res) => {
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -226,7 +419,7 @@ describe("nvidiaBuild.openaiClient", () => {
         streamNvidiaChatCompletion({
           baseUrl: authFailUrl,
           apiKey: "nvapi-bad",
-          model: "google/gemma-3-4b-it",
+          model: "google/gemma-3-12b-it",
           messages: [{ role: "user", content: "Hi" }],
         }),
       NvidiaAuthError,
@@ -252,5 +445,39 @@ describe("nvidiaBuild.openaiClient", () => {
         }),
       NvidiaToolsUnsupportedError,
     );
+  });
+
+  it("falls back to lower max_tokens and parses application/json replies", async () => {
+    const seenMaxTokens: Array<number> = [];
+    const baseUrl = await startMockServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(body) as { max_tokens: number };
+        seenMaxTokens.push(parsed.max_tokens);
+        if (seenMaxTokens.length === 1) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "max_tokens exceeds limit" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: "JSON reply" }, finish_reason: "stop" }],
+          }),
+        );
+      });
+    });
+
+    const result = await streamNvidiaChatCompletion({
+      baseUrl,
+      apiKey: "nvapi-test",
+      model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      messages: [{ role: "user", content: "Hi" }],
+    });
+    NodeAssert.deepEqual(seenMaxTokens, [16_384, 4_096]);
+    NodeAssert.equal(result.content, "JSON reply");
   });
 });
