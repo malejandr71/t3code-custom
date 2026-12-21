@@ -168,14 +168,43 @@ export function geminiWebModels(
       label: level.label,
       description: level.description ?? undefined,
     }));
+    const title = record.title?.trim();
+    const aliases = [
+      ...(index === 0 ? [ANTIGRAVITY_DEFAULT_MODEL] : []),
+      ...geminiWebSharedAliases(title, slug),
+    ];
     return {
       slug,
-      name: record.title?.trim() || slug,
+      name: title ? geminiWebSharedName(title) : slug,
       isCustom: false,
-      ...(index === 0 ? { isDefault: true, aliases: [ANTIGRAVITY_DEFAULT_MODEL] } : {}),
+      ...(index === 0 ? { isDefault: true } : {}),
+      ...(aliases.length > 0 ? { aliases } : {}),
       capabilities: thinkingCapabilities(tier, levels),
     };
   });
+}
+
+/**
+ * Gemini Web titles a tier "Helium" where Antigravity lists the same model as "Gemini Helium".
+ * Both layers use the Antigravity name so one model reads the same under every account.
+ */
+function geminiWebSharedName(title: string): string {
+  return /^gemini\b/iu.test(title) ? title : `Gemini ${title}`;
+}
+
+/**
+ * The tier rides on another Antigravity ID (Helium on `gemini-4-hydrogen`), so also accept the ID
+ * Antigravity gives that model: `model:gemini_web_x/gemini-helium` then reaches the Web account.
+ */
+function geminiWebSharedAliases(title: string | undefined, slug: string): ReadonlyArray<string> {
+  if (!title) return [];
+  const words = title
+    .toLowerCase()
+    .replace(/^gemini\b/u, "")
+    .replace(/[^a-z0-9.]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  const alias = words ? `gemini-${words}` : "";
+  return alias && alias !== slug ? [alias] : [];
 }
 
 /** Reads the signed-in Gemini Web account and its models from the AGX home. */

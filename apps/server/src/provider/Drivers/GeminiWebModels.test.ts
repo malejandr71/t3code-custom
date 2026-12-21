@@ -41,12 +41,24 @@ describe("geminiWebModels", () => {
     NodeAssert.deepEqual(
       models.map((model) => [model.slug, model.name, model.isDefault === true]),
       [
-        ["gemini-4-neon", "Neon", true],
-        ["gemini-4-hydrogen", "Helium", false],
-        ["gemini-3.6-flash", "Auto", false],
+        ["gemini-4-neon", "Gemini Neon", true],
+        ["gemini-4-hydrogen", "Gemini Helium", false],
+        ["gemini-3.6-flash", "Gemini Auto", false],
       ],
     );
-    NodeAssert.deepEqual(models[0]?.aliases, ["antigravity-default"]);
+    NodeAssert.deepEqual(models[0]?.aliases, ["antigravity-default", "gemini-neon"]);
+  });
+
+  it("accepts Antigravity's ID for the same model, so a mention reaches the Web account", () => {
+    const [helium] = geminiWebModels([{ title: "Helium", mode_category: "MODE_CATEGORY_FAST" }]);
+    NodeAssert.equal(helium?.slug, "gemini-4-hydrogen");
+    NodeAssert.deepEqual(helium?.aliases, ["antigravity-default", "gemini-helium"]);
+  });
+
+  it("keeps a title that already names Gemini", () => {
+    const [pro] = geminiWebModels([{ title: "Gemini 3 Pro", mode_category: "MODE_CATEGORY_PRO" }]);
+    NodeAssert.equal(pro?.name, "Gemini 3 Pro");
+    NodeAssert.deepEqual(pro?.aliases, ["antigravity-default", "gemini-3-pro"]);
   });
 
   it("offers the thinking levels Gemini Web lists for each model, and none for Auto", () => {
@@ -78,7 +90,7 @@ describe("geminiWebModels", () => {
   it("falls back to Auto before the account's models are synced", () => {
     NodeAssert.deepEqual(
       geminiWebModels([]).map((model) => model.name),
-      ["Auto"],
+      ["Gemini Auto"],
     );
   });
 });
@@ -153,7 +165,7 @@ describe("AGX account files", () => {
       NodeAssert.equal(account.loggedIn, true);
       NodeAssert.deepEqual(
         account.models.map((model) => model.name),
-        ["Helium", "Auto"],
+        ["Gemini Helium", "Gemini Auto"],
       );
       NodeAssert.deepEqual(yield* readGeminiWebGateway(home), { port: 18085, apiKey: "local-key" });
       NodeAssert.deepEqual(yield* readGeminiWebGateway(path.join(home, "missing")), {});

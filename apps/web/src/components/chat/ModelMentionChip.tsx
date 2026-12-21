@@ -38,15 +38,23 @@ const modelMentionPresentationAtom = Atom.family((key: string) =>
     if (!environmentId) return null;
     const config = get(serverEnvironment.configValueAtom(environmentId as EnvironmentId));
     const provider = config?.providers.find((candidate) => candidate.instanceId === instanceId);
-    const option = provider?.models.find((candidate) => candidate.slug === model);
+    const option = provider?.models.find((candidate) => mentionMatchesModel(candidate, model));
     if (!config || !provider || !option) return null;
     const [entry] = brandProviderInstanceEntries(
       deriveProviderInstanceEntries([provider]),
       config.settings,
     );
     if (!entry) return null;
+    const modelName = getDisplayModelName(option);
+    // Several accounts serve "Gemini Helium": name the account, or every chip reads the same.
+    const sharedByAnotherInstance = config.providers.some(
+      (candidate) =>
+        candidate.instanceId !== instanceId &&
+        candidate.enabled !== false &&
+        candidate.models.some((other) => getDisplayModelName(other) === modelName),
+    );
     const next: ModelMentionPresentation = {
-      label: getDisplayModelName(option),
+      label: sharedByAnotherInstance ? `${modelName} · ${entry.displayName}` : modelName,
       providerLabel: option.subProvider ?? entry.displayName,
       driverKind: entry.driverKind,
       providerDisplayName: entry.displayName,
@@ -62,6 +70,14 @@ export function modelMentionKey(instanceId: string, model: string): string {
   return `${instanceId}\u0000${model}`;
 }
 
+/** A mention may name a model by an alias, such as Antigravity's ID for a Gemini Web tier. */
+function mentionMatchesModel(
+  option: { readonly slug: string; readonly aliases?: ReadonlyArray<string> | undefined },
+  model: string,
+): boolean {
+  return option.slug === model || option.aliases?.includes(model) === true;
+}
+
 // Keeps its identity until the environment's models change, so status pushes don't reconcile the composer.
 export const modelMentionKeysAtom = Atom.family((environmentId: string) =>
   Atom.make((get): ReadonlySet<string> => {
@@ -70,7 +86,11 @@ export const modelMentionKeysAtom = Atom.family((environmentId: string) =>
       : null;
     const next = new Set(
       config?.providers.flatMap((provider) =>
-        provider.models.map((option) => modelMentionKey(provider.instanceId, option.slug)),
+        provider.models.flatMap((option) =>
+          [option.slug, ...(option.aliases ?? [])].map((model) =>
+            modelMentionKey(provider.instanceId, model),
+          ),
+        ),
       ),
     );
     const previous = Option.getOrNull(get.self<ReadonlySet<string>>());
