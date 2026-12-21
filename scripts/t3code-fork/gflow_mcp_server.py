@@ -20,6 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gflow_director  # noqa: E402
+
 SERVER_INFO = {
     "name": "google-flow",
     "version": "2.0.0",
@@ -988,6 +991,8 @@ def _handle_edit_local_video(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name in gflow_director.NAMES:
+        return gflow_director.handle(name, args)
     if name == "flow_extract_frames":
         return _handle_extract_frames(args)
     if name == "flow_edit_local_video":
@@ -1477,7 +1482,7 @@ def main() -> None:
                 if req_id is not None:
                     _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
             elif method == "tools/list":
-                _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+                _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS + gflow_director.TOOLS}})
             elif method == "tools/call":
                 tname = str(params.get("name") or "")
                 targs = params.get("arguments") or {}
