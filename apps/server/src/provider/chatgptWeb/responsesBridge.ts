@@ -156,7 +156,13 @@ function renderTool(tool: BridgeTool): string {
   return `### ${tool.callName}\n${shortDescription}\n  arguments:\n${args}`;
 }
 
-export function renderToolCatalog(tools: ReadonlyArray<BridgeTool>): string {
+export function renderToolCatalog(
+  tools: ReadonlyArray<BridgeTool>,
+  options: {
+    /** Collapse ChatGPT account connectors (mcp__codex_apps__*) to one line of counts. */
+    readonly compactConnectors?: boolean;
+  } = {},
+): string {
   if (tools.length === 0) return "(Codex exposed no tools for this turn.)";
   const groups = new Map<string, BridgeTool[]>();
   for (const tool of tools) {
@@ -165,7 +171,12 @@ export function renderToolCatalog(tools: ReadonlyArray<BridgeTool>): string {
   }
   const inline: string[] = [];
   const deferred: string[] = [];
+  const connectors: string[] = [];
   for (const [namespace, group] of groups) {
+    if (options.compactConnectors && namespace && ALWAYS_DEFERRED_NAMESPACE.test(namespace)) {
+      connectors.push(`${namespace.replace(ALWAYS_DEFERRED_NAMESPACE, "")} (${group.length})`);
+      continue;
+    }
     const rendered = group.map(renderTool);
     const size = rendered.reduce((sum, text) => sum + text.length, 0);
     if (
@@ -179,6 +190,11 @@ export function renderToolCatalog(tools: ReadonlyArray<BridgeTool>): string {
     const shown = names.slice(0, 25).join(", ");
     deferred.push(
       `- ${namespace} (${group.length} tools): ${shown}${names.length > 25 ? `, ... +${names.length - 25} more (list them with {"namespace": "${namespace}"})` : ""}`,
+    );
+  }
+  if (connectors.length > 0) {
+    deferred.push(
+      `- ChatGPT connectors, each its own group named mcp__codex_apps__<name>: ${connectors.join(", ")}`,
     );
   }
   const sections = [inline.join("\n\n")];

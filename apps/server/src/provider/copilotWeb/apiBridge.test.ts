@@ -8,10 +8,16 @@ import * as NodeTest from "node:test";
 import {
   buildCopilotCodexModelCatalog,
   buildM365CodexModelCatalog,
+  LaneManager,
   startCopilotApiBridge,
   type CopilotTurnEngine,
 } from "./apiBridge.ts";
-import { type CopilotSendTurnOptions, type CopilotSendTurnResult } from "./browserEngine.ts";
+import {
+  CopilotTransientError,
+  CopilotTurnCancelledError,
+  type CopilotSendTurnOptions,
+  type CopilotSendTurnResult,
+} from "./browserEngine.ts";
 
 NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
   let tmpDir = "";
@@ -20,6 +26,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
   const recordedTurns: CopilotSendTurnOptions[] = [];
   let nextReply = "Hello from mocked PowerPoint Copilot!";
 
+  const recoveries: string[] = [];
   const fakeEngine: CopilotTurnEngine = {
     async sendTurn(opts: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
       recordedTurns.push(opts);
@@ -33,8 +40,15 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
         modelUsed: opts.model.id,
       };
     },
-    async recoverPage() {},
-    async close() {},
+    async recoverPage(backend?: string) {
+      recoveries.push(`recover:${backend ?? "all"}`);
+    },
+    async resetBackend(backend: string) {
+      recoveries.push(`reset:${backend}`);
+    },
+    async close() {
+      recoveries.push("close");
+    },
   };
 
   NodeTest.before(async () => {
@@ -720,4 +734,395 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     };
     NodeAssert.ok(ppt.models.every((m) => !m.input_modalities.includes("image")));
   });
+  NodeTest.it("recovers only the failing backend, never the whole shared browser", async () => {
+    recordedTurns.length = 0;
+    recoveries.length = 0;
+    let calls = 0;
+    const originalSend = fakeEngine.sendTurn;
+    fakeEngine.sendTurn = async (opts) => {
+      recordedTurns.push(opts);
+      calls += 1;
+      if (calls <= 2)
+        throw new CopilotTransientError("M365 Copilot Chat did not send the message.");
+      opts.onDelta?.("done");
+      return {
+        text: "done",
+        deckUrl: "https://copilot.cloud.microsoft/chat",
+        modelUsed: opts.model.id,
+      };
+    };
+    try {
+      const res = await m365Responses("scoped-recovery", [
+        { type: "message", role: "user", content: "hi" },
+      ]);
+      await res.text();
+      NodeAssert.equal(calls, 3);
+      NodeAssert.deepEqual(recoveries, ["recover:m365-chat", "reset:m365-chat"]);
+    } finally {
+      fakeEngine.sendTurn = originalSend;
+    }
+  });
+  NodeTest.it("retries a denial of a connected MCP and names the group", async () => {
+    recordedTurns.length = 0;
+    const denial =
+      "ما اتسجّلش أي فيديو جديد. المشكلة دلوقتي مش في اختيار الموديل: ما لقيتش في الجلسة دي اتصال بـ **Baassma Owner MCP** يخلّيني أفتح سجلّ الدروس وأسجّل في استوديو بصمة.";
+    const restore = scriptEngine([
+      denial,
+      '```t3_tool_call\n{"name": "list_lessons", "arguments": {"course": "redis"}}\n```',
+    ]);
+    try {
+      const res = await fetch(`${baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token",
+          "Content-Type": "application/json",
+          "session-id": "mcp-denial",
+        },
+        body: JSON.stringify({
+          model: "m365-gpt-6.2-sol",
+          stream: true,
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: "طب كمّل تصوير الـ28 فيديو بالموديلات المتاحة.",
+            },
+          ],
+          tools: [
+            execTool,
+            {
+              type: "namespace",
+              name: "mcp__baassma__",
+              tools: [
+                {
+                  type: "function",
+                  name: "list_lessons",
+                  description: "List lessons",
+                  parameters: { type: "object", properties: {} },
+                },
+                {
+                  type: "function",
+                  name: "create_video",
+                  description: "Record a lesson video",
+                  parameters: { type: "object", properties: {} },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      const sse = await res.text();
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.match(
+        recordedTurns[1]!.prompt,
+        /mcp__baassma__ \(2 tools, the one you said is missing: it IS connected\)/,
+      );
+      NodeAssert.ok(sse.includes('"name":"list_lessons"'));
+      NodeAssert.ok(!sse.includes("ما لقيتش"));
+    } finally {
+      restore();
+    }
+  });
+  NodeTest.it(
+    "keeps the tool list and the latest message when a full prompt is too long",
+    async () => {
+      recordedTurns.length = 0;
+      const restore = scriptEngine(["Done."]);
+      try {
+        const history: unknown[] = [];
+        for (let i = 0; i < 60; i += 1) {
+          history.push({
+            type: "message",
+            role: "user",
+            content: `old request ${i} ${"x".repeat(1_500)}`,
+          });
+          history.push({
+            type: "message",
+            role: "assistant",
+            content: `old answer ${i} ${"y".repeat(1_500)}`,
+          });
+        }
+        const connectors = Array.from({ length: 30 }, (_, g) => ({
+          type: "namespace",
+          name: `mcp__codex_apps__connector${g}`,
+          tools: Array.from({ length: 40 }, (_, t) => ({
+            type: "function",
+            name: `connector${g}_tool_${t}`,
+            description: "d".repeat(300),
+            parameters: { type: "object", properties: {} },
+          })),
+        }));
+        const res = await fetch(`${baseUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token",
+            "Content-Type": "application/json",
+            "session-id": "budget-test",
+          },
+          body: JSON.stringify({
+            model: "m365-gpt-6.2-sol",
+            stream: true,
+            instructions: `RULES-START ${"i".repeat(150_000)} RULES-END`,
+            input: [
+              ...history,
+              { type: "message", role: "user", content: "LATEST: record the 28 videos" },
+            ],
+            tools: [
+              execTool,
+              {
+                type: "namespace",
+                name: "mcp__baassma__",
+                tools: Array.from({ length: 36 }, (_, t) => ({
+                  type: "function",
+                  name: `baassma_tool_${t}`,
+                  description: "Baassma studio tool",
+                  parameters: { type: "object", properties: {} },
+                })),
+              },
+              ...connectors,
+            ],
+          }),
+        });
+        await res.text();
+        const prompt = recordedTurns[0]!.prompt;
+        NodeAssert.ok(prompt.length <= 72_000, `prompt is ${prompt.length} chars`);
+        NodeAssert.ok(
+          prompt.includes("baassma_tool_0") && prompt.includes("baassma_tool_35"),
+          "baassma tools kept",
+        );
+        NodeAssert.ok(prompt.includes("LATEST: record the 28 videos"), "latest message kept");
+        NodeAssert.ok(prompt.includes("RULES-START"), "start of instructions kept");
+        NodeAssert.ok(prompt.includes("old answer 59"), "newest history kept");
+        NodeAssert.ok(prompt.includes("older item(s) left out"), "oldest history dropped");
+        NodeAssert.ok(prompt.includes("ChatGPT connectors"), "connectors collapsed");
+        NodeAssert.ok(!prompt.includes("connector3_tool_7"), "connector tool names not listed");
+      } finally {
+        restore();
+      }
+    },
+  );
+});
+
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+
+/** Settles queued microtasks, then reports whether `p` has settled. */
+const isSettled = async (p: Promise<unknown>) =>
+  Promise.race([p.then(() => true), Promise.resolve().then(() => false)]);
+
+NodeTest.describe("LaneManager", () => {
+  const engineWith = (lanes: number, epochs: number[]): CopilotTurnEngine => ({
+    maxLanes: () => lanes,
+    laneEpoch: (_backend, lane) => epochs[lane] ?? 0,
+    sendTurn: () => Promise.reject(new Error("unused")),
+    recoverPage: () => Promise.resolve(),
+    close: () => Promise.resolve(),
+  });
+
+  NodeTest.it(
+    "makes another thread wait while the only tab is held for a whole request",
+    async () => {
+      const lanes = new LaneManager(engineWith(1, [1]));
+      const a = await lanes.acquire("powerpoint", "thread-a");
+      const b = lanes.acquire("powerpoint", "thread-b");
+      NodeAssert.equal(await isSettled(b), false);
+      a.release();
+      const lease = await b;
+      NodeAssert.equal(lease.lane, 0);
+      NodeAssert.equal(lease.continued, false);
+      lease.release();
+    },
+  );
+
+  NodeTest.it("gives two threads separate tabs at the same time", async () => {
+    const lanes = new LaneManager(engineWith(2, [1, 1]));
+    const a = await lanes.acquire("powerpoint", "thread-a");
+    const b = await lanes.acquire("powerpoint", "thread-b");
+    NodeAssert.notEqual(a.lane, b.lane);
+    a.release();
+    b.release();
+  });
+
+  NodeTest.it(
+    "continues a thread on its tab only while the tab keeps its conversation",
+    async () => {
+      const epochs = [1, 1];
+      const lanes = new LaneManager(engineWith(2, epochs));
+      const first = await lanes.acquire("powerpoint", "thread-a");
+      NodeAssert.equal(first.continued, false);
+      first.release();
+      const second = await lanes.acquire("powerpoint", "thread-a");
+      NodeAssert.equal(second.lane, first.lane);
+      NodeAssert.equal(second.continued, true);
+      second.release();
+      epochs[first.lane] = 2; // tab closed or reloaded
+      const third = await lanes.acquire("powerpoint", "thread-a");
+      NodeAssert.equal(third.continued, false);
+      third.release();
+    },
+  );
+
+  NodeTest.it("hands the least recently used idle tab over when all are taken", async () => {
+    const lanes = new LaneManager(engineWith(2, [1, 1]));
+    const x = await lanes.acquire("powerpoint", "x");
+    x.release();
+    const y = await lanes.acquire("powerpoint", "y");
+    y.release();
+    const z = await lanes.acquire("powerpoint", "z");
+    NodeAssert.equal(z.lane, x.lane);
+    z.release();
+    const xAgain = await lanes.acquire("powerpoint", "x");
+    NodeAssert.equal(xAgain.continued, false);
+    xAgain.release();
+  });
+
+  NodeTest.it("stops waiting when the client goes away", async () => {
+    const lanes = new LaneManager(engineWith(1, [1]));
+    const a = await lanes.acquire("powerpoint", "a");
+    const abort = new AbortController();
+    const b = lanes.acquire("powerpoint", "b", abort.signal);
+    abort.abort();
+    await NodeAssert.rejects(b, CopilotTurnCancelledError);
+    a.release();
+  });
+});
+
+NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", () => {
+  let tmpDir = "";
+  let baseUrl = "";
+  let closeBridge: (() => Promise<void>) | undefined;
+  const turns: CopilotSendTurnOptions[] = [];
+  const epochs = [1, 1];
+  let onSend: ((opts: CopilotSendTurnOptions) => Promise<string>) | undefined;
+
+  const engine: CopilotTurnEngine = {
+    maxLanes: () => 2,
+    laneEpoch: (_backend, lane) => epochs[lane] ?? 0,
+    async sendTurn(opts) {
+      turns.push(opts);
+      const text = onSend ? await onSend(opts) : "done";
+      return {
+        text,
+        deckUrl: "https://powerpoint.cloud.microsoft/open/x",
+        modelUsed: opts.model.id,
+      };
+    },
+    async recoverPage() {},
+    async close() {},
+  };
+
+  NodeTest.before(async () => {
+    tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-lanes-test-"));
+    NodeFS.writeFileSync(
+      NodePath.join(tmpDir, "session_state.json"),
+      JSON.stringify({ logged_in: true, updatedAt: "2026-01-01T00:00:00.000Z" }),
+    );
+    const started = await startCopilotApiBridge(
+      { port: 0, profileDir: tmpDir, token: "t", log: () => {} },
+      () => engine,
+    );
+    baseUrl = `http://127.0.0.1:${started.port}`;
+    closeBridge = started.close;
+  });
+
+  NodeTest.after(async () => {
+    await closeBridge?.();
+    if (tmpDir) NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const codexTurn = async (session: string, input: unknown[]) => {
+    const res = await fetch(`${baseUrl}/v1/responses`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer t",
+        "Content-Type": "application/json",
+        "session-id": session,
+      },
+      body: JSON.stringify({ model: "copilot-opus-5.5", stream: false, input }),
+    });
+    const json = (await res.json()) as { output: unknown[] };
+    return json.output;
+  };
+
+  NodeTest.it(
+    "runs two threads in parallel and keeps each thread's follow-up on its own tab",
+    { timeout: 10_000 },
+    async () => {
+      turns.length = 0;
+      const bStarted = deferred();
+      onSend = async (opts) => {
+        if (opts.prompt.includes("THREAD_B")) {
+          bStarted.resolve();
+          return "ok";
+        }
+        if (opts.prompt.includes("THREAD_A") && opts.newConversation) {
+          // Holds until B is sending: B must not wait for A (a hang fails via the timeout).
+          await bStarted.promise;
+          return "I'm PowerPoint Copilot, so I can only help with the content of this presentation. I cannot run commands on your machine.";
+        }
+        return "ok";
+      };
+      const send = (session: string, marker: string) =>
+        fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "Content-Type": "application/json",
+            "X-Claude-Code-Session-Id": session,
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            max_tokens: 1024,
+            messages: [{ role: "user", content: `${marker}: run pwd` }],
+            tools: [
+              {
+                name: "Bash",
+                description: "Run a shell command",
+                input_schema: { type: "object", properties: { command: { type: "string" } } },
+              },
+            ],
+          }),
+        }).then((r) => r.text());
+      try {
+        await Promise.all([send("sa", "THREAD_A"), send("sb", "THREAD_B")]);
+        const a = turns.find((t) => t.prompt.includes("THREAD_A"))!;
+        const b = turns.find((t) => t.prompt.includes("THREAD_B"))!;
+        const followUps = turns.filter((t) => !t.newConversation);
+        NodeAssert.notEqual(a.lane, b.lane);
+        NodeAssert.ok(followUps.length >= 1);
+        for (const f of followUps) NodeAssert.equal(f.lane, a.lane);
+      } finally {
+        onSend = undefined;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "continues a thread with a delta on its tab, and resends the full history once the tab is lost",
+    async () => {
+      turns.length = 0;
+      const first = [{ type: "message", role: "user", content: "FIRST_MESSAGE" }];
+      const out1 = await codexTurn("codex-1", first);
+      NodeAssert.equal(turns[0]!.newConversation, true);
+      const lane = turns[0]!.lane!;
+
+      const second = [...first, ...out1, { type: "message", role: "user", content: "SECOND" }];
+      const out2 = await codexTurn("codex-1", second);
+      NodeAssert.equal(turns[1]!.newConversation, false);
+      NodeAssert.equal(turns[1]!.lane, lane);
+      NodeAssert.ok(!turns[1]!.prompt.includes("FIRST_MESSAGE"));
+
+      // The tab was closed or reloaded (idle close, recovery): its conversation is gone.
+      epochs[lane] = (epochs[lane] ?? 0) + 1;
+      const third = [...second, ...out2, { type: "message", role: "user", content: "THIRD" }];
+      await codexTurn("codex-1", third);
+      NodeAssert.equal(turns[2]!.newConversation, true);
+      NodeAssert.ok(turns[2]!.prompt.includes("FIRST_MESSAGE"));
+    },
+  );
 });

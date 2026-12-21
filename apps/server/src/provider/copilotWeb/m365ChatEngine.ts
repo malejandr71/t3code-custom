@@ -72,7 +72,18 @@ interface ActiveM365Turn {
   onDelta?: ((delta: string) => void) | undefined;
   onThought?: ((thought: string) => void) | undefined;
   resolveWait?: () => void;
+  /** Last time Copilot streamed anything for this turn (progress, reasoning, text, result). */
+  lastActivityAt: number;
 }
+
+/** Copilot keeps working while it streams; give up only after this long with no frame at all. */
+const M365_TURN_IDLE_TIMEOUT_MS = 240_000;
+/** Hard cap for one turn, however long it keeps streaming. */
+const M365_TURN_MAX_MS = 20 * 60_000;
+/** How long Send may be ignored (uploads still processing) before the turn fails fast. */
+const M365_SEND_CONFIRM_TIMEOUT_MS = 90_000;
+/** Per-attachment upload spinners. Send clicks are silently ignored while any is showing. */
+const M365_BUSY_SELECTOR = '[aria-busy="true"], [role="progressbar"]';
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -225,6 +236,8 @@ export class M365CopilotChatSession {
   private activeTurn: ActiveM365Turn | undefined;
   private activeModelLabel: string | undefined;
   private hasSentTurn = false;
+  /** Bumped by resetState(); a turn that sees it change was cut off by a browser reset. */
+  private resetGeneration = 0;
 
   constructor(options: {
     readonly getContext: (signal?: AbortSignal) => Promise<BrowserContext>;
@@ -234,12 +247,25 @@ export class M365CopilotChatSession {
     this.log = options.log;
   }
 
+  /** Changes whenever the M365 chat page (and so its conversation) is dropped. */
+  get generation(): number {
+    return this.resetGeneration;
+  }
+
   resetState(): void {
+    this.resetGeneration += 1;
     this.page = undefined;
     this.activeChatHubSockets.clear();
     this.activeTurn = undefined;
     this.activeModelLabel = undefined;
     this.hasSentTurn = false;
+  }
+
+  /** Closes only the M365 chat page (the shared browser and the PowerPoint page stay open). */
+  async closePage(): Promise<void> {
+    const page = this.page;
+    this.resetState();
+    if (page && !page.isClosed()) await page.close().catch(() => {});
   }
 
   async recoverPage(): Promise<void> {
@@ -392,6 +418,10 @@ export class M365CopilotChatSession {
           } catch {
             continue;
           }
+          // Pings (type 6) arrive while idle too; only real turn traffic counts as activity.
+          if (frame.type === 1 || frame.type === 2 || frame.type === 3) {
+            turn.lastActivityAt = Date.now();
+          }
 
           if (frame.type === 1 && frame.target === "update") {
             const arg = frame.arguments?.[0];
@@ -495,23 +525,26 @@ export class M365CopilotChatSession {
     if (signal?.aborted) throw new CopilotTurnCancelledError();
     const context = await this.getContext(signal);
 
-    if (!this.page || this.page.isClosed()) {
+    // Work on a local reference: resetState() can clear this.page while we await below.
+    let page = this.page;
+    if (!page || page.isClosed()) {
       const existing = context
         .pages()
         .find((p) => !p.isClosed() && /copilot\.cloud\.microsoft\/chat/i.test(p.url()));
-      this.page = existing ?? (await context.newPage());
+      page = existing ?? (await context.newPage());
+      this.page = page;
     }
 
-    this.attachChatHubTap(this.page);
+    this.attachChatHubTap(page);
 
-    if (!/copilot\.cloud\.microsoft\/chat/i.test(this.page.url())) {
-      await this.page.goto(M365_COPILOT_CHAT_URL, {
+    if (!/copilot\.cloud\.microsoft\/chat/i.test(page.url())) {
+      await page.goto(M365_COPILOT_CHAT_URL, {
         waitUntil: "domcontentloaded",
         timeout: 60_000,
       });
     }
 
-    if (isMicrosoftAuthHost(this.page.url())) {
+    if (isMicrosoftAuthHost(page.url())) {
       throw new CopilotAuthRequiredError(
         "Microsoft M365 Copilot session expired. Run `codex-m365-copilot --signin`.",
       );
@@ -521,12 +554,15 @@ export class M365CopilotChatSession {
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new CopilotTurnCancelledError();
-      if (isMicrosoftAuthHost(this.page.url())) {
+      if (page.isClosed() || this.page !== page) {
+        throw new CopilotTransientError("M365 Copilot Chat page was closed while loading.");
+      }
+      if (isMicrosoftAuthHost(page.url())) {
         throw new CopilotAuthRequiredError(
           "Microsoft M365 Copilot session expired. Run `codex-m365-copilot --signin`.",
         );
       }
-      const ready = await this.page
+      const ready = await page
         .evaluate(
           ({ composerSel, modelSel }) => {
             const c = document.querySelector(composerSel);
@@ -552,7 +588,7 @@ export class M365CopilotChatSession {
         );
       }
       if (ready.hasComposer && ready.hasModel) {
-        return this.page;
+        return page;
       }
       await sleep(750, signal);
     }
@@ -769,26 +805,40 @@ export class M365CopilotChatSession {
       if ((await input.count().catch(() => 0)) === 0) {
         throw new CopilotTransientError("M365 Copilot Chat did not open its file upload input.");
       }
+      const busyBefore = await page
+        .locator(M365_BUSY_SELECTOR)
+        .count()
+        .catch(() => 0);
+      const startedAt = Date.now();
       await input.setInputFiles(files);
 
+      // The chips appear at once, but each keeps a spinner until the file reaches Microsoft's
+      // servers (about 20 s for six frames). Send looks enabled meanwhile, yet a click is
+      // silently dropped, which left turns waiting for a reply to a message never sent.
       const sendBtn = page.locator(M365_SEND_BUTTON_SELECTOR).first();
-      const deadline = Date.now() + 90_000;
+      const deadline = Date.now() + 180_000;
       for (;;) {
         await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
         const chips = await page
           .locator(M365_ATTACHMENT_CHIP_SELECTOR)
           .count()
           .catch(() => 0);
+        const busy = await page
+          .locator(M365_BUSY_SELECTOR)
+          .count()
+          .catch(() => 0);
         const sendReady = await sendBtn.isEnabled().catch(() => false);
-        if (chips >= chipsBefore + files.length && sendReady) break;
+        if (chips >= chipsBefore + files.length && busy <= busyBefore && sendReady) break;
         if (Date.now() > deadline) {
           throw new CopilotTransientError(
-            `M365 Copilot Chat did not finish uploading ${files.length} image(s) (${chips - chipsBefore} ready).`,
+            `M365 Copilot Chat did not finish uploading ${files.length} image(s) (${chips - chipsBefore} attached, ${Math.max(0, busy - busyBefore)} still uploading).`,
           );
         }
         await sleep(500, signal);
       }
-      this.log(`[m365-copilot] Attached ${files.length} image(s)`);
+      this.log(
+        `[m365-copilot] Attached ${files.length} image(s) in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`,
+      );
     } finally {
       NodeFS.rmSync(dir, { recursive: true, force: true });
     }
@@ -801,6 +851,16 @@ export class M365CopilotChatSession {
     images: ReadonlyArray<CopilotTurnImage> = [],
   ): Promise<void> {
     const composer = page.locator(M365_COMPOSER_SELECTOR).first();
+    // A message that never left (dropped Send) keeps its attachments; clear them so a retry
+    // doesn't stack its images on top of the old ones.
+    const leftoverChips = page.locator(M365_ATTACHMENT_CHIP_SELECTOR);
+    for (let i = 0; i < 20 && (await leftoverChips.count().catch(() => 0)) > 0; i += 1) {
+      await leftoverChips
+        .first()
+        .click({ timeout: 2_000 })
+        .catch(() => {});
+      await sleep(150, signal);
+    }
     await this.focusComposer(page, signal);
     await page.keyboard.press("Control+A").catch(() => {});
     await page.keyboard.press("Backspace").catch(() => {});
@@ -839,24 +899,86 @@ export class M365CopilotChatSession {
     }
 
     await this.attachImages(page, images, signal);
+    await this.submitAndConfirm(page, signal);
+  }
 
+  /**
+   * Presses Send until Copilot actually takes the message: the composer empties (text and
+   * attachment chips) or the turn starts streaming. A dropped click is retried; if Copilot
+   * still refuses, the turn fails within seconds with what the page shows instead of waiting
+   * minutes for a reply to a message that never left.
+   */
+  private async submitAndConfirm(page: Page, signal?: AbortSignal): Promise<void> {
+    const composer = page.locator(M365_COMPOSER_SELECTOR).first();
     const sendBtn = page.locator(M365_SEND_BUTTON_SELECTOR).first();
-    const canClickSend =
-      (await sendBtn.isVisible().catch(() => false)) &&
-      (await sendBtn.isEnabled().catch(() => false));
-    if (canClickSend) {
-      await sendBtn.click({ timeout: 4_000 }).catch(async () => {
-        await page.keyboard.press("Enter");
-      });
-    } else {
-      await page.keyboard.press("Enter");
+    const turn = this.activeTurn;
+    const startedAt = Date.now();
+    const sent = async (): Promise<boolean> => {
+      if (turn && (turn.done || turn.lastActivityAt > startedAt)) return true;
+      const textLen = await composer
+        .evaluate((el) => ((el as HTMLElement).innerText ?? el.textContent ?? "").trim().length)
+        .catch(() => -1);
+      const chips = await page
+        .locator(M365_ATTACHMENT_CHIP_SELECTOR)
+        .count()
+        .catch(() => 0);
+      return textLen === 0 && chips === 0;
+    };
+
+    let attempts = 0;
+    while (Date.now() - startedAt < M365_SEND_CONFIRM_TIMEOUT_MS) {
+      if (signal?.aborted) throw new CopilotTurnCancelledError();
+      attempts += 1;
+      await this.dismissBlockingDialogs(page, { confirmLeaveTemporaryChat: false }, signal);
+      const canClickSend =
+        (await sendBtn.isVisible().catch(() => false)) &&
+        (await sendBtn.isEnabled().catch(() => false));
+      if (canClickSend) {
+        await sendBtn.click({ timeout: 4_000 }).catch(async () => {
+          await page.keyboard.press("Enter").catch(() => {});
+        });
+      } else {
+        await this.focusComposer(page, signal).catch(() => {});
+        await page.keyboard.press("Enter").catch(() => {});
+      }
+      for (let poll = 0; poll < 8; poll += 1) {
+        await sleep(400, signal);
+        if (await sent()) {
+          if (attempts > 1) {
+            this.log(
+              `[m365-copilot] Message sent after ${attempts} Send presses (${((Date.now() - startedAt) / 1000).toFixed(1)}s)`,
+            );
+          }
+          return;
+        }
+      }
     }
+
+    const notice = await page
+      .evaluate(() =>
+        [...document.querySelectorAll('[role="alert"], [role="status"]')]
+          .map((el) => (el.textContent ?? "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+          .slice(0, 3)
+          .join(" | "),
+      )
+      .catch(() => "");
+    throw new CopilotTransientError(
+      `M365 Copilot Chat did not send the message after ${attempts} Send presses${notice ? ` (page shows: ${notice.slice(0, 200)})` : ""}.`,
+    );
   }
 
   async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    const generation = this.resetGeneration;
     try {
       return await this.runTurn(turn);
     } catch (err) {
+      if (this.resetGeneration !== generation && !(err instanceof CopilotTurnCancelledError)) {
+        // The shared browser was closed/relaunched mid-turn; whatever we threw is a side effect.
+        throw new CopilotTransientError(
+          `M365 Copilot Chat browser was reset during the turn: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`,
+        );
+      }
       if (
         err instanceof CopilotTurnCancelledError ||
         err instanceof CopilotAuthRequiredError ||
@@ -896,6 +1018,7 @@ export class M365CopilotChatSession {
       onDelta: turn.onDelta,
       onThought: turn.onThought,
       resolveWait: resolveDone,
+      lastActivityAt: 0,
     };
     this.activeTurn = wsTurn;
 
@@ -903,8 +1026,15 @@ export class M365CopilotChatSession {
       await this.fillAndSubmitPrompt(page, turn.prompt, turn.signal, turn.images ?? []);
       this.hasSentTurn = true;
 
-      const deadline = Date.now() + 240_000;
-      while (Date.now() < deadline && !wsTurn.done) {
+      // Wait while Copilot keeps streaming (progress, reasoning, text); give up only after a
+      // long silence or the hard cap. A fixed 4-minute limit cut off slow image turns.
+      const sentAt = Date.now();
+      wsTurn.lastActivityAt = Math.max(wsTurn.lastActivityAt, sentAt);
+      while (
+        !wsTurn.done &&
+        Date.now() - wsTurn.lastActivityAt < M365_TURN_IDLE_TIMEOUT_MS &&
+        Date.now() - sentAt < M365_TURN_MAX_MS
+      ) {
         if (turn.signal?.aborted) {
           const stopBtn = page.locator(M365_STOP_BUTTON_SELECTOR).first();
           if (await stopBtn.isVisible().catch(() => false)) {
@@ -923,7 +1053,9 @@ export class M365CopilotChatSession {
       const finalText = (wsTurn.finalText ?? wsTurn.accumulated).trim();
       if (!finalText) {
         throw new CopilotTransientError(
-          "M365 Copilot Chat returned an empty response or timed out.",
+          wsTurn.done
+            ? "M365 Copilot Chat finished the turn without any text."
+            : `M365 Copilot Chat went silent for ${Math.round(M365_TURN_IDLE_TIMEOUT_MS / 1000)}s after the message was sent.`,
         );
       }
 

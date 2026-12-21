@@ -11,6 +11,7 @@ import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
   M365_COPILOT_CHAT_MODELS,
+  type CopilotWebBackend,
   type CopilotWebModelSpec,
   resolveCopilotWebModel,
 } from "./modelCatalog.ts";
@@ -87,6 +88,10 @@ export interface CopilotWebEngineOptions {
   readonly browserPath?: string;
   readonly deckUrl?: string;
   readonly idleCloseMs?: number;
+  /** Parallel PowerPoint tabs (lanes); each costs ~1.5 GB RAM. Defaults to COPILOT_WEB_MAX_TABS or 2. */
+  readonly maxPptTabs?: number;
+  /** Extra tabs (lane > 0) idle this long are closed. Defaults to COPILOT_WEB_TAB_IDLE_MS or 10 min. */
+  readonly tabIdleCloseMs?: number;
   readonly log?: (line: string) => void;
 }
 
@@ -103,6 +108,11 @@ export interface CopilotSendTurnOptions {
   readonly images?: ReadonlyArray<CopilotTurnImage> | undefined;
   readonly newConversation?: boolean;
   readonly allowEditing?: boolean;
+  /**
+   * PowerPoint tab to run on (0-based). Each tab has its own Copilot chat, so different T3
+   * threads on different lanes run in parallel without sharing a conversation.
+   */
+  readonly lane?: number;
   readonly signal?: AbortSignal;
   readonly onDelta?: ((delta: string) => void) | undefined;
   readonly onThought?: ((thought: string) => void) | undefined;
@@ -128,6 +138,29 @@ interface ActiveWsTurn {
   onDelta?: ((delta: string) => void) | undefined;
   onThought?: ((thought: string) => void) | undefined;
   resolveWait?: () => void;
+}
+
+/** One PowerPoint tab with its own Copilot pane and conversation. */
+interface PptSlot {
+  readonly lane: number;
+  page: Page | undefined;
+  /** Changes whenever this tab's conversation is lost (new page, reload, browser closed). */
+  epoch: number;
+  busy: boolean;
+  lastUsed: number;
+  activeModelLabel: string | undefined;
+  activeAllowEditing: boolean | undefined;
+  activeWsTurn: ActiveWsTurn | undefined;
+  readonly augLoopSockets: Set<PwWebSocket>;
+  modelContractReady: boolean;
+}
+
+const DEFAULT_MAX_PPT_TABS = 2;
+const DEFAULT_TAB_IDLE_CLOSE_MS = 10 * 60 * 1_000;
+
+function envPositiveInt(name: string, fallback: number): number {
+  const n = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 export function readCopilotSessionState(profileDir: string): CopilotSessionState | undefined {
@@ -268,15 +301,19 @@ export class CopilotWebBrowserEngine {
   private readonly storageStatePath: string;
   private readonly log: (line: string) => void;
   private context: BrowserContext | undefined;
-  private page: Page | undefined;
+  private contextLaunch: Promise<BrowserContext> | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
-  private turnQueue: Promise<void> = Promise.resolve();
-  private activeModelLabel: string | undefined;
-  private activeAllowEditing: boolean | undefined;
-  private activeWsTurn: ActiveWsTurn | undefined;
+  private readonly tabSweepTimer: ReturnType<typeof setInterval>;
+  /**
+   * One queue per tab: M365 Copilot Chat has one page, PowerPoint has one page per lane. Turns
+   * on different tabs run in parallel; turns on the same tab run one after another.
+   */
+  private readonly turnQueues = new Map<string, Promise<void>>();
+  private activeTurns = 0;
+  private readonly pptSlots = new Map<number, PptSlot>();
+  private epochCounter = 0;
+  private readonly maxPptTabs: number;
   private wsAttachedPages = new WeakSet<Page>();
-  private activeAugLoopSockets = new Set<PwWebSocket>();
-  private modelContractReady = false;
   private readonly m365Session: M365CopilotChatSession;
 
   constructor(options: CopilotWebEngineOptions) {
@@ -291,10 +328,77 @@ export class CopilotWebBrowserEngine {
       getContext: (signal) => this.ensureContext(signal),
       log: this.log,
     });
+    this.maxPptTabs = Math.max(
+      1,
+      options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_MAX_TABS", DEFAULT_MAX_PPT_TABS),
+    );
+    const tabIdleMs =
+      options.tabIdleCloseMs ??
+      envPositiveInt("COPILOT_WEB_TAB_IDLE_MS", DEFAULT_TAB_IDLE_CLOSE_MS);
+    this.tabSweepTimer = setInterval(() => this.closeIdleExtraTabs(tabIdleMs), 60_000);
+    this.tabSweepTimer.unref();
   }
 
   get profileDir(): string {
     return this.options.profileDir;
+  }
+
+  /** How many turns of this backend can run at once (one per tab). */
+  maxLanes(backend: CopilotWebBackend): number {
+    return backend === "m365-chat" ? 1 : this.maxPptTabs;
+  }
+
+  /**
+   * Identifies the conversation currently held by a lane's tab. It changes whenever that
+   * conversation is lost (tab closed or reloaded, browser restarted), so the bridge knows an
+   * incremental (delta) prompt would land in an empty chat and sends the full history instead.
+   */
+  laneEpoch(backend: CopilotWebBackend, lane: number): number {
+    if (backend === "m365-chat") return this.m365Session.generation;
+    return this.slot(lane).epoch;
+  }
+
+  private slot(lane: number): PptSlot {
+    const key = Math.max(0, Math.min(this.maxPptTabs - 1, Math.trunc(lane)));
+    let slot = this.pptSlots.get(key);
+    if (!slot) {
+      slot = {
+        lane: key,
+        page: undefined,
+        epoch: (this.epochCounter += 1),
+        busy: false,
+        lastUsed: Date.now(),
+        activeModelLabel: undefined,
+        activeAllowEditing: undefined,
+        activeWsTurn: undefined,
+        augLoopSockets: new Set(),
+        modelContractReady: false,
+      };
+      this.pptSlots.set(key, slot);
+    }
+    return slot;
+  }
+
+  /** Forgets a tab's page and conversation (the page itself is closed by the caller). */
+  private resetSlot(slot: PptSlot): void {
+    slot.page = undefined;
+    slot.epoch = this.epochCounter += 1;
+    slot.activeModelLabel = undefined;
+    slot.activeAllowEditing = undefined;
+    slot.activeWsTurn = undefined;
+    slot.augLoopSockets.clear();
+    slot.modelContractReady = false;
+  }
+
+  private closeIdleExtraTabs(idleMs: number): void {
+    const now = Date.now();
+    for (const slot of this.pptSlots.values()) {
+      if (slot.lane === 0 || slot.busy || !slot.page || now - slot.lastUsed < idleMs) continue;
+      const page = slot.page;
+      this.resetSlot(slot);
+      this.log(`[copilot-web] Closing idle PowerPoint tab (lane ${slot.lane}).`);
+      if (!page.isClosed()) void page.close().catch(() => {});
+    }
   }
 
   private resetIdleTimer(): void {
@@ -314,32 +418,56 @@ export class CopilotWebBrowserEngine {
     }
     const ctx = this.context;
     this.context = undefined;
-    this.page = undefined;
-    this.activeModelLabel = undefined;
-    this.activeAllowEditing = undefined;
-    this.activeWsTurn = undefined;
-    this.activeAugLoopSockets.clear();
-    this.modelContractReady = false;
+    this.contextLaunch = undefined;
+    for (const slot of this.pptSlots.values()) this.resetSlot(slot);
     this.m365Session.resetState();
     if (ctx) {
       await ctx.close().catch(() => {});
     }
   }
 
-  async recoverPage(): Promise<void> {
-    await this.m365Session.recoverPage().catch(() => {});
+  /**
+   * Recovers one tab in place. Without a backend every tab is recovered (legacy); with one, only
+   * that backend's tab for `lane` (or all its tabs when no lane is given) — turns running on
+   * other tabs for other threads are left alone.
+   */
+  async recoverPage(backend?: CopilotWebBackend, lane?: number): Promise<void> {
+    if (backend !== "powerpoint") {
+      await this.m365Session.recoverPage().catch(() => {});
+      if (backend === "m365-chat") return;
+    }
     const deckUrl = this.resolveDeckUrl();
-    this.activeModelLabel = undefined;
-    this.activeAllowEditing = undefined;
-    this.activeAugLoopSockets.clear();
-    this.modelContractReady = false;
-    if (this.page && !this.page.isClosed()) {
-      await this.page
-        .goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 })
-        .catch(() => {});
+    const slots = lane === undefined ? [...this.pptSlots.values()] : [this.slot(lane)];
+    for (const slot of slots) {
+      // A recover-all never disturbs a tab another thread is using right now.
+      if (lane === undefined && slot.busy) continue;
+      const page = slot.page;
+      this.resetSlot(slot);
+      if (page && !page.isClosed()) {
+        // Keep the page object (the WebSocket tap stays attached); reloading starts a new chat.
+        slot.page = page;
+        await page
+          .goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 })
+          .catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Last-resort reset: closes only this tab, so turns running on other tabs (other threads)
+   * keep going.
+   */
+  async resetBackend(backend: CopilotWebBackend, lane?: number): Promise<void> {
+    if (backend === "m365-chat") {
+      await this.m365Session.closePage().catch(() => {});
       return;
     }
-    await this.close();
+    const slots = lane === undefined ? [...this.pptSlots.values()] : [this.slot(lane)];
+    for (const slot of slots) {
+      const page = slot.page;
+      this.resetSlot(slot);
+      if (page && !page.isClosed()) await page.close().catch(() => {});
+    }
   }
 
   private resolveDeckUrl(): string {
@@ -352,20 +480,23 @@ export class CopilotWebBrowserEngine {
     );
   }
 
-  private attachAugLoopWebSocketTap(page: Page): void {
+  private attachAugLoopWebSocketTap(slot: PptSlot, page: Page): void {
     if (this.wsAttachedPages.has(page)) return;
     this.wsAttachedPages.add(page);
 
     page.on("websocket", (ws: PwWebSocket) => {
       if (!ws.url().includes("augloop.office.com")) return;
-      this.activeAugLoopSockets.add(ws);
+      // Frames of this page belong to this tab's turn only — never to another tab's thread.
+      if (slot.page !== page) return;
+      slot.augLoopSockets.add(ws);
       ws.on("close", () => {
-        this.activeAugLoopSockets.delete(ws);
+        slot.augLoopSockets.delete(ws);
       });
 
       ws.on("framesent", (ev) => {
         if (typeof ev.payload !== "string") return;
-        const turn = this.activeWsTurn;
+        if (slot.page !== page) return;
+        const turn = slot.activeWsTurn;
         if (!turn || turn.done) return;
         if (!ev.payload.includes("PptAgentExperimentalSignal")) return;
         try {
@@ -418,7 +549,7 @@ export class CopilotWebBrowserEngine {
             msg.annotationType ===
             "AugLoop_PptAgentExperimental_PptAgentExperimentalGetModelContractAnnotation"
           ) {
-            this.modelContractReady = true;
+            if (slot.page === page) slot.modelContractReady = true;
             const models = msg.ops?.[0]?.items?.[0]?.body?.models;
             if (Array.isArray(models) && models.length > 0) {
               const discovered = models
@@ -447,7 +578,8 @@ export class CopilotWebBrowserEngine {
             return;
           }
 
-          const turn = this.activeWsTurn;
+          if (slot.page !== page) return;
+          const turn = slot.activeWsTurn;
           if (!turn || turn.done) return;
 
           const body = msg.ops?.[0]?.items?.[0]?.body;
@@ -536,7 +668,9 @@ export class CopilotWebBrowserEngine {
       );
     }
 
-    if (!this.context) {
+    if (this.context) return this.context;
+    // Several tabs can start at once: launch the browser only once.
+    this.contextLaunch ??= (async () => {
       NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
       cleanStaleChromiumLocks(this.chromeUserDataDir);
       const executablePath = resolveBrowserExecutable(this.options.browserPath);
@@ -544,7 +678,7 @@ export class CopilotWebBrowserEngine {
       const headless = shouldUseHeadless();
       const { chromium } = loadPlaywright();
 
-      this.context = await chromium.launchPersistentContext(this.chromeUserDataDir, {
+      const context = await chromium.launchPersistentContext(this.chromeUserDataDir, {
         ...(executablePath ? { executablePath } : {}),
         ...(launchEnv ? { env: launchEnv } : {}),
         headless,
@@ -552,44 +686,60 @@ export class CopilotWebBrowserEngine {
         ...(state?.userAgent ? { userAgent: state.userAgent } : {}),
         args: browserLaunchArgs(headless),
       });
-      this.context.on("close", () => {
-        this.context = undefined;
-        this.page = undefined;
-        this.activeModelLabel = undefined;
-        this.activeAllowEditing = undefined;
+      context.on("close", () => {
+        if (this.context === context) this.context = undefined;
+        this.contextLaunch = undefined;
+        for (const slot of this.pptSlots.values()) this.resetSlot(slot);
         this.m365Session.resetState();
       });
+      this.context = context;
+      return context;
+    })();
+    try {
+      return await this.contextLaunch;
+    } catch (err) {
+      this.contextLaunch = undefined;
+      throw err;
     }
-
-    return this.context;
   }
 
-  private async ensurePage(signal?: AbortSignal): Promise<Page> {
+  private async ensurePage(slot: PptSlot, signal?: AbortSignal): Promise<Page> {
     const context = await this.ensureContext(signal);
 
-    if (!this.page || this.page.isClosed()) {
-      const existing = context
-        .pages()
-        .find((p) => !p.isClosed() && !/copilot\.cloud\.microsoft\/chat/i.test(p.url()));
-      this.page = existing ?? (await context.newPage());
+    if (!slot.page || slot.page.isClosed()) {
+      // Lane 0 may adopt a PowerPoint tab left open in the profile; every other lane gets its own
+      // new tab. A page is never shared by two lanes (or with the M365 chat page).
+      const claimed = new Set([...this.pptSlots.values()].map((s) => s.page));
+      const existing =
+        slot.lane === 0
+          ? context
+              .pages()
+              .find(
+                (p) => !p.isClosed() && !claimed.has(p) && p.url().startsWith(POWERPOINT_ORIGIN),
+              )
+          : undefined;
+      if (slot.page) this.resetSlot(slot);
+      slot.page = existing ?? (await context.newPage());
+      if (slot.lane > 0) this.log(`[copilot-web] Opened PowerPoint tab for lane ${slot.lane}.`);
     }
+    const page = slot.page;
 
-    this.attachAugLoopWebSocketTap(this.page);
+    this.attachAugLoopWebSocketTap(slot, page);
 
     const deckUrl = this.resolveDeckUrl();
-    const currentUrl = this.page.url();
+    const currentUrl = page.url();
     if (!currentUrl.startsWith(POWERPOINT_ORIGIN)) {
-      await this.page.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      await page.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
     }
 
-    if (isMicrosoftAuthHost(this.page.url())) {
+    if (isMicrosoftAuthHost(page.url())) {
       throw new CopilotAuthRequiredError(
         "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
       );
     }
 
-    if (!this.page.url().includes("/open/")) {
-      const hasSignInCta = await this.page
+    if (!page.url().includes("/open/")) {
+      const hasSignInCta = await page
         .evaluate(() =>
           [...document.querySelectorAll("button, a")].some(
             (el) => (el.textContent ?? "").trim().toLowerCase() === "sign in",
@@ -602,7 +752,7 @@ export class CopilotWebBrowserEngine {
         );
       }
 
-      const blankBtn = this.page
+      const blankBtn = page
         .locator(
           'button:has-text("Create blank presentation"), button:has-text("Blank presentation"), a:has-text("Blank presentation")',
         )
@@ -615,10 +765,12 @@ export class CopilotWebBrowserEngine {
           (p) => !beforePages.has(p) && !p.isClosed(),
         );
         if (newTab) {
-          this.page = newTab;
-          this.attachAugLoopWebSocketTap(this.page);
+          // The deck opened in a new tab: this lane moves to it and the home tab is closed.
+          slot.page = newTab;
+          this.attachAugLoopWebSocketTap(slot, newTab);
+          void page.close().catch(() => {});
         }
-        const openedUrl = this.page.url();
+        const openedUrl = slot.page.url();
         if (openedUrl.includes("/open/")) {
           const prev = readCopilotSessionState(this.options.profileDir);
           writeCopilotSessionState(this.options.profileDir, {
@@ -632,7 +784,7 @@ export class CopilotWebBrowserEngine {
     }
 
     this.resetIdleTimer();
-    return this.page;
+    return slot.page;
   }
 
   async signInInteractive(opts?: {
@@ -788,7 +940,11 @@ export class CopilotWebBrowserEngine {
     });
   }
 
-  private async ensureCopilotFrameOpen(page: Page, signal?: AbortSignal): Promise<Frame> {
+  private async ensureCopilotFrameOpen(
+    slot: PptSlot,
+    page: Page,
+    signal?: AbortSignal,
+  ): Promise<Frame> {
     const getCopilotFrame = () =>
       page
         .frames()
@@ -870,7 +1026,7 @@ export class CopilotWebBrowserEngine {
           .click({ timeout: 4_000 })
           .catch(() => {});
         const contractWait = Date.now() + 8_000;
-        while (!this.modelContractReady && Date.now() < contractWait) {
+        while (!slot.modelContractReady && Date.now() < contractWait) {
           await sleep(400, signal);
         }
         return cop!;
@@ -882,11 +1038,12 @@ export class CopilotWebBrowserEngine {
   }
 
   private async ensureEditingMode(
+    slot: PptSlot,
     frame: Frame,
     allowEditing: boolean,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (this.activeAllowEditing === allowEditing) return;
+    if (slot.activeAllowEditing === allowEditing) return;
 
     const modeBtn = frame.locator(MODE_BUTTON_SELECTOR).first();
     if (!(await modeBtn.isVisible().catch(() => false))) return;
@@ -896,7 +1053,7 @@ export class CopilotWebBrowserEngine {
     ).toLowerCase();
     const currentlyEditing = currentText.includes("allow editing");
     if (currentlyEditing === allowEditing) {
-      this.activeAllowEditing = allowEditing;
+      slot.activeAllowEditing = allowEditing;
       return;
     }
 
@@ -910,7 +1067,7 @@ export class CopilotWebBrowserEngine {
     if (await targetOption.isVisible().catch(() => false)) {
       await targetOption.click({ timeout: 4_000 }).catch(() => {});
       await sleep(400, signal);
-      this.activeAllowEditing = allowEditing;
+      slot.activeAllowEditing = allowEditing;
       this.log(`[copilot-web] Mode set to: ${allowEditing ? "Allow editing" : "Chat only"}`);
     } else {
       await frame
@@ -921,6 +1078,7 @@ export class CopilotWebBrowserEngine {
   }
 
   private async ensureModelSelected(
+    slot: PptSlot,
     frame: Frame,
     target: CopilotWebModelSpec,
     signal?: AbortSignal,
@@ -933,7 +1091,7 @@ export class CopilotWebBrowserEngine {
 
     const currentAria = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
     if (currentAria.toLowerCase().includes(target.uiLabel.toLowerCase())) {
-      this.activeModelLabel = target.uiLabel;
+      slot.activeModelLabel = target.uiLabel;
       return;
     }
 
@@ -1002,10 +1160,10 @@ export class CopilotWebBrowserEngine {
       await sleep(500, signal);
       const updatedAria = (await trigger.getAttribute("aria-label").catch(() => "")) ?? "";
       if (!updatedAria.toLowerCase().includes(target.uiLabel.toLowerCase())) {
-        this.activeModelLabel = undefined;
+        slot.activeModelLabel = undefined;
         throw new CopilotModelUnavailableError(target.uiLabel, updatedAria);
       }
-      this.activeModelLabel = target.uiLabel;
+      slot.activeModelLabel = target.uiLabel;
       this.log(`[copilot-web] Selected model: ${target.uiLabel} (${updatedAria})`);
     } else {
       if (process.env.COPILOT_WEB_DEBUG_MENU === "1") {
@@ -1029,12 +1187,13 @@ export class CopilotWebBrowserEngine {
         `[copilot-web] Model "${target.uiLabel}" not found in menu (still "${currentAria}").`,
       );
       // Never answer with a different model than the one asked for.
-      this.activeModelLabel = undefined;
+      slot.activeModelLabel = undefined;
       throw new CopilotModelUnavailableError(target.uiLabel, currentAria);
     }
   }
 
   private async startNewChatIfRequested(
+    slot: PptSlot,
     frame: Frame,
     newConversation: boolean,
     signal?: AbortSignal,
@@ -1044,8 +1203,22 @@ export class CopilotWebBrowserEngine {
     if (await newChatBtn.isVisible().catch(() => false)) {
       await newChatBtn.click({ timeout: 4_000 }).catch(() => {});
       await sleep(900, signal);
-      this.activeModelLabel = undefined;
-      this.activeAllowEditing = undefined;
+      slot.activeModelLabel = undefined;
+      slot.activeAllowEditing = undefined;
+    }
+    // The pane is shared by every T3 thread. If the old conversation is still on screen, this
+    // prompt would be appended to ANOTHER thread's chat and the model would answer from that
+    // thread's context. Never send in that state: fail transiently so the page is recovered.
+    const deadline = Date.now() + 4_000;
+    for (;;) {
+      const { count } = await this.readLatestDomAssistantText(frame);
+      if (count === 0) return;
+      if (Date.now() >= deadline) {
+        throw new CopilotTransientError(
+          `Could not start a new Copilot chat (${count} earlier message(s) still in the pane); refusing to send into another conversation.`,
+        );
+      }
+      await sleep(250, signal);
     }
   }
 
@@ -1093,32 +1266,53 @@ export class CopilotWebBrowserEngine {
   }
 
   async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    const isM365 = turn.model.backend === "m365-chat";
+    const slot = isM365 ? undefined : this.slot(turn.lane ?? 0);
+    const queueKey = slot ? `powerpoint:${slot.lane}` : "m365-chat";
     let release!: () => void;
-    const previous = this.turnQueue;
-    this.turnQueue = new Promise<void>((resolve) => {
+    const previous = this.turnQueues.get(queueKey) ?? Promise.resolve();
+    const mine = new Promise<void>((resolve) => {
       release = resolve;
     });
+    this.turnQueues.set(queueKey, mine);
     await previous;
+    this.activeTurns += 1;
+    // Never let the idle timer close the shared browser while a turn is running: that resets
+    // both sessions mid-turn (M365 failed with "Cannot read properties of undefined (reading 'url')").
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    if (slot) slot.busy = true;
     try {
-      if (turn.model.backend === "m365-chat") {
-        const res = await this.m365Session.sendTurn(turn);
-        this.resetIdleTimer();
-        return res;
+      if (!slot) {
+        return await this.m365Session.sendTurn(turn);
       }
-      return await this.executeTurn(turn);
+      return await this.executeTurn(turn, slot);
     } finally {
+      if (slot) {
+        slot.busy = false;
+        slot.lastUsed = Date.now();
+      }
+      this.activeTurns -= 1;
+      // Only start the idle countdown once no backend has a turn running.
+      if (this.context && this.activeTurns === 0) this.resetIdleTimer();
+      if (this.turnQueues.get(queueKey) === mine) this.turnQueues.delete(queueKey);
       release();
     }
   }
 
-  private async executeTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+  private async executeTurn(
+    turn: CopilotSendTurnOptions,
+    slot: PptSlot,
+  ): Promise<CopilotSendTurnResult> {
     if (turn.signal?.aborted) throw new CopilotTurnCancelledError();
-    const page = await this.ensurePage(turn.signal);
-    const frame = await this.ensureCopilotFrameOpen(page, turn.signal);
+    const page = await this.ensurePage(slot, turn.signal);
+    const frame = await this.ensureCopilotFrameOpen(slot, page, turn.signal);
 
-    await this.startNewChatIfRequested(frame, Boolean(turn.newConversation), turn.signal);
-    await this.ensureEditingMode(frame, Boolean(turn.allowEditing), turn.signal);
-    await this.ensureModelSelected(frame, turn.model, turn.signal);
+    await this.startNewChatIfRequested(slot, frame, Boolean(turn.newConversation), turn.signal);
+    await this.ensureEditingMode(slot, frame, Boolean(turn.allowEditing), turn.signal);
+    await this.ensureModelSelected(slot, frame, turn.model, turn.signal);
 
     const beforeDom = await this.readLatestDomAssistantText(frame);
 
@@ -1134,7 +1328,7 @@ export class CopilotWebBrowserEngine {
       onThought: turn.onThought,
       resolveWait: resolveWsDone,
     };
-    this.activeWsTurn = wsTurn;
+    slot.activeWsTurn = wsTurn;
 
     try {
       const composer = frame.locator(COMPOSER_SELECTOR).first();
@@ -1162,7 +1356,7 @@ export class CopilotWebBrowserEngine {
         if (wsTurn.done) break;
 
         // DOM fallback ONLY if no AugLoop WebSocket is currently open.
-        if (this.activeAugLoopSockets.size === 0 && !wsTurn.accumulated) {
+        if (slot.augLoopSockets.size === 0 && !wsTurn.accumulated) {
           const snap = await this.readLatestDomAssistantText(frame);
           const isSpinnerText =
             /^(Thinking it through|Generating response|Working on it|Gathering information|Analyzing your request|Mapping it out|Exploring approaches|Evaluating the request|Weighing the options|Pulling things together|Making progress|Looking at the details)\.?$/i.test(
@@ -1232,8 +1426,8 @@ export class CopilotWebBrowserEngine {
         modelUsed: resolvedModelUsed,
       };
     } finally {
-      if (this.activeWsTurn === wsTurn) {
-        this.activeWsTurn = undefined;
+      if (slot.activeWsTurn === wsTurn) {
+        slot.activeWsTurn = undefined;
       }
     }
   }
