@@ -44,5 +44,21 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL="${COPILOT_WEB_OPUS_MODEL:-claude-opus-5.5}"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="${COPILOT_WEB_SONNET_MODEL:-claude-sonnet-5.5}"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="${COPILOT_WEB_HAIKU_MODEL:-claude-sonnet-5.5}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+# Claude Code asks the bridge for its models, so a Claude that Microsoft adds to PowerPoint
+# (e.g. Opus 5.6) shows up in the T3 Code picker without a settings change.
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+
+# This provider has its own Claude home, which starts without the user's skills: link them in.
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-}"
+if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
+  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
+    [ -f "$skill" ] || continue
+    dir="$(dirname "$skill")"
+    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+    fi
+  done
+fi
 
 exec "$CLAUDE_BIN" "$@"

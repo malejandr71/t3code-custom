@@ -15,9 +15,11 @@ import {
 import {
   CopilotTransientError,
   CopilotTurnCancelledError,
+  resolveCopilotModelCatalog,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
 } from "./browserEngine.ts";
+import { isNewerThanOffered, resolveCopilotWebModel } from "./modelCatalog.ts";
 
 NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
   let tmpDir = "";
@@ -99,6 +101,123 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     const models = (await modelsRes.json()) as { data: Array<{ id: string }> };
     NodeAssert.ok(models.data.some((m) => m.id === "claude-sonnet-5.5"));
   });
+
+  const messagesTurn = (body: Record<string, unknown>) =>
+    fetch(`${baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": "test-secret-token", "Content-Type": "application/json" },
+      body: JSON.stringify({ max_tokens: 1024, ...body }),
+    });
+  const bashTool = {
+    name: "Bash",
+    description: "Run a shell command",
+    input_schema: { type: "object", properties: { command: { type: "string" } } },
+  };
+
+  NodeTest.it("rejects a newer Claude than PowerPoint offers instead of substituting", async () => {
+    recordedTurns.length = 0;
+    nextReply = "ok";
+    const messages = [{ role: "user", content: "hi" }];
+    const newer = await messagesTurn({ model: "claude-opus-5-6", messages });
+    NodeAssert.equal(newer.status, 400);
+    const json = (await newer.json()) as { error: { message: string } };
+    NodeAssert.match(json.error.message, /does not offer claude-opus-5-6 yet.*Opus 5\.5/);
+    NodeAssert.equal(recordedTurns.length, 0);
+
+    for (const model of ["claude-opus-5-5", "Opus55Med", "opus", "claude-opus-4-5-20251101"]) {
+      const res = await messagesTurn({ model, messages });
+      NodeAssert.equal(res.status, 200, model);
+      NodeAssert.equal(recordedTurns.at(-1)!.model.id, "claude-opus-5.5", model);
+    }
+  });
+
+  NodeTest.it("serves a new Claude under its own id once PowerPoint lists it", () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-catalog-test-"));
+    try {
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "session_state.json"),
+        JSON.stringify({
+          logged_in: true,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          discoveredModels: [{ id: "Opus56High", group: "Claude", label: "Opus 5.6" }],
+          modelEfforts: { Opus56High: "high", Opus55Med: "low" },
+        }),
+      );
+      const catalog = resolveCopilotModelCatalog(dir);
+      const opus56 = resolveCopilotWebModel("claude-opus-5-6", catalog);
+      NodeAssert.equal(opus56.id, "claude-opus-5.6");
+      NodeAssert.equal(opus56.effort, "high");
+      NodeAssert.equal(isNewerThanOffered("claude-opus-5-6", opus56), false);
+      // What Microsoft last reported wins over the built-in value.
+      NodeAssert.equal(resolveCopilotWebModel("claude-opus-5.5", catalog).effort, "low");
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  NodeTest.it("lists the fixed PowerPoint effort as the only Codex reasoning level", () => {
+    const { models } = buildCopilotCodexModelCatalog() as {
+      models: Array<{
+        slug: string;
+        default_reasoning_level: string;
+        supported_reasoning_levels: Array<{ effort: string }>;
+      }>;
+    };
+    const opus = models.find((m) => m.slug === "copilot-opus-5.5")!;
+    NodeAssert.equal(opus.default_reasoning_level, "medium");
+    NodeAssert.deepEqual(
+      opus.supported_reasoning_levels.map((l) => l.effort),
+      ["medium"],
+    );
+  });
+
+  NodeTest.it("tells the model which tools ToolSearch loaded", async () => {
+    recordedTurns.length = 0;
+    nextReply = "ok";
+    await messagesTurn({
+      model: "claude-opus-5.5",
+      tools: [bashTool],
+      messages: [
+        { role: "user", content: "find it" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "ToolSearch", input: {} }],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "t1",
+              content: [{ type: "tool_reference", tool_name: "mcp__demo__run" }],
+            },
+          ],
+        },
+      ],
+    });
+    NodeAssert.match(recordedTurns[0]!.prompt, /Loaded tool: mcp__demo__run/);
+  });
+
+  NodeTest.it(
+    "reports an unknown tool to the model, then to the user, never silently",
+    async () => {
+      recordedTurns.length = 0;
+      nextReply = '```t3_tool_call\n{"name": "NoSuchTool", "arguments": {}}\n```';
+      const res = await messagesTurn({
+        model: "claude-opus-5.5",
+        tools: [bashTool],
+        messages: [{ role: "user", content: "go" }],
+      });
+      const json = (await res.json()) as {
+        stop_reason: string;
+        content: Array<{ type: string; text?: string }>;
+      };
+      NodeAssert.equal(recordedTurns.length, 3);
+      NodeAssert.match(recordedTurns[1]!.prompt, /Unknown tool "NoSuchTool"/);
+      NodeAssert.equal(json.stop_reason, "end_turn");
+      NodeAssert.match(json.content[0]!.text!, /Skipped unknown tool: NoSuchTool/);
+    },
+  );
 
   NodeTest.it("handles Codex /v1/responses SSE streaming with tool calls", async () => {
     recordedTurns.length = 0;

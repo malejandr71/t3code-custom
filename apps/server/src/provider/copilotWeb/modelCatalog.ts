@@ -13,6 +13,11 @@ export interface CopilotWebModelSpec {
   readonly supportsTools: boolean;
   readonly supportsVision: boolean;
   readonly supportsImageGen?: boolean;
+  /**
+   * The reasoning effort Microsoft runs this model at (`resolvedModelConfig.effort`). PowerPoint
+   * offers no way to change it, so clients list it as the only choice. Undefined = not known.
+   */
+  readonly effort?: string;
   readonly aliases: ReadonlyArray<string>;
 }
 
@@ -59,6 +64,7 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiGroup: "Claude",
     uiLabel: "Opus 5.5",
     description: "Anthropic Claude Opus 5.5 via Microsoft PowerPoint Copilot.",
+    effort: "medium",
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -79,6 +85,7 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiGroup: "Claude",
     uiLabel: "Sonnet 5.5",
     description: "Anthropic Claude Sonnet 5.5 via Microsoft PowerPoint Copilot.",
+    effort: "high",
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -157,6 +164,27 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     aliases: ["image-2", "prod-gpt-image-2", "copilot-gpt-image-2"],
   },
 ];
+
+function claudeVersion(name: string): { family: string; version: number } | undefined {
+  const match = /(opus|sonnet)[-\s](\d)(?:[-.](\d{1,2}))?(?!\d)/i.exec(name);
+  if (!match) return undefined;
+  return {
+    family: match[1]!.toLowerCase(),
+    version: Number(match[2]) * 100 + Number(match[3] ?? 0),
+  };
+}
+
+/**
+ * True when a request names a newer Claude than the one it resolved to, e.g. `claude-opus-5-6`
+ * while PowerPoint only has Opus 5.5. Answering it anyway would pass 5.5 off as 5.6.
+ */
+export function isNewerThanOffered(requested: string, resolved: CopilotWebModelSpec): boolean {
+  const asked = claudeVersion(requested);
+  const offered = claudeVersion(resolved.uiLabel);
+  return Boolean(
+    asked && offered && asked.family === offered.family && asked.version > offered.version,
+  );
+}
 
 function normalizeKey(raw: string): string {
   return raw

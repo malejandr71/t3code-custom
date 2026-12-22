@@ -80,6 +80,8 @@ export interface CopilotSessionState {
     readonly group?: string;
     readonly label: string;
   }>;
+  /** Effort Microsoft last reported per model id (`resolvedModelConfig.effort`). */
+  readonly modelEfforts?: Readonly<Record<string, string>>;
   readonly updatedAt: string;
 }
 
@@ -130,6 +132,7 @@ interface ActiveWsTurn {
   accumulated: string;
   thoughts: string;
   modelUsed?: string;
+  effort?: string;
   done: boolean;
   finalText?: string;
   error?: string;
@@ -538,7 +541,10 @@ export class CopilotWebBrowserEngine {
                   finalResponse?: {
                     assistantResponse?: string;
                     thoughts?: string;
-                    agentTelemetry?: { agentModelTypeUsed?: string };
+                    agentTelemetry?: {
+                      agentModelTypeUsed?: string;
+                      resolvedModelConfig?: { effort?: string };
+                    };
                   };
                 };
               }>;
@@ -590,6 +596,8 @@ export class CopilotWebBrowserEngine {
             body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
             body.agentTelemetry?.agentModelTypeUsed;
           if (usedModel) turn.modelUsed = usedModel;
+          const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
+          if (typeof effort === "string" && effort) turn.effort = effort;
 
           if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
             if (body.chunkType === "response") {
@@ -1192,6 +1200,15 @@ export class CopilotWebBrowserEngine {
     }
   }
 
+  private rememberModelEffort(modelId: string, effort: string): void {
+    const prev = readCopilotSessionState(this.options.profileDir);
+    if (!prev || prev.modelEfforts?.[modelId] === effort) return;
+    writeCopilotSessionState(this.options.profileDir, {
+      ...prev,
+      modelEfforts: { ...prev.modelEfforts, [modelId]: effort },
+    });
+  }
+
   private async startNewChatIfRequested(
     slot: PptSlot,
     frame: Frame,
@@ -1416,8 +1433,11 @@ export class CopilotWebBrowserEngine {
       }
 
       const resolvedModelUsed = wsTurn.modelUsed ?? turn.model.id;
+      if (wsTurn.modelUsed && wsTurn.effort) {
+        this.rememberModelEffort(wsTurn.modelUsed, wsTurn.effort);
+      }
       this.log(
-        `[copilot-web] Turn complete: requested=${turn.model.id} serverModel=${resolvedModelUsed} chars=${finalText.length}`,
+        `[copilot-web] Turn complete: requested=${turn.model.id} serverModel=${resolvedModelUsed} effort=${wsTurn.effort ?? "?"} chars=${finalText.length}`,
       );
       return {
         text: finalText,
@@ -1435,11 +1455,14 @@ export class CopilotWebBrowserEngine {
 
 export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<CopilotWebModelSpec> {
   const saved = readCopilotSessionState(profileDir);
-  const base = [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS];
+  const withEffort = (spec: CopilotWebModelSpec): CopilotWebModelSpec => {
+    const effort = spec.xavierModelId ? saved?.modelEfforts?.[spec.xavierModelId] : undefined;
+    return effort ? { ...spec, effort } : spec;
+  };
+  const merged = [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS.map(withEffort)];
   if (!saved?.discoveredModels || saved.discoveredModels.length === 0) {
-    return base;
+    return merged;
   }
-  const merged = [...base];
   for (const item of saved.discoveredModels) {
     const existing = resolveCopilotWebModel(item.label, merged);
     if (
@@ -1448,14 +1471,17 @@ export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<Co
     ) {
       continue;
     }
-    const id = item.label
+    const name = item.label
       .toLowerCase()
       .replace(/[^a-z0-9.+-]+/g, "-")
       .replace(/^-+|-+$/g, "");
-    if (!id || merged.some((m) => m.id === id)) continue;
-    merged.push({
+    if (!name) continue;
+    // Claude Code's gateway model discovery only lists ids that start with "claude".
+    const id = item.group === "Claude" && !name.startsWith("claude") ? `claude-${name}` : name;
+    if (merged.some((m) => m.id === id)) continue;
+    const spec: CopilotWebModelSpec = {
       id,
-      slug: `copilot-${id}`,
+      slug: `copilot-${name}`,
       ...(item.id ? { xavierModelId: item.id } : {}),
       displayName: `${item.label} (Copilot Web)`,
       ...(item.group === "Claude" || item.group === "GPT" || item.group === "Image generation"
@@ -1467,8 +1493,14 @@ export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<Co
       supportsTools: item.group !== "Image generation",
       supportsVision: true,
       ...(item.group === "Image generation" ? { supportsImageGen: true } : {}),
-      aliases: [id, `copilot-${id}`, ...(item.id ? [item.id.toLowerCase()] : [])],
-    });
+      aliases: [
+        name,
+        id.replaceAll(".", "-"),
+        `copilot-${name}`,
+        ...(item.id ? [item.id.toLowerCase()] : []),
+      ],
+    };
+    merged.push(withEffort(spec));
   }
   return merged;
 }

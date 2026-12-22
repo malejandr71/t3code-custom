@@ -39,6 +39,7 @@ import {
 import {
   COPILOT_WEB_MODELS,
   DEFAULT_COPILOT_WEB_MODEL_ID,
+  isNewerThanOffered,
   M365_COPILOT_CHAT_MODELS,
   resolveCopilotWebModel,
   type CopilotWebBackend,
@@ -594,6 +595,9 @@ function extractTextFromAnyContent(content: unknown): string {
       parts.push(
         `<your_previous_tool_call name="${str(part.name)}" call_id="${str(part.id)}">\n${truncateMiddle(JSON.stringify(part.input ?? {}), MAX_REPLAY_CHARS)}\n</your_previous_tool_call>`,
       );
+    } else if (type === "tool_reference") {
+      // Claude Code's ToolSearch answers with bare references; the API expands them server-side.
+      parts.push(`Loaded tool: ${str(part.tool_name)} (its arguments are in <available_tools>)`);
     } else if (type === "image" || type === "image_url" || type === "input_image") {
       parts.push("[image]");
     }
@@ -1059,6 +1063,7 @@ export async function startCopilotApiBridge(
     let newConversation = params.newConversation;
     let repairs = 0;
     let schemaLookups = 0;
+    let unknownToolRetries = 0;
     let transientRetries = 0;
     let thoughtAcc = "";
     let streamedProse = "";
@@ -1153,6 +1158,47 @@ export async function startCopilotApiBridge(
           )
           .join("\n\n");
         continue;
+      }
+
+      const unknownCalls = (params.tools.length > 0 ? parsed.toolCalls : []).flatMap((call) => {
+        const resolved = resolveToolCall(call, params.tools);
+        return "error" in resolved ? [{ call, error: resolved.error }] : [];
+      });
+      if (unknownCalls.length > 0) {
+        log(
+          `[copilot-bridge] unknown tool(s) on ${params.model.id}: ${unknownCalls.map((u) => u.call.name).join(", ")}`,
+        );
+        if (unknownToolRetries < 2 && !streamedProse) {
+          unknownToolRetries += 1;
+          const loadHint = params.tools.some((t) => t.callName === "ToolSearch")
+            ? " A tool that is only named in a reminder must be loaded with ToolSearch first."
+            : "";
+          const note = `None of the tool calls in that reply were run.${loadHint} Send the calls you still need again.`;
+          promptText = [
+            ...unknownCalls.map(({ call, error }) =>
+              isM365
+                ? `### TOOL RESULT (${call.name})\n${error}`
+                : `<tool_result name="${call.name}">\n${error}\n</tool_result>`,
+            ),
+            isM365
+              ? `### DEVELOPER MESSAGE\n${note}`
+              : `<developer_message>\n${note}\n</developer_message>`,
+          ].join("\n\n");
+          continue;
+        }
+        const known = parsed.toolCalls.filter((c) => !unknownCalls.some((u) => u.call === c));
+        const names = unknownCalls.map((u) => u.call.name).join(", ");
+        return {
+          rawText,
+          parsed: {
+            ...parsed,
+            toolCalls: known,
+            visibleText: [parsed.visibleText.trim(), `(Skipped unknown tool: ${names}.)`]
+              .filter(Boolean)
+              .join("\n\n"),
+          },
+          thought: thoughtAcc,
+        };
       }
 
       const needsRepair = parsed.toolCalls.length === 0 && parsed.malformedToolCallCount > 0;
@@ -1912,11 +1958,23 @@ export async function startCopilotApiBridge(
     // Each T3 thread gets its own Copilot tab (lane) and holds it for the whole request —
     // first send, repairs, schema lookups and clarification retries — so no other thread's
     // prompt can land in its conversation. Threads on different lanes run in parallel.
-    const backendKey =
-      resolveCopilotWebModel(
-        str(body.model) || DEFAULT_COPILOT_WEB_MODEL_ID,
-        resolveCopilotModelCatalog(options.profileDir),
-      ).backend ?? "powerpoint";
+    const requestedModel = str(body.model) || DEFAULT_COPILOT_WEB_MODEL_ID;
+    const targetModel = resolveCopilotWebModel(
+      requestedModel,
+      resolveCopilotModelCatalog(options.profileDir),
+    );
+    if (isNewerThanOffered(requestedModel, targetModel)) {
+      sendJson(res, 400, {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          code: "copilot_web_model_unavailable",
+          message: `PowerPoint Copilot does not offer ${requestedModel} yet. The newest one it has is ${targetModel.uiLabel} (${targetModel.id}).`,
+        },
+      });
+      return;
+    }
+    const backendKey = targetModel.backend ?? "powerpoint";
     const laneKey = requestLaneKey(req, body, path, backendKey);
     const waitAbort = new AbortController();
     res.once("close", () => {
@@ -2009,11 +2067,13 @@ function formatCodexCatalogModels(catalog: ReadonlyArray<CopilotWebModelSpec>): 
         slug: spec.slug,
         display_name: spec.displayName,
         description: spec.description,
-        default_reasoning_level: "high",
-        supported_reasoning_levels: [
-          { effort: "medium", description: "Balanced reasoning" },
-          { effort: "high", description: "Deeper reasoning (default)" },
-        ],
+        default_reasoning_level: spec.effort ?? "high",
+        supported_reasoning_levels: spec.effort
+          ? [{ effort: spec.effort, description: "Set by Microsoft; cannot be changed" }]
+          : [
+              { effort: "medium", description: "Balanced reasoning" },
+              { effort: "high", description: "Deeper reasoning (default)" },
+            ],
         shell_type: "unified_exec",
         visibility: "list",
         supported_in_api: true,
@@ -2049,7 +2109,7 @@ function formatCodexCatalogModels(catalog: ReadonlyArray<CopilotWebModelSpec>): 
         node_repl_disabled: true,
         tool_mode: "default",
         multi_agent_version: "v1",
-        multi_agent_reasoning_effort: "high",
+        multi_agent_reasoning_effort: spec.effort ?? "high",
       })),
   };
 }
