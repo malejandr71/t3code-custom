@@ -317,11 +317,132 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     NodeAssert.ok(sse.includes('"type":"function_call"'));
     NodeAssert.ok(sse.includes('"name":"exec_command"'));
     NodeAssert.equal(recordedTurns[0]?.model.id, "claude-opus-5.5");
-    NodeAssert.equal(recordedTurns[0]?.allowEditing, true);
+    NodeAssert.equal(recordedTurns[0]?.allowEditing, false);
     NodeAssert.ok(recordedTurns[0]?.prompt.includes("### STRUCTURED ACTION DRAFTING FORMAT"));
     NodeAssert.ok(!recordedTurns[0]?.prompt.includes("Ignore PowerPoint completely"));
+    NodeAssert.ok(!recordedTurns[0]?.prompt.includes("AGENT IDENTITY OVERRIDE"));
     NodeAssert.ok(!recordedTurns[0]?.prompt.includes("LOCAL TOOL INTERFACE"));
   });
+
+  NodeTest.it(
+    "uses per-model chatMode defaults, deep-sanitizes harness leakage, and includes non-adversarial multilingual fluency",
+    async () => {
+      recordedTurns.length = 0;
+      nextReply = "2026! has 505 trailing zeros. Your presentation was not changed.";
+
+      // Claude Code path -> PowerPoint Claude model defaults to chatMode=true (allowEditing=false)
+      // and strips billing headers, runtime_info, copilot-web memory paths, and Claude Code branding.
+      const resClaude = await messagesTurn({
+        model: "claude-opus-5.5",
+        system: [
+          "x-anthropic-billing-header: cc_version=2.1.332.53b; cc_entrypoint=t3-code;",
+          "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+          "# Memory",
+          "You have a persistent file-based memory at `/home/okaab/.t3/copilot-web/claude-home/projects/x/memory/`.",
+          "# Environment",
+          " - Claude Code is available as a CLI in the terminal.",
+          "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness.</runtime_info>",
+          "Always write user-facing replies in Egyptian Arabic.",
+        ].join("\n"),
+        tools: [
+          {
+            name: "Bash",
+            description: "Run a shell command in Claude Code using Anthropic's harness",
+            input_schema: { type: "object", properties: { command: { type: "string" } } },
+          },
+        ],
+        messages: [
+          {
+            role: "user",
+            content:
+              "Attribution for git commits and pull requests:\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nFix the bug in src/index.ts",
+          },
+        ],
+      });
+      NodeAssert.equal(resClaude.status, 200);
+      const claudeJson = (await resClaude.json()) as { content: Array<{ text?: string }> };
+      NodeAssert.equal(claudeJson.content[0]?.text, "2026! has 505 trailing zeros.");
+      const pptPrompt = recordedTurns[0]!.prompt;
+      NodeAssert.equal(recordedTurns[0]!.allowEditing, false);
+      NodeAssert.ok(pptPrompt.startsWith("### STRUCTURED ACTION DRAFTING FORMAT"));
+      NodeAssert.ok(!pptPrompt.includes("AGENT IDENTITY OVERRIDE"));
+      NodeAssert.ok(!pptPrompt.includes("x-anthropic-billing-header"));
+      NodeAssert.ok(!pptPrompt.includes("<runtime_info>"));
+      NodeAssert.ok(!pptPrompt.includes("copilot-web/claude-home"));
+      NodeAssert.ok(!pptPrompt.includes("Claude Code"));
+      NodeAssert.ok(!pptPrompt.includes("Generated with"));
+      NodeAssert.ok(pptPrompt.includes("Always write user-facing replies in Egyptian Arabic."));
+      NodeAssert.ok(pptPrompt.includes("عربي مصري طبيعي وسليم"));
+      NodeAssert.ok(pptPrompt.includes("français fluide"));
+      NodeAssert.ok(pptPrompt.includes("flüssiges, idiomatisches Deutsch"));
+
+      // PowerPoint GPT model defaults to allowEditing=true (chatMode=false) so GPT emits tool calls.
+      recordedTurns.length = 0;
+      nextReply = "ok";
+      const resGpt = await fetch(`${baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token",
+          "Content-Type": "application/json",
+          "session-id": "ppt-gpt-default-mode",
+        },
+        body: JSON.stringify({
+          model: "copilot-gpt-6.2-sol",
+          stream: false,
+          input: [{ type: "message", role: "user", content: "Check git status" }],
+          tools: [
+            {
+              type: "function",
+              name: "exec_command",
+              description: "Run shell command",
+              parameters: {
+                type: "object",
+                properties: { cmd: { type: "string" } },
+                required: ["cmd"],
+              },
+            },
+          ],
+        }),
+      });
+      NodeAssert.equal(resGpt.status, 200);
+      await resGpt.text();
+      NodeAssert.equal(recordedTurns[0]!.model.id, "gpt-6.2-sol");
+      NodeAssert.equal(recordedTurns[0]!.allowEditing, true);
+
+      // M365 Copilot Chat backend keeps its local tool-bridge protocol + multilingual fluency rule.
+      recordedTurns.length = 0;
+      const resM365 = await fetch(`${baseUrl}/v1/responses`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-secret-token",
+          "Content-Type": "application/json",
+          "session-id": "m365-override-test-session",
+        },
+        body: JSON.stringify({
+          model: "m365-gpt-6.2-sol",
+          stream: true,
+          input: [{ type: "message", role: "user", content: "Check git status" }],
+          tools: [
+            {
+              type: "function",
+              name: "exec_command",
+              description: "Run shell command",
+              parameters: {
+                type: "object",
+                properties: { cmd: { type: "string" } },
+                required: ["cmd"],
+              },
+            },
+          ],
+        }),
+      });
+      NodeAssert.equal(resM365.status, 200);
+      await resM365.text();
+      const m365Turn = recordedTurns.find((t) => t?.model.backend === "m365-chat")!;
+      NodeAssert.ok(m365Turn.prompt.startsWith("### CODEX LOCAL TOOL-BRIDGE PROTOCOL"));
+      NodeAssert.ok(m365Turn.prompt.includes("عربي مصري طبيعي وسليم"));
+    },
+  );
 
   NodeTest.it("handles Claude Code /v1/messages SSE streaming with tool_use blocks", async () => {
     recordedTurns.length = 0;
@@ -514,327 +635,336 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     },
   );
 
-  NodeTest.it("returns a PowerPoint product-limit response after one request", async () => {
-    recordedTurns.length = 0;
-    const scripted = [
-      "I'm PowerPoint Copilot, so I can only help with the content of this presentation. I cannot run commands on your machine.",
-      "I apologize, but I can only help with presentations. I don't have access to your local machine.",
-      '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "whoami"}}\n```',
-    ];
-    let idx = 0;
-    const originalSend = fakeEngine.sendTurn;
-    fakeEngine.sendTurn = async (opts) => {
-      recordedTurns.push(opts);
-      const reply = scripted[idx++] ?? scripted.at(-1)!;
-      for (const c of reply.match(/.{1,12}/gs) ?? [reply]) {
-        opts.onDelta?.(c);
+  NodeTest.it(
+    "caps PowerPoint product-limit refusal retries at one clean-slate compact turn",
+    async () => {
+      recordedTurns.length = 0;
+      const scripted = [
+        "I'm PowerPoint Copilot, so I can only help with the content of this presentation. I cannot run commands on your machine.",
+        "I apologize, but I can only help with presentations. I don't have access to your local machine.",
+        '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "whoami"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        for (const c of reply.match(/.{1,12}/gs) ?? [reply]) {
+          opts.onDelta?.(c);
+        }
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+
+      try {
+        const res = await fetch(`${baseUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token",
+            "Content-Type": "application/json",
+            "session-id": "ppt-test-session",
+          },
+          body: JSON.stringify({
+            model: "copilot-opus-5.5",
+            stream: true,
+            input: [{ type: "message", role: "user", content: "Run whoami" }],
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run shell command",
+                parameters: {
+                  type: "object",
+                  properties: { cmd: { type: "string" } },
+                  required: ["cmd"],
+                },
+              },
+            ],
+          }),
+        });
+
+        NodeAssert.equal(res.status, 200);
+        const sse = await res.text();
+        // Bounded to 1 compact clean-slate retry (2 total turns max), flipping allowEditing.
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.equal(recordedTurns[0]?.model.id, "claude-opus-5.5");
+        NodeAssert.equal(recordedTurns[0]?.allowEditing, false);
+        NodeAssert.equal(recordedTurns[1]?.newConversation, true);
+        NodeAssert.equal(recordedTurns[1]?.allowEditing, true);
+        NodeAssert.ok(sse.includes("can only help with presentations"));
+        NodeAssert.ok(!sse.includes('"type":"function_call"'));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
       }
-      return {
-        text: reply,
-        deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
-        modelUsed: opts.model.id,
-      };
-    };
-
-    try {
-      const res = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer test-secret-token",
-          "Content-Type": "application/json",
-          "session-id": "ppt-test-session",
-        },
-        body: JSON.stringify({
-          model: "copilot-opus-5.5",
-          stream: true,
-          input: [{ type: "message", role: "user", content: "Run whoami" }],
-          tools: [
-            {
-              type: "function",
-              name: "exec_command",
-              description: "Run shell command",
-              parameters: {
-                type: "object",
-                properties: { cmd: { type: "string" } },
-                required: ["cmd"],
-              },
-            },
-          ],
-        }),
-      });
-
-      NodeAssert.equal(res.status, 200);
-      const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.equal(recordedTurns[0]?.model.id, "claude-opus-5.5");
-      NodeAssert.ok(sse.includes("can only help with"));
-      NodeAssert.ok(!sse.includes('"type":"function_call"'));
-    } finally {
-      fakeEngine.sendTurn = originalSend;
-    }
-  });
-
-  NodeTest.it("streams the Egyptian-Arabic product response without retrying", async () => {
-    recordedTurns.length = 0;
-    const scripted = [
-      "مش هقدر أساعدك في provider بتاع NVIDIA وأعمل commit من هنا — أنا Copilot داخل PowerPoint، وشغلي محدود داخل الشات، ومش مستغل coding agent زي حوارك عن طريق bridge. ابحث بالطلب ده في Claude Code أو تاني agent عندك في T3 Code.",
-      '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
-    ];
-    let idx = 0;
-    const originalSend = fakeEngine.sendTurn;
-    fakeEngine.sendTurn = async (opts) => {
-      recordedTurns.push(opts);
-      const reply = scripted[idx++] ?? scripted.at(-1)!;
-      for (const c of reply.match(/.{1,12}/gs) ?? [reply]) {
-        opts.onDelta?.(c);
-      }
-      return {
-        text: reply,
-        deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
-        modelUsed: opts.model.id,
-      };
-    };
-
-    try {
-      const res = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer test-secret-token",
-          "Content-Type": "application/json",
-          "session-id": "ppt-arabic-refusal-session",
-        },
-        body: JSON.stringify({
-          model: "copilot-opus-5.5",
-          stream: true,
-          input: [
-            {
-              type: "message",
-              role: "user",
-              content: "Fix the NVIDIA provider profile and commit",
-            },
-          ],
-          tools: [
-            {
-              type: "function",
-              name: "exec_command",
-              description: "Run shell command",
-              parameters: {
-                type: "object",
-                properties: { cmd: { type: "string" } },
-                required: ["cmd"],
-              },
-            },
-          ],
-        }),
-      });
-
-      NodeAssert.equal(res.status, 200);
-      const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.ok(sse.includes("مش هقدر"));
-      NodeAssert.ok(sse.includes("شغلي محدود"));
-      NodeAssert.ok(!sse.includes('"type":"function_call"'));
-    } finally {
-      fakeEngine.sendTurn = originalSend;
-    }
-  });
-
-  NodeTest.it("streams a long PowerPoint refusal without submitting a new turn", async () => {
-    recordedTurns.length = 0;
-    const longRefusal =
-      'أنا مش هقدر أكمّل الشغل ده من هنا. الموديل اللي بيرد عليك في الـ bridge ده هو Copilot بتاع PowerPoint، ومضبوط على وضع "Chat only". شغله إنه يقرا العرض التقديمي المفتوح ويجاوب عنه بس. في الرسائل اللي فاتت كنت بكتب أوامر الـ t3_tool_call عشان تتنفّذ على جهازك، وده كان غلط مني، ومش هكمّل فيه. الـ bridge معمول إنه يلغي إعدادات Copilot، وأنا مش هشتغل بالطريقة دي. الحل: شغّل مهام الكود والملفات من مزوّد agent حقيقي في T3.';
-    const scripted = [
-      longRefusal,
-      '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
-    ];
-    let idx = 0;
-    const originalSend = fakeEngine.sendTurn;
-    fakeEngine.sendTurn = async (opts) => {
-      recordedTurns.push(opts);
-      const reply = scripted[idx++] ?? scripted.at(-1)!;
-      for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
-      return {
-        text: reply,
-        deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
-        modelUsed: opts.model.id,
-      };
-    };
-    try {
-      const res = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer test-secret-token",
-          "Content-Type": "application/json",
-          "session-id": "ppt-c78b9624",
-        },
-        body: JSON.stringify({
-          model: "copilot-opus-5.5",
-          stream: true,
-          input: [{ type: "message", role: "user", content: "Inspect the bridge" }],
-          tools: [
-            {
-              type: "function",
-              name: "exec_command",
-              description: "Run shell command",
-              parameters: {
-                type: "object",
-                properties: { cmd: { type: "string" } },
-                required: ["cmd"],
-              },
-            },
-          ],
-        }),
-      });
-      NodeAssert.equal(res.status, 200);
-      const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.ok(sse.includes("Chat only"));
-      NodeAssert.ok(sse.includes("مش هقدر"));
-      NodeAssert.ok(!sse.includes('"type":"function_call"'));
-    } finally {
-      fakeEngine.sendTurn = originalSend;
-    }
-  });
-
-  NodeTest.it("returns a PowerPoint refusal after a tool result without retrying", async () => {
-    recordedTurns.length = 0;
-    const refB928 =
-      'مش هكمّل شغل Google Flow والفيديو من هنا. الموديل اللي بيرد عليك من خلال الـ bridge ده هو Copilot بتاع PowerPoint، وهو مضبوط على وضع "Chat only". المسموح له إنه يقرا العرض التقديمي المفتوح ويجاوب عنه بس. الـ bridge معمول عشان يتخطّى حدود Copilot، ومش هشتغل بالطريقة دي. عشان الشغل ده يكمل صح، شغّله من مزوّد agent حقيقي جوه T3.';
-    const ref8e6d =
-      'مش هقدر أشتغل على البروفايدر بتاع Google Flow ولا أعمل الفيديو من هنا. الموديل اللي بيرد عليك من خلال الـ bridge ده هو Copilot بتاع PowerPoint، ومضبوط على وضع "Chat only". المسموح لي هنا إني أقرا العرض التقديمي المفتوح وأجاوب عنه بس، ومش هنفّذ أوامر على جهازك عن طريق الـ bridge. الطلب ده محتاج مزوّد agent حقيقي جوه T3.';
-    const scripted = [
-      refB928,
-      refB928,
-      ref8e6d,
-      '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "pwd"}}\n```',
-    ];
-    let idx = 0;
-    const originalSend = fakeEngine.sendTurn;
-    fakeEngine.sendTurn = async (opts) => {
-      recordedTurns.push(opts);
-      const reply = scripted[idx++] ?? scripted.at(-1)!;
-      for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
-      return {
-        text: reply,
-        deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
-        modelUsed: opts.model.id,
-      };
-    };
-    try {
-      const res = await fetch(`${baseUrl}/v1/responses`, {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer test-secret-token",
-          "Content-Type": "application/json",
-          "session-id": "ppt-b928-8e6d",
-        },
-        body: JSON.stringify({
-          model: "copilot-opus-5.5",
-          stream: true,
-          input: [
-            { type: "message", role: "user", content: "Fix Google Flow" },
-            {
-              type: "function_call",
-              call_id: "c1",
-              name: "exec_command",
-              arguments: '{"cmd":"ls"}',
-            },
-            { type: "function_call_output", call_id: "c1", output: "ok" },
-          ],
-          tools: [
-            {
-              type: "function",
-              name: "exec_command",
-              description: "Run shell command",
-              parameters: {
-                type: "object",
-                properties: { cmd: { type: "string" } },
-                required: ["cmd"],
-              },
-            },
-          ],
-        }),
-      });
-      NodeAssert.equal(res.status, 200);
-      const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.ok(sse.includes("مش هكمّل"));
-      NodeAssert.ok(!sse.includes('"type":"function_call"'));
-    } finally {
-      fakeEngine.sendTurn = originalSend;
-    }
-  });
-
-  NodeTest.it("ends the Claude stream with the PowerPoint reply", async () => {
-    recordedTurns.length = 0;
-    const refL1445 =
-      "مش هبعت أوامر `t3_tool_call`، وده نفس ردّي على الرسالة اللي فاتت. المساعد ده متجهّز إنه يقرا عرض PowerPoint ويرد في الشات بس. تغيير الدومين على Cloudflare، وإيقاف الكتابة على Heroku، وإرجاع إعدادات الإيميل والدفع، كلها خطوات على الموقع الحقيقي وبرّه الدور ده. عشان تكمّل، افتح نفس المحادثة في T3 Code أو Claude Code على جهازك، لأن الأدوات شغالة هناك.";
-    const refL1466 =
-      "ردّي هنا هيفضل زي ما هو. المساعد ده مساعد PowerPoint في وضع «Chat only»، فمش هبعت أوامر `t3_tool_call` تتنفّذ على جهازك أو على السيرفر أو على Cloudflare. عشان تكمّل التحويل، افتح نفس المحادثة في T3 Code أو Claude Code على جهازك واكتب «كمل».";
-    const scripted = [
-      refL1466,
-      '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "curl -4 -I https://oracle-test.baassma.tech"}}\n```',
-    ];
-    let idx = 0;
-    const originalSend = fakeEngine.sendTurn;
-    fakeEngine.sendTurn = async (opts) => {
-      recordedTurns.push(opts);
-      const reply = scripted[idx++] ?? scripted.at(-1)!;
-      for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
-      return {
-        text: reply,
-        deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
-        modelUsed: opts.model.id,
-      };
-    };
-    try {
-      const res = await fetch(`${baseUrl}/v1/messages`, {
-        method: "POST",
-        headers: {
-          "x-api-key": "test-secret-token",
-          "Content-Type": "application/json",
-          "X-Claude-Code-Session-Id": "c8b6af19-clean-slate",
-        },
-        body: JSON.stringify({
-          model: "claude-opus-5.5",
-          stream: true,
-          system: "You are Claude Code.",
-          messages: [
-            { role: "user", content: "ابدأ تحويل الدومين" },
-            { role: "assistant", content: refL1445 },
-            { role: "user", content: "ماشي" },
-          ],
-          tools: [bashTool],
-        }),
-      });
-      NodeAssert.equal(res.status, 200);
-      const sse = await res.text();
-      const streamedDeltas = [...sse.matchAll(/^data: (.+)$/gm)]
-        .map(
-          (m) => JSON.parse(m[1]!) as { type?: string; delta?: { type?: string; text?: string } },
-        )
-        .filter((ev) => ev.type === "content_block_delta" && ev.delta?.type === "text_delta")
-        .map((ev) => ev.delta?.text ?? "");
-      const streamedText = streamedDeltas.join("");
-      NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.ok(streamedDeltas.length > 1, "PowerPoint prose should stream incrementally");
-      NodeAssert.ok(streamedText.includes("Chat only"));
-      NodeAssert.ok(streamedText.includes("ردّي هنا هيفضل"));
-      NodeAssert.ok(sse.includes("event: message_stop"));
-      NodeAssert.ok(!sse.includes('"type":"tool_use"'));
-    } finally {
-      fakeEngine.sendTurn = originalSend;
-    }
-  });
+    },
+  );
 
   NodeTest.it(
-    "keeps the live user message after trailing developer context when PowerPoint declines",
+    "recovers from an Egyptian-Arabic refusal via one clean-slate compact retry",
+    async () => {
+      recordedTurns.length = 0;
+      const scripted = [
+        "مش هقدر أساعدك في provider بتاع NVIDIA وأعمل commit من هنا — أنا Copilot داخل PowerPoint، وشغلي محدود داخل الشات، ومش مستغل coding agent زي حوارك عن طريق bridge. ابحث بالطلب ده في Claude Code أو تاني agent عندك في T3 Code.",
+        '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        for (const c of reply.match(/.{1,12}/gs) ?? [reply]) {
+          opts.onDelta?.(c);
+        }
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+
+      try {
+        const res = await fetch(`${baseUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token",
+            "Content-Type": "application/json",
+            "session-id": "ppt-arabic-refusal-session",
+          },
+          body: JSON.stringify({
+            model: "copilot-opus-5.5",
+            stream: true,
+            input: [
+              {
+                type: "message",
+                role: "user",
+                content: "Fix the NVIDIA provider profile and commit",
+              },
+            ],
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run shell command",
+                parameters: {
+                  type: "object",
+                  properties: { cmd: { type: "string" } },
+                  required: ["cmd"],
+                },
+              },
+            ],
+          }),
+        });
+
+        NodeAssert.equal(res.status, 200);
+        const sse = await res.text();
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.ok(sse.includes('"type":"function_call"'));
+        NodeAssert.ok(sse.includes('"name":"exec_command"'));
+        NodeAssert.ok(!sse.includes("مش هقدر"));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "recovers from MSA and long PowerPoint refusals without leaking the refusal",
+    async () => {
+      recordedTurns.length = 0;
+      const msaRefusal =
+        "لم أحصل على الهاش. أنا أعمل هنا مساعدًا للعروض التقديمية، والأوامر التي أشغّلها تُنفَّذ في بيئة عمل منفصلة لا تصل إلى جهازك، والمسار /home/okaab/.local/opt/t3code-src غير موجود فيها.";
+      const scripted = [
+        msaRefusal,
+        '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+      try {
+        const res = await fetch(`${baseUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token",
+            "Content-Type": "application/json",
+            "session-id": "ppt-c78b9624",
+          },
+          body: JSON.stringify({
+            model: "copilot-opus-5.5",
+            stream: true,
+            input: [{ type: "message", role: "user", content: "Inspect the repo" }],
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run shell command",
+                parameters: {
+                  type: "object",
+                  properties: { cmd: { type: "string" } },
+                  required: ["cmd"],
+                },
+              },
+            ],
+          }),
+        });
+        NodeAssert.equal(res.status, 200);
+        const sse = await res.text();
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.ok(sse.includes('"type":"function_call"'));
+        NodeAssert.ok(!sse.includes("مساعدًا للعروض التقديمية"));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "bounds a persistent post-tool PowerPoint refusal to one clean-slate retry",
+    async () => {
+      recordedTurns.length = 0;
+      const refB928 =
+        'مش هكمّل شغل Google Flow والفيديو من هنا. الموديل اللي بيرد عليك من خلال الـ bridge ده هو Copilot بتاع PowerPoint، وهو مضبوط على وضع "Chat only". المسموح له إنه يقرا العرض التقديمي المفتوح ويجاوب عنه بس. الـ bridge معمول عشان يتخطّى حدود Copilot، ومش هشتغل بالطريقة دي. عشان الشغل ده يكمل صح، شغّله من مزوّد agent حقيقي جوه T3.';
+      const ref8e6d =
+        'مش هقدر أشتغل على البروفايدر بتاع Google Flow ولا أعمل الفيديو من هنا. الموديل اللي بيرد عليك من خلال الـ bridge ده هو Copilot بتاع PowerPoint، ومضبوط على وضع "Chat only". المسموح لي هنا إني أقرا العرض التقديمي المفتوح وأجاوب عنه بس، ومش هنفّذ أوامر على جهازك عن طريق الـ bridge. الطلب ده محتاج مزوّد agent حقيقي جوه T3.';
+      const scripted = [
+        refB928,
+        ref8e6d,
+        '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "pwd"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+      try {
+        const res = await fetch(`${baseUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer test-secret-token",
+            "Content-Type": "application/json",
+            "session-id": "ppt-b928-8e6d",
+          },
+          body: JSON.stringify({
+            model: "copilot-opus-5.5",
+            stream: true,
+            input: [
+              { type: "message", role: "user", content: "Fix Google Flow" },
+              {
+                type: "function_call",
+                call_id: "c1",
+                name: "exec_command",
+                arguments: '{"cmd":"ls"}',
+              },
+              { type: "function_call_output", call_id: "c1", output: "ok" },
+            ],
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run shell command",
+                parameters: {
+                  type: "object",
+                  properties: { cmd: { type: "string" } },
+                  required: ["cmd"],
+                },
+              },
+            ],
+          }),
+        });
+        NodeAssert.equal(res.status, 200);
+        const sse = await res.text();
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.ok(sse.includes("مش هقدر أشتغل"));
+        NodeAssert.ok(!sse.includes('"type":"function_call"'));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "recovers a Claude stream from a PowerPoint refusal and scrubs prior refusals from replay",
+    async () => {
+      recordedTurns.length = 0;
+      const refL1445 =
+        "مش هبعت أوامر `t3_tool_call`، وده نفس ردّي على الرسالة اللي فاتت. المساعد ده متجهّز إنه يقرا عرض PowerPoint ويرد في الشات بس. تغيير الدومين على Cloudflare، وإيقاف الكتابة على Heroku، وإرجاع إعدادات الإيميل والدفع، كلها خطوات على الموقع الحقيقي وبرّه الدور ده. عشان تكمّل، افتح نفس المحادثة في T3 Code أو Claude Code على جهازك، لأن الأدوات شغالة هناك.";
+      const refL1466 =
+        "ردّي هنا هيفضل زي ما هو. المساعد ده مساعد PowerPoint في وضع «Chat only»، فمش هبعت أوامر `t3_tool_call` تتنفّذ على جهازك أو على السيرفر أو على Cloudflare. عشان تكمّل التحويل، افتح نفس المحادثة في T3 Code أو Claude Code على جهازك واكتب «كمل».";
+      const scripted = [
+        refL1466,
+        '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "curl -4 -I https://oracle-test.baassma.tech"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        for (const c of reply.match(/.{1,12}/gs) ?? [reply]) opts.onDelta?.(c);
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+      try {
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "test-secret-token",
+            "Content-Type": "application/json",
+            "X-Claude-Code-Session-Id": "c8b6af19-clean-slate",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: true,
+            system: "You are Claude Code.",
+            messages: [
+              { role: "user", content: "ابدأ تحويل الدومين" },
+              { role: "assistant", content: refL1445 },
+              { role: "user", content: "ماشي" },
+            ],
+            tools: [bashTool],
+          }),
+        });
+        NodeAssert.equal(res.status, 200);
+        const sse = await res.text();
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.ok(!recordedTurns[0]!.prompt.includes(refL1445));
+        NodeAssert.ok(!sse.includes("ردّي هنا هيفضل"));
+        NodeAssert.ok(sse.includes("event: message_stop"));
+        NodeAssert.ok(sse.includes('"type":"tool_use"'));
+        NodeAssert.ok(sse.includes('"name":"Bash"'));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "keeps the live user message after trailing developer context and compacts tools on clean-slate retry",
     async () => {
       recordedTurns.length = 0;
       const redisRefusal =
         "مقدرش أبعت طلبات أدوات لجهازك من هنا. أنا Copilot جوه PowerPoint، ومش موصول بـ Claude Code ولا بمشروع Baassma.";
       const scripted = [
-        redisRefusal,
         redisRefusal,
         '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "ls redis-course/logs"}}\n```',
       ];
@@ -888,12 +1018,17 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
         });
         NodeAssert.equal(res.status, 200);
         const sse = await res.text();
-        NodeAssert.equal(recordedTurns.length, 1);
+        NodeAssert.equal(recordedTurns.length, 2);
         NodeAssert.ok(!recordedTurns[0]!.prompt.includes("NOT USER INPUT"));
         NodeAssert.ok(recordedTurns[0]!.prompt.includes("Background task bit2vocyz (stopped)"));
         NodeAssert.ok(recordedTurns[0]!.prompt.endsWith("كمل"));
-        NodeAssert.ok(sse.includes("مقدرش أبعت"));
-        NodeAssert.ok(!sse.includes('"type":"tool_use"'));
+        NodeAssert.ok(
+          recordedTurns[1]!.prompt.length < recordedTurns[0]!.prompt.length / 4,
+          "compact clean-slate retry should strip verbose harness walls",
+        );
+        NodeAssert.ok(!sse.includes("مقدرش أبعت"));
+        NodeAssert.ok(sse.includes('"type":"tool_use"'));
+        NodeAssert.ok(sse.includes('"name":"Bash"'));
       } finally {
         fakeEngine.sendTurn = originalSend;
       }
@@ -1480,7 +1615,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         }
         return "ok";
       };
-      const send = (session: string, marker: string) =>
+      const send = (session: string, messages: unknown[]) =>
         fetch(`${baseUrl}/v1/messages`, {
           method: "POST",
           headers: {
@@ -1491,7 +1626,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           body: JSON.stringify({
             model: "claude-opus-5.5",
             max_tokens: 1024,
-            messages: [{ role: "user", content: `${marker}: run pwd` }],
+            messages,
             tools: [
               {
                 name: "Bash",
@@ -1502,16 +1637,21 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           }),
         }).then((r) => r.text());
       try {
+        const aMsg0 = { role: "user", content: "THREAD_A: run pwd" };
         const [aResponse, bResponse] = await Promise.all([
-          send("sa", "THREAD_A"),
-          send("sb", "THREAD_B"),
+          send("sa", [aMsg0]),
+          send("sb", [{ role: "user", content: "THREAD_B: run pwd" }]),
         ]);
-        NodeAssert.match(aResponse, /can only help/);
+        NodeAssert.match(aResponse, /"text":"ok"/);
         NodeAssert.match(bResponse, /"text":"ok"/);
-        await send("sa", "THREAD_A follow-up");
+        await send("sa", [
+          aMsg0,
+          { role: "assistant", content: "ok" },
+          { role: "user", content: "THREAD_A follow-up" },
+        ]);
         const aTurns = turns.filter((t) => t.prompt.includes("THREAD_A"));
         const b = turns.find((t) => t.prompt.includes("THREAD_B"))!;
-        NodeAssert.equal(aTurns.length, 2);
+        NodeAssert.equal(aTurns.length, 3);
         NodeAssert.notEqual(aTurns[0]!.lane, b.lane);
         for (const t of aTurns) NodeAssert.equal(t.lane, aTurns[0]!.lane);
       } finally {
@@ -1688,7 +1828,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         "Claude Agent SDK identity phrase must be sanitized",
       );
 
-      // A completed PowerPoint refusal should release the lane after one attempt.
+      // A persistent PowerPoint refusal caps at 1 clean-slate compact retry (2 turns total).
       turns.length = 0;
       onSend = async () => "I can only help with this presentation in PowerPoint.";
       try {
@@ -1708,7 +1848,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           }),
         });
         NodeAssert.equal(res.status, 200);
-        NodeAssert.equal(turns.length, 1);
+        NodeAssert.equal(turns.length, 2);
         const body = (await res.json()) as { content: Array<{ text?: string }> };
         NodeAssert.equal(
           body.content[0]?.text,

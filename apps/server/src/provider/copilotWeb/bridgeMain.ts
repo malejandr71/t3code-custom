@@ -122,6 +122,7 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
   const idleMinutes = Number(
     flag(args, "idle-exit-minutes") ?? process.env.COPILOT_WEB_BRIDGE_IDLE_MINUTES ?? 0,
   );
+  const allowEditingEnv = (process.env.COPILOT_WEB_ALLOW_EDITING ?? "").trim().toLowerCase();
   const bridge = await startCopilotApiBridge({
     port,
     profileDir,
@@ -130,9 +131,9 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
     ...(process.env.COPILOT_WEB_BRIDGE_TOKEN
       ? { token: process.env.COPILOT_WEB_BRIDGE_TOKEN }
       : {}),
-    allowEditingByDefault: !["0", "false"].includes(
-      (process.env.COPILOT_WEB_ALLOW_EDITING ?? "").trim().toLowerCase(),
-    ),
+    ...(allowEditingEnv
+      ? { allowEditingByDefault: !["0", "false"].includes(allowEditingEnv) }
+      : {}),
     idleExitMs: Math.max(0, idleMinutes) * 60_000,
   });
 
