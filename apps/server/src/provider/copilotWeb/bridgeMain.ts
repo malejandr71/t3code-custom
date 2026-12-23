@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Standalone CLI for the Copilot Web multi-protocol API bridge.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Standalone CLI for the Copilot Web multi-protocol API bridge.
 /** Commands: serve (start the bridge), catalog (print Codex `model_catalog_json`), signin, logout, status. */
 import * as NodeFS from "node:fs";
 
@@ -14,6 +14,7 @@ import {
   readCopilotSessionState,
   resolveCopilotModelCatalog,
 } from "./browserEngine.ts";
+import { readDirectSessionState } from "./directAugLoopEngine.ts";
 
 function flag(args: ReadonlyArray<string>, name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
@@ -46,7 +47,9 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
 
   if (command === "status") {
     const state = readCopilotSessionState(profileDir);
+    const direct = readDirectSessionState(profileDir);
     const catalog = resolveCopilotModelCatalog(profileDir);
+    const now = Date.now();
     process.stdout.write(
       `${JSON.stringify(
         {
@@ -55,6 +58,18 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
           email: state?.email ?? null,
           deckUrl: state?.deckUrl ?? null,
           updatedAt: state?.updatedAt ?? null,
+          directApi: !["0", "false"].includes(
+            (process.env.COPILOT_WEB_DIRECT_API ?? "").trim().toLowerCase(),
+          ),
+          directSession: {
+            seededLanes: direct
+              ? Object.values(direct.lanes).filter((l) => l.anonymousTokenExpiresAt > now).length
+              : 0,
+            hasRefreshToken: Boolean(direct?.refreshToken),
+            augTokenExpiresAt: direct?.augTokenExpiresAt
+              ? new Date(direct.augTokenExpiresAt).toISOString()
+              : null,
+          },
           models: catalog.map((m) => ({ id: m.id, slug: m.slug, displayName: m.displayName })),
         },
         null,
@@ -106,7 +121,9 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
     ...(process.env.COPILOT_WEB_BRIDGE_TOKEN
       ? { token: process.env.COPILOT_WEB_BRIDGE_TOKEN }
       : {}),
-    allowEditingByDefault: ["1", "true"].includes(process.env.COPILOT_WEB_ALLOW_EDITING ?? ""),
+    allowEditingByDefault: !["0", "false"].includes(
+      (process.env.COPILOT_WEB_ALLOW_EDITING ?? "").trim().toLowerCase(),
+    ),
     idleExitMs: Math.max(0, idleMinutes) * 60_000,
   });
 

@@ -1,0 +1,570 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Unit tests for DirectAugLoopEngine (OAuth2 refresh, wire protocol, conversation isolation, auto-reseed).
+import * as NodeAssert from "node:assert/strict";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
+
+import {
+  CopilotRefusedError,
+  CopilotTurnCancelledError,
+  readCopilotSessionState,
+} from "./browserEngine.ts";
+import {
+  DirectAugLoopEngine,
+  readDirectSessionState,
+  writeDirectSessionState,
+  type DirectAugLoopLaneSeed,
+  type DirectAugLoopSocketLike,
+} from "./directAugLoopEngine.ts";
+import { resolveCopilotWebModel } from "./modelCatalog.ts";
+
+const FAR_FUTURE_MS = 4_102_444_800_000;
+const PAST_MS = 1_000;
+const FIXED_ISO = "2026-01-01T00:00:00.000Z";
+
+type SocketEvent = {
+  readonly data?: unknown;
+  readonly error?: unknown;
+  readonly message?: string;
+  readonly code?: number;
+  readonly reason?: string;
+};
+
+class MockAugLoopSocket implements DirectAugLoopSocketLike {
+  readyState = 0;
+  readonly sentRaw: string[] = [];
+  readonly sentJson: Array<Record<string, unknown>> = [];
+  private readonly listeners = new Map<
+    string,
+    Array<{ fn: (ev: SocketEvent) => void; once: boolean }>
+  >();
+  onClientFrame: ((frame: Record<string, unknown>, socket: MockAugLoopSocket) => void) | undefined;
+
+  constructor(autoOpen = true) {
+    if (autoOpen) {
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.emit("open", {});
+      });
+    }
+  }
+
+  addEventListener(
+    type: "open" | "message" | "error" | "close",
+    listener: (ev: SocketEvent) => void,
+    options?: { once?: boolean },
+  ): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push({ fn: listener, once: Boolean(options?.once) });
+    this.listeners.set(type, list);
+  }
+
+  emit(type: string, ev: SocketEvent): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const remaining: typeof list = [];
+    for (const entry of list) {
+      if (!entry.once) remaining.push(entry);
+      entry.fn(ev);
+    }
+    this.listeners.set(type, remaining);
+  }
+
+  pushServerJson(obj: Record<string, unknown>): void {
+    this.emit("message", { data: JSON.stringify(obj) });
+  }
+
+  send(data: string): void {
+    this.sentRaw.push(data);
+    if (data === "~") return;
+    try {
+      const parsed = JSON.parse(data) as Record<string, unknown>;
+      this.sentJson.push(parsed);
+      this.onClientFrame?.(parsed, this);
+    } catch {
+      // Non-JSON.
+    }
+  }
+
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit("close", { code: 1000, reason: "closed" });
+  }
+}
+
+function makeSeed(overrides: Partial<DirectAugLoopLaneSeed> = {}): DirectAugLoopLaneSeed {
+  return {
+    sessionKey: "sess-1111",
+    sliceUrl: "wss://mock-slice.augloop.svc.cloud.microsoft/v2/?x-origin=ORIG",
+    origin: "ORIG",
+    anonymousToken: "anon-jwt",
+    anonymousTokenExpiresAt: FAR_FUTURE_MS,
+    partData: [{ key: "123;10;20;8", name: "ppt/presentation.xml" }],
+    fileUrl: "https://d.docs.live.net/03000D37AD2B1539/Test.pptx",
+    seededAt: FIXED_ISO,
+    ...overrides,
+  };
+}
+
+NodeTest.describe("DirectAugLoopEngine", () => {
+  NodeTest.it(
+    "streams response + thoughts directly over AugLoop WS, ACKs server messages, honors effort & chatMode=false, and isolates vs continues conversations",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-direct-test-"));
+      try {
+        NodeFS.writeFileSync(
+          NodePath.join(tmpDir, "session_state.json"),
+          JSON.stringify({
+            logged_in: true,
+            email: "test@example.com",
+            deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          }),
+        );
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-initial",
+          augToken: "aug-token-1",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+
+        const sockets: MockAugLoopSocket[] = [];
+        const signals: Array<Record<string, unknown>> = [];
+        let turnNum = 0;
+
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sockets.push(sock);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  messageId: "s1",
+                  sessionKey: frame.sessionKey,
+                  sliceUrl: "wss://mock-slice.augloop.svc.cloud.microsoft/v2/?x-origin=ORIG",
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" },
+                  messageId: "s2",
+                  tokenType: 1,
+                  tokenExpirationSeconds: 28_000,
+                });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                signals.push(body);
+                turnNum += 1;
+                const qid = String(body.queryId);
+                s.pushServerJson({
+                  messageId: `s${10 + turnNum}`,
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: qid,
+                            chunkType: "thoughts",
+                            chunkContent: "<|im_sep|>Planning step",
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: qid,
+                            chunkType: "response",
+                            chunkContent: `Reply #${turnNum}`,
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: qid,
+                            responseStatus: "complete",
+                            finalResponse: {
+                              assistantResponse: `Reply #${turnNum}`,
+                              responseId: `resp-${turnNum}`,
+                              agentTelemetry: {
+                                agentModelTypeUsed: "Opus55Med",
+                                resolvedModelConfig: { effort: String(body.effort ?? "medium") },
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+          seedLaneFn: async () => {
+            throw new Error("Should not seed when valid seed exists");
+          },
+        });
+
+        try {
+          const opus = resolveCopilotWebModel("claude-opus-5.5");
+          const deltas: string[] = [];
+          const thoughts: string[] = [];
+
+          // Turn 1: fresh conversation, allowEditing: true, custom effort: "high"
+          const r1 = await engine.sendTurn({
+            prompt: "First turn",
+            model: opus,
+            newConversation: true,
+            allowEditing: true,
+            effort: "high",
+            onDelta: (d) => deltas.push(d),
+            onThought: (th) => thoughts.push(th),
+          });
+          NodeAssert.equal(r1.text, "Reply #1");
+          NodeAssert.equal(r1.modelUsed, "Opus55Med");
+          NodeAssert.deepEqual(deltas, ["Reply #1"]);
+          NodeAssert.deepEqual(thoughts, ["Planning step"]);
+          NodeAssert.equal(sockets.length, 1);
+
+          // Server message ACKs were sent for s1, s2, s11.
+          const acks = sockets[0]!.sentJson.filter(
+            (m) =>
+              (m.H_ as { T_?: string } | undefined)?.T_ === "AugLoop_Session_Protocol_Response",
+          );
+          NodeAssert.ok(acks.some((a) => a.messageId === "s1"));
+          NodeAssert.ok(acks.some((a) => a.messageId === "s11"));
+
+          NodeAssert.equal(signals[0]!.agentModelType, "Opus55Med");
+          NodeAssert.equal(signals[0]!.effort, "high");
+          NodeAssert.equal(signals[0]!.isAgentInChatMode, false);
+          const conv1 = signals[0]!.conversation as {
+            conversationId: string;
+            messages: unknown[];
+            previousResponseId?: string;
+          };
+          NodeAssert.ok(conv1.conversationId.length > 10);
+          NodeAssert.equal(conv1.messages.length, 0);
+          NodeAssert.equal(conv1.previousResponseId, undefined);
+
+          // Turn 2: continuation (newConversation: false) -> reuses WS, conversationId, previousResponseId, messages!
+          const r2 = await engine.sendTurn({
+            prompt: "Second turn",
+            model: opus,
+            newConversation: false,
+            allowEditing: true,
+          });
+          NodeAssert.equal(r2.text, "Reply #2");
+          NodeAssert.equal(sockets.length, 1);
+          const conv2 = signals[1]!.conversation as {
+            conversationId: string;
+            messages: Array<{ role: string; content: string }>;
+            previousResponseId?: string;
+          };
+          NodeAssert.equal(conv2.conversationId, conv1.conversationId);
+          NodeAssert.equal(conv2.previousResponseId, "resp-1");
+          NodeAssert.equal(conv2.messages.length, 2);
+          NodeAssert.equal(conv2.messages[0]!.content, "First turn");
+          NodeAssert.equal(conv2.messages[1]!.content, "Reply #1");
+          // Persisted default effort on non-overridden turn.
+          NodeAssert.equal(readCopilotSessionState(tmpDir)?.modelEfforts?.Opus55Med, "medium");
+
+          // Turn 3: newConversation: true -> brand new conversationId, empty history!
+          await engine.sendTurn({
+            prompt: "Third fresh turn",
+            model: opus,
+            newConversation: true,
+            allowEditing: false,
+          });
+          const conv3 = signals[2]!.conversation as {
+            conversationId: string;
+            messages: unknown[];
+            previousResponseId?: string;
+          };
+          NodeAssert.notEqual(conv3.conversationId, conv1.conversationId);
+          NodeAssert.equal(conv3.messages.length, 0);
+          NodeAssert.equal(conv3.previousResponseId, undefined);
+          NodeAssert.equal(signals[2]!.isAgentInChatMode, true);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it("serializes OAuth2 refresh token rotation and persists with 0600 mode", async () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-oauth-test-"));
+    try {
+      writeDirectSessionState(tmpDir, {
+        version: 1,
+        refreshToken: "rt-old",
+        augToken: "expired-token",
+        augTokenExpiresAt: PAST_MS,
+        lanes: { "0": makeSeed() },
+        updatedAt: FIXED_ISO,
+      });
+
+      let refreshCalls = 0;
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((r) => {
+        releaseRefresh = r;
+      });
+      const engine = new DirectAugLoopEngine({
+        profileDir: tmpDir,
+        log: () => {},
+        refreshTokenFn: async (rt) => {
+          refreshCalls += 1;
+          NodeAssert.equal(rt, "rt-old");
+          await refreshGate;
+          return {
+            accessToken: "aug-fresh-token",
+            accessTokenExpiresAt: FAR_FUTURE_MS,
+            refreshToken: "rt-rotated",
+            refreshTokenExpiresAt: FAR_FUTURE_MS,
+          };
+        },
+      });
+
+      try {
+        // Two concurrent callers share ONE refresh call (never double-spend rotating SPA refresh token!).
+        const p1 = engine.ensureAugToken();
+        const p2 = engine.ensureAugToken();
+        releaseRefresh();
+        const [t1, t2] = await Promise.all([p1, p2]);
+        NodeAssert.equal(refreshCalls, 1);
+        NodeAssert.equal(t1, "aug-fresh-token");
+        NodeAssert.equal(t2, "aug-fresh-token");
+
+        const persisted = readDirectSessionState(tmpDir)!;
+        NodeAssert.equal(persisted.augToken, "aug-fresh-token");
+        NodeAssert.equal(persisted.refreshToken, "rt-rotated");
+        const mode = NodeFS.statSync(NodePath.join(tmpDir, "direct-session.json")).mode & 0o777;
+        NodeAssert.equal(mode, 0o600);
+      } finally {
+        await engine.close();
+      }
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  NodeTest.it(
+    "automatically re-seeds once and retries when server returns error_missing_part_datas, and fails immediately on CopilotRefusedError",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-reseed-test-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-1",
+          augToken: "aug-1",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed({ sessionKey: "stale-sess" }) },
+          updatedAt: FIXED_ISO,
+        });
+
+        let seedCalls = 0;
+        let queryNum = 0;
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          seedLaneFn: async () => {
+            seedCalls += 1;
+            return {
+              laneSeed: makeSeed({ sessionKey: `fresh-sess-${seedCalls}` }),
+              augToken: `aug-fresh-${seedCalls}`,
+              augTokenExpiresAt: FAR_FUTURE_MS,
+              refreshToken: `rt-fresh-${seedCalls}`,
+            };
+          },
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                queryNum += 1;
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                const qid = String(body.queryId);
+                if (queryNum === 1) {
+                  // Stale seed triggers auto re-seed!
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "error_missing_part_datas",
+                              finalResponse: { assistantResponse: "" },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else if (queryNum === 2) {
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "complete",
+                              finalResponse: {
+                                assistantResponse: "Recovered after re-seed!",
+                                agentTelemetry: { agentModelTypeUsed: "Opus55Med" },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else {
+                  // Permanent account/model refusal must NOT trigger re-seed.
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "error_llm_sdk_auth_failed",
+                              finalResponse: {
+                                assistantResponse: "",
+                                agentTelemetry: { agentModelTypeUsed: "Gpt63" },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                }
+              }
+            };
+            return sock;
+          },
+        });
+
+        try {
+          const epochBefore = engine.laneEpoch(0);
+          const r = await engine.sendTurn({
+            prompt: "hello",
+            model: resolveCopilotWebModel("claude-opus-5.5"),
+            newConversation: true,
+          });
+          NodeAssert.equal(r.text, "Recovered after re-seed!");
+          NodeAssert.equal(seedCalls, 1);
+          NodeAssert.ok(engine.laneEpoch(0) > epochBefore);
+
+          await NodeAssert.rejects(
+            engine.sendTurn({
+              prompt: "try disallowed model",
+              model: resolveCopilotWebModel("gpt-6.3-astra"),
+              newConversation: true,
+            }),
+            CopilotRefusedError,
+          );
+          // Did not waste a re-seed on a permanent refusal.
+          NodeAssert.equal(seedCalls, 1);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it("aborts cleanly with CopilotTurnCancelledError", async () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-abort-test-"));
+    try {
+      writeDirectSessionState(tmpDir, {
+        version: 1,
+        augToken: "aug-1",
+        augTokenExpiresAt: FAR_FUTURE_MS,
+        lanes: { "0": makeSeed() },
+        updatedAt: FIXED_ISO,
+      });
+      const ac = new AbortController();
+      const engine = new DirectAugLoopEngine({
+        profileDir: tmpDir,
+        log: () => {},
+        createWebSocket: () => {
+          const sock = new MockAugLoopSocket(true);
+          sock.onClientFrame = (frame, s) => {
+            const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+            if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+              s.pushServerJson({
+                H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                sessionKey: frame.sessionKey,
+              });
+            } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+              s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+            } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+              ac.abort();
+            }
+          };
+          return sock;
+        },
+      });
+      try {
+        const p = engine.sendTurn({
+          prompt: "wait forever",
+          model: resolveCopilotWebModel("claude-opus-5.5"),
+          signal: ac.signal,
+        });
+        await NodeAssert.rejects(p, CopilotTurnCancelledError);
+      } finally {
+        await engine.close();
+      }
+    } finally {
+      NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

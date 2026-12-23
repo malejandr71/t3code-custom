@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import type { BrowserContext, Frame, Page, WebSocket as PwWebSocket } from "playwright-core";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
+import { clearDirectSessionState, DirectAugLoopEngine } from "./directAugLoopEngine.ts";
 import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
@@ -110,6 +111,8 @@ export interface CopilotSendTurnOptions {
   readonly images?: ReadonlyArray<CopilotTurnImage> | undefined;
   readonly newConversation?: boolean;
   readonly allowEditing?: boolean;
+  /** Optional reasoning effort override ("low" | "medium" | "high" | "max") for direct AugLoop API. */
+  readonly effort?: string;
   /**
    * PowerPoint tab to run on (0-based). Each tab has its own Copilot chat, so different T3
    * threads on different lanes run in parallel without sharing a conversation.
@@ -269,6 +272,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function isPlaywrightUiError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "TimeoutError" ||
+    /locator\.|page\.|Timeout \d+ms exceeded|intercepts pointer events|Target (page|closed)|Execution context was destroyed/i.test(
+      err.message,
+    )
+  );
+}
+
 function normalizeUiText(raw: string): string {
   return raw
     .replace(/\r\n/g, "\n")
@@ -318,6 +331,7 @@ export class CopilotWebBrowserEngine {
   private readonly maxPptTabs: number;
   private wsAttachedPages = new WeakSet<Page>();
   private readonly m365Session: M365CopilotChatSession;
+  private readonly directEngine: DirectAugLoopEngine | undefined;
 
   constructor(options: CopilotWebEngineOptions) {
     this.options = {
@@ -335,6 +349,19 @@ export class CopilotWebBrowserEngine {
       1,
       options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_MAX_TABS", DEFAULT_MAX_PPT_TABS),
     );
+    const directDisabled = ["0", "false"].includes(
+      (process.env.COPILOT_WEB_DIRECT_API ?? "").trim().toLowerCase(),
+    );
+    this.directEngine = directDisabled
+      ? undefined
+      : new DirectAugLoopEngine({
+          profileDir: this.options.profileDir,
+          ...(options.browserPath ? { browserPath: options.browserPath } : {}),
+          ...(options.deckUrl ? { deckUrl: options.deckUrl } : {}),
+          maxLanes: this.maxPptTabs,
+          ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
+          log: this.log,
+        });
     const tabIdleMs =
       options.tabIdleCloseMs ??
       envPositiveInt("COPILOT_WEB_TAB_IDLE_MS", DEFAULT_TAB_IDLE_CLOSE_MS);
@@ -358,7 +385,8 @@ export class CopilotWebBrowserEngine {
    */
   laneEpoch(backend: CopilotWebBackend, lane: number): number {
     if (backend === "m365-chat") return this.m365Session.generation;
-    return this.slot(lane).epoch;
+    const directEpoch = this.directEngine?.laneEpoch(lane) ?? 0;
+    return directEpoch * 100_000 + this.slot(lane).epoch;
   }
 
   private slot(lane: number): PptSlot {
@@ -427,6 +455,7 @@ export class CopilotWebBrowserEngine {
     if (ctx) {
       await ctx.close().catch(() => {});
     }
+    await this.directEngine?.close().catch(() => {});
   }
 
   /**
@@ -439,6 +468,7 @@ export class CopilotWebBrowserEngine {
       await this.m365Session.recoverPage().catch(() => {});
       if (backend === "m365-chat") return;
     }
+    await this.directEngine?.recoverLane(lane).catch(() => {});
     const deckUrl = this.resolveDeckUrl();
     const slots = lane === undefined ? [...this.pptSlots.values()] : [this.slot(lane)];
     for (const slot of slots) {
@@ -465,6 +495,7 @@ export class CopilotWebBrowserEngine {
       await this.m365Session.closePage().catch(() => {});
       return;
     }
+    await this.directEngine?.resetLane(lane).catch(() => {});
     const slots = lane === undefined ? [...this.pptSlots.values()] : [this.slot(lane)];
     for (const slot of slots) {
       const page = slot.page;
@@ -488,7 +519,7 @@ export class CopilotWebBrowserEngine {
     this.wsAttachedPages.add(page);
 
     page.on("websocket", (ws: PwWebSocket) => {
-      if (!ws.url().includes("augloop.office.com")) return;
+      if (!/augloop\.(office\.com|svc\.cloud\.microsoft)/i.test(ws.url())) return;
       // Frames of this page belong to this tab's turn only — never to another tab's thread.
       if (slot.page !== page) return;
       slot.augLoopSockets.add(ws);
@@ -804,6 +835,7 @@ export class CopilotWebBrowserEngine {
     if (opts?.fresh) {
       NodeFS.rmSync(this.chromeUserDataDir, { recursive: true, force: true });
       NodeFS.rmSync(this.storageStatePath, { force: true });
+      clearDirectSessionState(this.options.profileDir);
     }
     NodeFS.mkdirSync(this.options.profileDir, { recursive: true, mode: 0o700 });
     cleanStaleChromiumLocks(this.chromeUserDataDir);
@@ -940,6 +972,7 @@ export class CopilotWebBrowserEngine {
     await this.close();
     NodeFS.rmSync(this.chromeUserDataDir, { recursive: true, force: true });
     NodeFS.rmSync(this.storageStatePath, { force: true });
+    clearDirectSessionState(this.options.profileDir);
     writeCopilotSessionState(this.options.profileDir, {
       logged_in: false,
       email: null,
@@ -1103,8 +1136,21 @@ export class CopilotWebBrowserEngine {
       return;
     }
 
-    // Open menu (retry once if first click only focused the iframe).
-    await trigger.click({ timeout: 5_000 });
+    // Open menu (press Escape and retry once if a tooltip/overlay intercepted or first click only focused the iframe).
+    const openMenuClick = async () => {
+      try {
+        await trigger.click({ timeout: 5_000 });
+      } catch (err) {
+        if (!isPlaywrightUiError(err)) throw err;
+        await frame
+          .page()
+          .keyboard.press("Escape")
+          .catch(() => {});
+        await sleep(400, signal);
+        await trigger.click({ timeout: 5_000, force: true });
+      }
+    };
+    await openMenuClick();
     await sleep(600, signal);
     if (
       (await frame
@@ -1112,7 +1158,7 @@ export class CopilotWebBrowserEngine {
         .count()
         .catch(() => 0)) === 0
     ) {
-      await trigger.click({ timeout: 5_000 }).catch(() => {});
+      await openMenuClick().catch(() => {});
       await sleep(600, signal);
     }
 
@@ -1284,6 +1330,15 @@ export class CopilotWebBrowserEngine {
 
   async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
     const isM365 = turn.model.backend === "m365-chat";
+    // Prefer the direct zero-Chromium AugLoop WebSocket + OAuth2 token engine for PowerPoint.
+    if (!isM365 && this.directEngine && !turn.model.supportsImageGen) {
+      if (
+        NodeFS.existsSync(this.storageStatePath) ||
+        this.directEngine.hasValidSeed(turn.lane ?? 0)
+      ) {
+        return await this.directEngine.sendTurn(turn);
+      }
+    }
     const slot = isM365 ? undefined : this.slot(turn.lane ?? 0);
     const queueKey = slot ? `powerpoint:${slot.lane}` : "m365-chat";
     let release!: () => void;
@@ -1324,12 +1379,21 @@ export class CopilotWebBrowserEngine {
     slot: PptSlot,
   ): Promise<CopilotSendTurnResult> {
     if (turn.signal?.aborted) throw new CopilotTurnCancelledError();
-    const page = await this.ensurePage(slot, turn.signal);
-    const frame = await this.ensureCopilotFrameOpen(slot, page, turn.signal);
+    let page: Page;
+    let frame: Frame;
+    try {
+      page = await this.ensurePage(slot, turn.signal);
+      frame = await this.ensureCopilotFrameOpen(slot, page, turn.signal);
 
-    await this.startNewChatIfRequested(slot, frame, Boolean(turn.newConversation), turn.signal);
-    await this.ensureEditingMode(slot, frame, Boolean(turn.allowEditing), turn.signal);
-    await this.ensureModelSelected(slot, frame, turn.model, turn.signal);
+      await this.startNewChatIfRequested(slot, frame, Boolean(turn.newConversation), turn.signal);
+      await this.ensureEditingMode(slot, frame, Boolean(turn.allowEditing), turn.signal);
+      await this.ensureModelSelected(slot, frame, turn.model, turn.signal);
+    } catch (err) {
+      if (isPlaywrightUiError(err)) {
+        throw new CopilotTransientError(err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    }
 
     const beforeDom = await this.readLatestDomAssistantText(frame);
 
@@ -1445,6 +1509,11 @@ export class CopilotWebBrowserEngine {
         deckUrl: page.url(),
         modelUsed: resolvedModelUsed,
       };
+    } catch (err) {
+      if (isPlaywrightUiError(err)) {
+        throw new CopilotTransientError(err instanceof Error ? err.message : String(err));
+      }
+      throw err;
     } finally {
       if (slot.activeWsTurn === wsTurn) {
         slot.activeWsTurn = undefined;

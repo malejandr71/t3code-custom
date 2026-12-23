@@ -1,0 +1,1847 @@
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date, effecttsgo/extends-native-error, t3code/no-global-process-runtime -- Direct AugLoop WebSocket + OAuth2 token engine for Microsoft PowerPoint Copilot (zero Chromium at runtime).
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeHttps from "node:https";
+import * as NodeModule from "node:module";
+import * as NodePath from "node:path";
+import * as NodeZlib from "node:zlib";
+import { Agent as UndiciAgent, WebSocket as UndiciWebSocket } from "undici";
+
+import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
+import {
+  CopilotAuthRequiredError,
+  CopilotRefusedError,
+  CopilotTransientError,
+  CopilotTurnCancelledError,
+  POWERPOINT_HOME_URL,
+  POWERPOINT_ORIGIN,
+  readCopilotSessionState,
+  writeCopilotSessionState,
+  type CopilotSendTurnOptions,
+  type CopilotSendTurnResult,
+} from "./browserEngine.ts";
+import type { CopilotWebModelSpec } from "./modelCatalog.ts";
+
+const requirePlaywright = NodeModule.createRequire(import.meta.url);
+const loadPlaywright = () =>
+  requirePlaywright("playwright-core") as typeof import("playwright-core");
+
+const MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+const PPT_SPA_CLIENT_ID = "2821b473-fe24-4c86-ba16-62834d6e80c3";
+const PPT_SPA_REDIRECT_URI = "https://powerpoint.cloud.microsoft/auth.html";
+const AUGLOOP_SCOPE = "https://augloop.office.com/v2/.default openid profile offline_access";
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
+const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
+const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
+const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
+const WS_KEEPALIVE_MS = 25_000;
+const TURN_TIMEOUT_MS = 240_000;
+const MAX_HISTORY_MESSAGES = 20;
+const MAX_HISTORY_CHARS = 120_000;
+
+export interface DirectAugLoopPart {
+  readonly key: string;
+  readonly name?: string;
+}
+
+export interface DirectAugLoopLaneSeed {
+  readonly sessionKey: string;
+  readonly sliceUrl: string;
+  readonly sessionUrlBase?: string;
+  readonly origin: string;
+  readonly routingSessionKey?: string;
+  readonly anonymousToken: string;
+  readonly anonymousTokenExpiresAt: number;
+  readonly partData: ReadonlyArray<DirectAugLoopPart>;
+  readonly fileUrl: string;
+  readonly clientMetadata?: Record<string, unknown>;
+  readonly seededAt: string;
+}
+
+export interface DirectAugLoopPersistedState {
+  readonly version: 1;
+  readonly refreshToken?: string;
+  readonly refreshTokenExpiresAt?: number;
+  readonly augToken?: string;
+  readonly augTokenExpiresAt?: number;
+  readonly lanes: Readonly<Record<string, DirectAugLoopLaneSeed>>;
+  readonly updatedAt: string;
+}
+
+export interface DirectAugLoopSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(): void;
+  addEventListener(
+    type: "open" | "message" | "error" | "close",
+    listener: (ev: {
+      readonly data?: unknown;
+      readonly error?: unknown;
+      readonly message?: string;
+      readonly code?: number;
+      readonly reason?: string;
+    }) => void,
+    options?: { once?: boolean },
+  ): void;
+}
+
+export interface DirectAugLoopTokenResponse {
+  readonly accessToken: string;
+  readonly accessTokenExpiresAt: number;
+  readonly refreshToken?: string;
+  readonly refreshTokenExpiresAt?: number;
+}
+
+export interface DirectAugLoopSeedResult {
+  readonly laneSeed: DirectAugLoopLaneSeed;
+  readonly augToken?: string;
+  readonly augTokenExpiresAt?: number;
+  readonly refreshToken?: string;
+  readonly refreshTokenExpiresAt?: number;
+  readonly deckUrl?: string;
+}
+
+export interface DirectAugLoopEngineOptions {
+  readonly profileDir: string;
+  readonly browserPath?: string;
+  readonly deckUrl?: string;
+  readonly maxLanes?: number;
+  readonly idleCloseMs?: number;
+  readonly turnTimeoutMs?: number;
+  readonly log?: (line: string) => void;
+  /** Test seam: override WebSocket creation (e.g. connect to a local mock server). */
+  readonly createWebSocket?: (
+    url: string,
+    headers: Readonly<Record<string, string>>,
+  ) => DirectAugLoopSocketLike;
+  /** Test seam: override OAuth2 refresh-token exchange. */
+  readonly refreshTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  /** Test seam: override ephemeral Playwright session seeding. */
+  readonly seedLaneFn?: (lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>;
+}
+
+class SeedExpiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SeedExpiredError";
+  }
+}
+
+interface PendingQuery {
+  accumulated: string;
+  thoughts: string;
+  modelUsed?: string;
+  effort?: string;
+  responseId?: string;
+  onDelta?: ((delta: string) => void) | undefined;
+  onThought?: ((thought: string) => void) | undefined;
+  resolve: (result: {
+    text: string;
+    thought: string;
+    modelUsed?: string;
+    effort?: string;
+    responseId?: string;
+  }) => void;
+  reject: (err: Error) => void;
+}
+
+interface DirectLaneRuntime {
+  readonly lane: number;
+  epoch: number;
+  ws: DirectAugLoopSocketLike | undefined;
+  wsReady: boolean;
+  keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  provisionedToken: string | undefined;
+  cvBase: string;
+  seq: number;
+  conversationId: string | undefined;
+  previousResponseId: string | undefined;
+  history: Array<{ readonly role: "user" | "assistant"; readonly content: string }>;
+  pendingQueries: Map<string, PendingQuery>;
+  queue: Promise<void>;
+  active: boolean;
+  lastUsed: number;
+}
+
+function cleanThoughtChunk(raw: string): string {
+  return raw.replace(/<\|im_sep\|>/g, "").trim();
+}
+
+export function decodeJwtExpiryMs(token: string | undefined): number | undefined {
+  if (!token) return undefined;
+  const parts = token.split(".");
+  if (parts.length < 2) return undefined;
+  try {
+    const payload = JSON.parse(
+      Buffer.from(parts[1]!.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"),
+    ) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp)
+      ? payload.exp * 1_000
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isMicrosoftAuthHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host.includes("login.microsoftonline.com") ||
+      host.includes("login.live.com") ||
+      host.includes("account.live.com") ||
+      host.includes("login.microsoft.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CopilotTurnCancelledError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CopilotTurnCancelledError());
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildBrowserLaunchEnv(): Record<string, string> | undefined {
+  if (
+    process.platform !== "win32" &&
+    typeof process.env.TMPDIR === "string" &&
+    process.env.TMPDIR.length > 40 &&
+    NodeFS.existsSync("/tmp")
+  ) {
+    const clean: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (typeof value === "string") clean[key] = value;
+    }
+    clean.TMPDIR = "/tmp";
+    return clean;
+  }
+  return undefined;
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /ETIMEDOUT|ECONNRESET|ENETUNREACH|EAI_AGAIN|socket hang up|EPIPE|ECONNREFUSED/i.test(msg);
+}
+
+/** IPv4-only HTTPS POST helper (avoids Node 24 Happy Eyeballs IPv6 timeouts on Linux). */
+async function postFormIpv4(
+  urlStr: string,
+  form: URLSearchParams,
+  extraHeaders: Readonly<Record<string, string>> = {},
+): Promise<{ readonly status: number; readonly body: string }> {
+  const payload = form.toString();
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await new Promise<{ readonly status: number; readonly body: string }>(
+        (resolve, reject) => {
+          const url = new URL(urlStr);
+          const req = NodeHttps.request(
+            {
+              protocol: url.protocol,
+              hostname: url.hostname,
+              port: url.port || 443,
+              path: `${url.pathname}${url.search}`,
+              method: "POST",
+              family: 4,
+              timeout: 25_000,
+              headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Content-Length": Buffer.byteLength(payload),
+                "Accept-Encoding": "gzip, deflate",
+                ...extraHeaders,
+              },
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                const raw = Buffer.concat(chunks);
+                const enc = String(res.headers["content-encoding"] ?? "").toLowerCase();
+                let decoded: Buffer = raw;
+                try {
+                  if (enc === "gzip") decoded = NodeZlib.gunzipSync(raw);
+                  else if (enc === "deflate") decoded = NodeZlib.inflateSync(raw);
+                } catch {
+                  decoded = raw;
+                }
+                resolve({ status: res.statusCode ?? 0, body: decoded.toString("utf8") });
+              });
+              res.on("error", reject);
+            },
+          );
+          req.on("timeout", () => {
+            req.destroy(new Error("HTTPS request timed out (ETIMEDOUT)"));
+          });
+          req.on("error", reject);
+          req.write(payload);
+          req.end();
+        },
+      );
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientNetworkError(err) || attempt === 2) throw err;
+      await sleep(500 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+export async function exchangeMicrosoftRefreshToken(
+  refreshToken: string,
+  userAgent = DEFAULT_USER_AGENT,
+): Promise<DirectAugLoopTokenResponse> {
+  const form = new URLSearchParams({
+    client_id: PPT_SPA_CLIENT_ID,
+    redirect_uri: PPT_SPA_REDIRECT_URI,
+    scope: AUGLOOP_SCOPE,
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  });
+  const res = await postFormIpv4(MS_TOKEN_URL, form, {
+    Origin: POWERPOINT_ORIGIN,
+    "User-Agent": userAgent,
+  });
+  let parsed: {
+    access_token?: string;
+    expires_in?: number;
+    refresh_token?: string;
+    refresh_token_expires_in?: number;
+    error?: string;
+    error_description?: string;
+  };
+  try {
+    parsed = JSON.parse(res.body) as typeof parsed;
+  } catch {
+    throw new CopilotTransientError(
+      `Microsoft token endpoint returned non-JSON HTTP ${res.status}.`,
+    );
+  }
+  if (res.status !== 200 || !parsed.access_token) {
+    const code = parsed.error ?? `http_${res.status}`;
+    if (/invalid_grant|interaction_required|login_required|consent_required/i.test(code)) {
+      throw new SeedExpiredError(`Microsoft OAuth refresh token expired (${code}).`);
+    }
+    throw new CopilotTransientError(
+      `Microsoft OAuth token refresh failed (${code}: ${(parsed.error_description ?? "").slice(0, 160)}).`,
+    );
+  }
+  const now = Date.now();
+  const accessTokenExpiresAt =
+    decodeJwtExpiryMs(parsed.access_token) ?? now + Number(parsed.expires_in ?? 3600) * 1_000;
+  const refreshTokenExpiresAt =
+    typeof parsed.refresh_token_expires_in === "number"
+      ? now + parsed.refresh_token_expires_in * 1_000
+      : undefined;
+  return {
+    accessToken: parsed.access_token,
+    accessTokenExpiresAt,
+    ...(parsed.refresh_token ? { refreshToken: parsed.refresh_token } : {}),
+    ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
+  };
+}
+
+export function readDirectSessionState(
+  profileDir: string,
+): DirectAugLoopPersistedState | undefined {
+  try {
+    const raw = NodeFS.readFileSync(NodePath.join(profileDir, "direct-session.json"), "utf8");
+    const parsed = JSON.parse(raw) as DirectAugLoopPersistedState;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      parsed.version === 1 &&
+      typeof parsed.lanes === "object" &&
+      parsed.lanes !== null
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Missing or unreadable.
+  }
+  return undefined;
+}
+
+export function writeDirectSessionState(
+  profileDir: string,
+  state: DirectAugLoopPersistedState,
+): void {
+  NodeFS.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const target = NodePath.join(profileDir, "direct-session.json");
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  NodeFS.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  NodeFS.renameSync(tmp, target);
+}
+
+export function clearDirectSessionState(profileDir: string): void {
+  try {
+    NodeFS.rmSync(NodePath.join(profileDir, "direct-session.json"), { force: true });
+  } catch {
+    // Ignore.
+  }
+}
+
+function mapModelToAgentModelType(model: CopilotWebModelSpec): string | undefined {
+  const id = model.xavierModelId?.trim();
+  if (!id || id.toLowerCase() === "auto") return undefined;
+  return id;
+}
+
+function normalizeEffort(raw: string | undefined): string | undefined {
+  const val = raw?.trim().toLowerCase();
+  if (!val) return undefined;
+  if (["low", "medium", "high", "xhigh", "max"].includes(val)) return val;
+  return undefined;
+}
+
+function trimHistory(
+  history: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly content: string }>,
+): Array<{ readonly role: "user" | "assistant"; readonly content: string }> {
+  const out = history.slice(-MAX_HISTORY_MESSAGES);
+  let total = out.reduce((sum, item) => sum + item.content.length, 0);
+  while (out.length > 2 && total > MAX_HISTORY_CHARS) {
+    const removed = out.shift()!;
+    total -= removed.content.length;
+  }
+  return out;
+}
+
+export class DirectAugLoopEngine {
+  private readonly profileDir: string;
+  private readonly storageStatePath: string;
+  private readonly browserPath: string | undefined;
+  private readonly deckUrlOverride: string | undefined;
+  private readonly maxLaneCount: number;
+  private readonly idleCloseMs: number;
+  private readonly turnTimeoutMs: number;
+  private readonly log: (line: string) => void;
+  private readonly createWebSocket: (
+    url: string,
+    headers: Readonly<Record<string, string>>,
+  ) => DirectAugLoopSocketLike;
+  private readonly refreshTokenFn: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  private readonly seedLaneFn:
+    | ((lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>)
+    | undefined;
+
+  private readonly undiciDispatcher: UndiciAgent;
+  private readonly lanes = new Map<number, DirectLaneRuntime>();
+  private state: DirectAugLoopPersistedState;
+  private epochCounter = 0;
+  private refreshInFlight: Promise<string> | undefined;
+  private seedInFlight: Promise<void> = Promise.resolve();
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+  private activeTurns = 0;
+
+  constructor(options: DirectAugLoopEngineOptions) {
+    this.profileDir = expandHome(options.profileDir);
+    this.storageStatePath = NodePath.join(this.profileDir, "storage-state.json");
+    this.browserPath = options.browserPath;
+    this.deckUrlOverride = options.deckUrl;
+    this.maxLaneCount = Math.max(1, options.maxLanes ?? 2);
+    this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
+    this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+    this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
+    this.undiciDispatcher = new UndiciAgent({ connect: { family: 4 } });
+    this.createWebSocket =
+      options.createWebSocket ??
+      ((url, headers) =>
+        new UndiciWebSocket(url, {
+          dispatcher: this.undiciDispatcher,
+          headers: { ...headers },
+        }) as unknown as DirectAugLoopSocketLike);
+    this.refreshTokenFn =
+      options.refreshTokenFn ??
+      ((rt) => exchangeMicrosoftRefreshToken(rt, this.resolveUserAgent()));
+    this.seedLaneFn = options.seedLaneFn;
+    this.state = readDirectSessionState(this.profileDir) ?? {
+      version: 1,
+      lanes: {},
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  maxLanes(): number {
+    return this.maxLaneCount;
+  }
+
+  laneEpoch(lane: number): number {
+    return this.getLane(lane).epoch;
+  }
+
+  hasValidSeed(lane = 0): boolean {
+    const seed = this.state.lanes[String(this.clampLane(lane))];
+    if (!seed) return false;
+    return (
+      Boolean(
+        seed.sessionKey && seed.sliceUrl && seed.anonymousToken && seed.partData.length > 0,
+      ) && seed.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS
+    );
+  }
+
+  getStatusSummary(): {
+    readonly seededLanes: number;
+    readonly hasRefreshToken: boolean;
+    readonly augTokenExpiresAt: string | null;
+  } {
+    const now = Date.now();
+    const seededLanes = Object.values(this.state.lanes).filter(
+      (s) => s.anonymousTokenExpiresAt > now,
+    ).length;
+    return {
+      seededLanes,
+      hasRefreshToken: Boolean(this.state.refreshToken),
+      augTokenExpiresAt: this.state.augTokenExpiresAt
+        ? new Date(this.state.augTokenExpiresAt).toISOString()
+        : null,
+    };
+  }
+
+  private clampLane(lane: number): number {
+    return Math.max(0, Math.min(this.maxLaneCount - 1, Math.trunc(lane)));
+  }
+
+  private getLane(lane: number): DirectLaneRuntime {
+    const key = this.clampLane(lane);
+    let rt = this.lanes.get(key);
+    if (!rt) {
+      rt = {
+        lane: key,
+        epoch: (this.epochCounter += 1),
+        ws: undefined,
+        wsReady: false,
+        keepaliveTimer: undefined,
+        provisionedToken: undefined,
+        cvBase: NodeCrypto.randomBytes(16).toString("base64").replace(/=+$/, ""),
+        seq: 0,
+        conversationId: undefined,
+        previousResponseId: undefined,
+        history: [],
+        pendingQueries: new Map(),
+        queue: Promise.resolve(),
+        active: false,
+        lastUsed: Date.now(),
+      };
+      this.lanes.set(key, rt);
+    }
+    return rt;
+  }
+
+  private resolveUserAgent(): string {
+    return readCopilotSessionState(this.profileDir)?.userAgent || DEFAULT_USER_AGENT;
+  }
+
+  private resolveDeckUrl(): string {
+    const saved = readCopilotSessionState(this.profileDir);
+    return (
+      this.deckUrlOverride?.trim() ||
+      process.env.COPILOT_WEB_DECK_URL?.trim() ||
+      saved?.deckUrl?.trim() ||
+      POWERPOINT_HOME_URL
+    );
+  }
+
+  private persistState(patch: {
+    readonly refreshToken?: string | undefined;
+    readonly refreshTokenExpiresAt?: number | undefined;
+    readonly augToken?: string | undefined;
+    readonly augTokenExpiresAt?: number | undefined;
+    readonly lanes?: Readonly<Record<string, DirectAugLoopLaneSeed>>;
+  }): void {
+    const refreshToken = "refreshToken" in patch ? patch.refreshToken : this.state.refreshToken;
+    const refreshTokenExpiresAt =
+      "refreshTokenExpiresAt" in patch
+        ? patch.refreshTokenExpiresAt
+        : this.state.refreshTokenExpiresAt;
+    const augToken = "augToken" in patch ? patch.augToken : this.state.augToken;
+    const augTokenExpiresAt =
+      "augTokenExpiresAt" in patch ? patch.augTokenExpiresAt : this.state.augTokenExpiresAt;
+    this.state = {
+      version: 1,
+      ...(refreshToken !== undefined ? { refreshToken } : {}),
+      ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
+      ...(augToken !== undefined ? { augToken } : {}),
+      ...(augTokenExpiresAt !== undefined ? { augTokenExpiresAt } : {}),
+      lanes: patch.lanes ?? this.state.lanes,
+      updatedAt: new Date().toISOString(),
+    };
+    writeDirectSessionState(this.profileDir, this.state);
+  }
+
+  private closeLaneSocket(rt: DirectLaneRuntime, reason?: Error): void {
+    if (rt.keepaliveTimer) {
+      clearInterval(rt.keepaliveTimer);
+      rt.keepaliveTimer = undefined;
+    }
+    const ws = rt.ws;
+    rt.ws = undefined;
+    rt.wsReady = false;
+    rt.provisionedToken = undefined;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore.
+      }
+    }
+    if (rt.pendingQueries.size > 0) {
+      const err = reason ?? new CopilotTransientError("Direct AugLoop WebSocket closed.");
+      for (const pending of rt.pendingQueries.values()) {
+        pending.reject(err);
+      }
+      rt.pendingQueries.clear();
+    }
+  }
+
+  private invalidateLaneSeed(rt: DirectLaneRuntime): void {
+    this.closeLaneSocket(rt);
+    rt.conversationId = undefined;
+    rt.previousResponseId = undefined;
+    rt.history = [];
+    rt.epoch = this.epochCounter += 1;
+    const nextLanes = { ...this.state.lanes };
+    delete nextLanes[String(rt.lane)];
+    this.persistState({ lanes: nextLanes });
+  }
+
+  private resetIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.idleCloseMs <= 0) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.activeTurns > 0) return;
+      for (const rt of this.lanes.values()) {
+        this.closeLaneSocket(rt);
+      }
+    }, this.idleCloseMs);
+    this.idleTimer.unref();
+  }
+
+  async recoverLane(lane?: number): Promise<void> {
+    const targets = lane === undefined ? [...this.lanes.values()] : [this.getLane(lane)];
+    for (const rt of targets) {
+      if (lane === undefined && rt.active) continue;
+      this.closeLaneSocket(rt);
+      rt.conversationId = undefined;
+      rt.previousResponseId = undefined;
+      rt.history = [];
+      rt.epoch = this.epochCounter += 1;
+    }
+  }
+
+  async resetLane(lane?: number): Promise<void> {
+    const targets = lane === undefined ? [...this.lanes.values()] : [this.getLane(lane)];
+    for (const rt of targets) {
+      this.invalidateLaneSeed(rt);
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    for (const rt of this.lanes.values()) {
+      this.closeLaneSocket(rt);
+      rt.conversationId = undefined;
+      rt.previousResponseId = undefined;
+      rt.history = [];
+      rt.epoch = this.epochCounter += 1;
+    }
+    await this.undiciDispatcher.close().catch(() => {});
+  }
+
+  /** Returns a valid AugLoop access token, refreshing via serialized OAuth2 flow if near expiry. */
+  async ensureAugToken(forceRefresh = false): Promise<string> {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      this.state.augToken &&
+      this.state.augTokenExpiresAt &&
+      this.state.augTokenExpiresAt > now + TOKEN_REFRESH_LEAD_MS
+    ) {
+      return this.state.augToken;
+    }
+
+    if (this.refreshInFlight) return this.refreshInFlight;
+
+    const rt = this.state.refreshToken;
+    if (!rt) {
+      throw new SeedExpiredError("No cached Microsoft refresh token; session seed required.");
+    }
+
+    this.refreshInFlight = (async () => {
+      try {
+        const res = await this.refreshTokenFn(rt);
+        this.persistState({
+          augToken: res.accessToken,
+          augTokenExpiresAt: res.accessTokenExpiresAt,
+          ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+          ...(res.refreshTokenExpiresAt
+            ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt }
+            : {}),
+        });
+        const minsLeft = Math.round((res.accessTokenExpiresAt - Date.now()) / 60_000);
+        this.log(
+          `[copilot-web:direct] Refreshed AugLoop OAuth2 access token directly (valid ~${minsLeft}m, zero Chromium).`,
+        );
+        return res.accessToken;
+      } catch (err) {
+        if (err instanceof SeedExpiredError) {
+          this.persistState({
+            refreshToken: undefined,
+            refreshTokenExpiresAt: undefined,
+            augToken: undefined,
+            augTokenExpiresAt: undefined,
+          });
+        }
+        throw err;
+      } finally {
+        this.refreshInFlight = undefined;
+      }
+    })();
+
+    return this.refreshInFlight;
+  }
+
+  /** Ensures a valid 24h seeded AugLoop session exists for `lane` (one-time ephemeral headless seed). */
+  private async ensureLaneSeed(
+    rt: DirectLaneRuntime,
+    forceReseed: boolean,
+    signal?: AbortSignal,
+  ): Promise<DirectAugLoopLaneSeed> {
+    const existing = this.state.lanes[String(rt.lane)];
+    if (
+      !forceReseed &&
+      existing &&
+      existing.sessionKey &&
+      existing.sliceUrl &&
+      existing.anonymousToken &&
+      existing.partData.length > 0 &&
+      existing.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS
+    ) {
+      return existing;
+    }
+
+    // Serialize seeding so two lanes don't launch Chromium concurrently.
+    let seeded!: DirectAugLoopLaneSeed;
+    const prev = this.seedInFlight;
+    let releaseSeed!: () => void;
+    this.seedInFlight = new Promise<void>((r) => {
+      releaseSeed = r;
+    });
+    await prev;
+    try {
+      // Re-check after waiting on the mutex (unless forced).
+      const recheck = this.state.lanes[String(rt.lane)];
+      if (
+        !forceReseed &&
+        recheck &&
+        recheck.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS &&
+        recheck.partData.length > 0
+      ) {
+        return recheck;
+      }
+      const res = this.seedLaneFn
+        ? await this.seedLaneFn(rt.lane, signal)
+        : await this.seedLaneViaPlaywright(rt.lane, signal);
+      const nextLanes = { ...this.state.lanes, [String(rt.lane)]: res.laneSeed };
+      this.persistState({
+        lanes: nextLanes,
+        ...(res.augToken ? { augToken: res.augToken } : {}),
+        ...(res.augTokenExpiresAt ? { augTokenExpiresAt: res.augTokenExpiresAt } : {}),
+        ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+        ...(res.refreshTokenExpiresAt ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt } : {}),
+      });
+      rt.conversationId = undefined;
+      rt.previousResponseId = undefined;
+      rt.history = [];
+      rt.epoch = this.epochCounter += 1;
+      seeded = res.laneSeed;
+    } finally {
+      releaseSeed();
+    }
+    return seeded;
+  }
+
+  /**
+   * Launches an ephemeral headless Chromium using read-only `storage-state.json` (never locks
+   * `chrome-profile`), captures the seeded AugLoop session + partData + OAuth tokens, refreshes
+   * `storage-state.json`, and closes Chromium immediately.
+   */
+  private async seedLaneViaPlaywright(
+    lane: number,
+    signal?: AbortSignal,
+  ): Promise<DirectAugLoopSeedResult> {
+    if (signal?.aborted) throw new CopilotTurnCancelledError();
+    if (!NodeFS.existsSync(this.storageStatePath)) {
+      throw new CopilotAuthRequiredError(
+        "No Microsoft Copilot Web storage state found. Run `codex-copilot-web --signin` first.",
+      );
+    }
+
+    const t0 = Date.now();
+    this.log(
+      `[copilot-web:direct] Seeding AugLoop session for lane ${lane} (one-time ephemeral headless bootstrap)...`,
+    );
+
+    const executablePath = resolveBrowserExecutable(this.browserPath);
+    const launchEnv = buildBrowserLaunchEnv();
+    const { chromium } = loadPlaywright();
+    const userAgent = this.resolveUserAgent();
+
+    const browser = await chromium.launch({
+      ...(executablePath ? { executablePath } : {}),
+      ...(launchEnv ? { env: launchEnv } : {}),
+      headless: true,
+      args: [
+        "--headless=new",
+        "--disable-blink-features=AutomationControlled",
+        "--no-default-browser-check",
+        "--no-first-run",
+        ...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
+      ],
+    });
+
+    let sessionInit:
+      | {
+          sessionKey?: string;
+          sliceUrl?: string;
+          sessionUrlBase?: string;
+          origin?: string;
+          routingSessionKey?: string;
+          anonymousToken?: string;
+          tokenExpirationSeconds?: number;
+        }
+      | undefined;
+    let augToken: string | undefined;
+    let augTokenExpiresAt: number | undefined;
+    let refreshToken: string | undefined;
+    let refreshTokenExpiresAt: number | undefined;
+    let partData: DirectAugLoopPart[] = [];
+    let clientMetadata: Record<string, unknown> | undefined;
+    let fileUrl: string | undefined;
+
+    try {
+      const context = await browser.newContext({
+        storageState: this.storageStatePath,
+        viewport: { width: 1440, height: 900 },
+        userAgent,
+      });
+      const page = await context.newPage();
+
+      const attachListeners = (targetPage: typeof page) => {
+        targetPage.on("websocket", (ws) => {
+          if (!/augloop\.(office\.com|svc\.cloud\.microsoft)/i.test(ws.url())) return;
+          ws.on("framesent", (ev) => {
+            if (typeof ev.payload !== "string") return;
+            if (ev.payload.includes("PowerPointSessionInitMessage")) {
+              try {
+                const m = JSON.parse(ev.payload) as {
+                  clientMetadata?: Record<string, unknown>;
+                  fileUrl?: string;
+                };
+                if (m.clientMetadata) clientMetadata = m.clientMetadata;
+                if (m.fileUrl) fileUrl = m.fileUrl;
+              } catch {
+                // Ignore.
+              }
+            } else if (ev.payload.includes("TokenProvisionMessage")) {
+              try {
+                const m = JSON.parse(ev.payload) as { authToken?: string };
+                if (m.authToken) {
+                  augToken = m.authToken;
+                  augTokenExpiresAt = decodeJwtExpiryMs(m.authToken) ?? Date.now() + 7 * 3_600_000;
+                }
+              } catch {
+                // Ignore.
+              }
+            }
+          });
+          ws.on("framereceived", (ev) => {
+            if (typeof ev.payload !== "string") return;
+            if (ev.payload.includes("SessionInitResponse")) {
+              try {
+                const m = JSON.parse(ev.payload) as typeof sessionInit;
+                if (m?.sessionKey && m.anonymousToken && m.sliceUrl) {
+                  sessionInit = m;
+                }
+              } catch {
+                // Ignore.
+              }
+            } else if (ev.payload.includes("PptAgentExperimentalGetModelContractAnnotation")) {
+              try {
+                const m = JSON.parse(ev.payload) as {
+                  ops?: Array<{
+                    items?: Array<{
+                      body?: {
+                        models?: Array<{
+                          modelId?: string;
+                          displayName?: string;
+                          family?: string;
+                          availabilityState?: string;
+                        }>;
+                      };
+                    }>;
+                  }>;
+                };
+                const models = m.ops?.[0]?.items?.[0]?.body?.models;
+                if (Array.isArray(models) && models.length > 0) {
+                  const discovered = models
+                    .filter((item) => item.availabilityState === "available" && item.displayName)
+                    .map((item) => ({
+                      ...(item.modelId ? { id: item.modelId } : {}),
+                      ...(item.family ? { group: item.family } : {}),
+                      label: item.displayName!,
+                    }));
+                  const prev = readCopilotSessionState(this.profileDir);
+                  if (prev) {
+                    writeCopilotSessionState(this.profileDir, {
+                      ...prev,
+                      discoveredModels: discovered,
+                      updatedAt: new Date().toISOString(),
+                    });
+                  }
+                }
+              } catch {
+                // Ignore.
+              }
+            }
+          });
+        });
+
+        targetPage.on("response", async (res) => {
+          const u = res.url();
+          if (u.includes("UploadRichContent") && res.status() === 200) {
+            try {
+              const json = (await res.json()) as {
+                partData?: Array<{ partKey?: string; metadata?: { filename?: string } }>;
+              };
+              if (Array.isArray(json.partData) && json.partData.length > 0) {
+                partData = json.partData
+                  .filter((p): p is { partKey: string; metadata?: { filename?: string } } =>
+                    Boolean(p.partKey),
+                  )
+                  .map((p) => ({
+                    key: p.partKey,
+                    ...(p.metadata?.filename ? { name: p.metadata.filename } : {}),
+                  }));
+              }
+            } catch {
+              // Ignore.
+            }
+          } else if (u.includes("oauth2/v2.0/token") && res.status() === 200) {
+            try {
+              const json = (await res.json()) as {
+                access_token?: string;
+                expires_in?: number;
+                refresh_token?: string;
+                refresh_token_expires_in?: number;
+                scope?: string;
+              };
+              const post = res.request().postData() ?? "";
+              const cid = new URLSearchParams(post).get("client_id");
+              if (json.refresh_token && cid === PPT_SPA_CLIENT_ID) {
+                refreshToken = json.refresh_token;
+                if (typeof json.refresh_token_expires_in === "number") {
+                  refreshTokenExpiresAt = Date.now() + json.refresh_token_expires_in * 1_000;
+                }
+              }
+              if (json.access_token && (json.scope ?? "").toLowerCase().includes("augloop")) {
+                augToken = json.access_token;
+                augTokenExpiresAt =
+                  decodeJwtExpiryMs(json.access_token) ??
+                  Date.now() + Number(json.expires_in ?? 3600) * 1_000;
+              }
+            } catch {
+              // Ignore.
+            }
+          }
+        });
+      };
+
+      attachListeners(page);
+      let activePage = page;
+      const deckUrl = this.resolveDeckUrl();
+      await activePage.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+
+      if (isMicrosoftAuthHost(activePage.url())) {
+        throw new CopilotAuthRequiredError(
+          "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
+        );
+      }
+
+      if (!activePage.url().includes("/open/")) {
+        const hasSignInCta = await activePage
+          .evaluate(() =>
+            [...document.querySelectorAll("button, a")].some(
+              (el) => (el.textContent ?? "").trim().toLowerCase() === "sign in",
+            ),
+          )
+          .catch(() => false);
+        if (hasSignInCta) {
+          throw new CopilotAuthRequiredError(
+            "Microsoft Copilot Web is signed out. Run `codex-copilot-web --signin`.",
+          );
+        }
+        const blankBtn = activePage
+          .locator(
+            'button:has-text("Create blank presentation"), button:has-text("Blank presentation"), a:has-text("Blank presentation")',
+          )
+          .first();
+        if (await blankBtn.isVisible().catch(() => false)) {
+          const beforePages = new Set(context.pages());
+          await blankBtn.click({ timeout: 5_000 }).catch(() => {});
+          await sleep(8_000, signal);
+          const newTab = context.pages().find((p) => !beforePages.has(p) && !p.isClosed());
+          if (newTab) {
+            activePage = newTab;
+            attachListeners(activePage);
+          }
+          const openedUrl = activePage.url();
+          if (openedUrl.includes("/open/")) {
+            const prev = readCopilotSessionState(this.profileDir);
+            writeCopilotSessionState(this.profileDir, {
+              ...(prev ?? { logged_in: true }),
+              logged_in: true,
+              deckUrl: openedUrl,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+      }
+
+      // Wait for WacFrame_PowerPoint_0 and enabled "Chat with Copilot" button.
+      let wacFrame: ReturnType<typeof activePage.frames>[number] | undefined;
+      for (let i = 0; i < 45; i += 1) {
+        if (signal?.aborted) throw new CopilotTurnCancelledError();
+        if (isMicrosoftAuthHost(activePage.url())) {
+          throw new CopilotAuthRequiredError(
+            "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
+          );
+        }
+        wacFrame = activePage
+          .frames()
+          .find((f) => f.url().includes("powerpoint.officeapps.live.com/pods/ppt.aspx"));
+        if (
+          wacFrame &&
+          (await wacFrame
+            .locator('button[aria-label="Chat with Copilot"]')
+            .first()
+            .isEnabled()
+            .catch(() => false))
+        ) {
+          break;
+        }
+        await sleep(1_000, signal);
+      }
+
+      if (!wacFrame) {
+        throw new CopilotTransientError(
+          "PowerPoint editor frame did not load during AugLoop session bootstrap.",
+        );
+      }
+
+      // Click "Chat with Copilot" and focus the composer to trigger UploadRichContent & AugLoop init.
+      for (
+        let attempt = 1;
+        attempt <= 4 && (partData.length === 0 || !sessionInit?.sessionKey);
+        attempt += 1
+      ) {
+        if (signal?.aborted) throw new CopilotTurnCancelledError();
+        await wacFrame
+          .locator('button[aria-label="Chat with Copilot"]')
+          .first()
+          .click({ timeout: 5_000 })
+          .catch(() => {});
+        for (
+          let tick = 0;
+          tick < 10 && (partData.length === 0 || !sessionInit?.sessionKey);
+          tick += 1
+        ) {
+          await sleep(1_000, signal);
+          const cop = activePage
+            .frames()
+            .find((f) => f.url().includes("fa000000129") || f.url().includes("taskpane.html"));
+          if (cop) {
+            await cop
+              .locator('[aria-label="Type your message"]')
+              .first()
+              .click({ timeout: 1_500, force: true })
+              .catch(() => {});
+          }
+        }
+      }
+
+      // Fall back to reading MSAL refresh token from localStorage if not seen on network.
+      if (!refreshToken) {
+        const found = await activePage
+          .evaluate((targetClientId) => {
+            const out: Array<{ secret: string; expiresOn: number }> = [];
+            for (const key of Object.keys(localStorage)) {
+              if (!key.startsWith("msal.")) continue;
+              try {
+                const entry = JSON.parse(localStorage.getItem(key) ?? "") as {
+                  credentialType?: string;
+                  clientId?: string;
+                  secret?: string;
+                  expiresOn?: string | number;
+                };
+                if (
+                  entry.credentialType === "RefreshToken" &&
+                  entry.secret &&
+                  (!entry.clientId || entry.clientId === targetClientId)
+                ) {
+                  out.push({ secret: entry.secret, expiresOn: Number(entry.expiresOn ?? 0) });
+                }
+              } catch {
+                // Ignore.
+              }
+            }
+            return out.sort((a, b) => b.expiresOn - a.expiresOn)[0];
+          }, PPT_SPA_CLIENT_ID)
+          .catch(() => undefined);
+        if (found?.secret) {
+          refreshToken = found.secret;
+          if (found.expiresOn > 0) refreshTokenExpiresAt = found.expiresOn * 1_000;
+        }
+      }
+
+      // Refresh storage-state.json so long-lived Microsoft cookies stay valid.
+      try {
+        const tmpState = `${this.storageStatePath}.tmp-${process.pid}-${Date.now()}`;
+        await context.storageState({ path: tmpState });
+        NodeFS.chmodSync(tmpState, 0o600);
+        NodeFS.renameSync(tmpState, this.storageStatePath);
+      } catch {
+        // Non-fatal.
+      }
+
+      if (
+        !sessionInit?.sessionKey ||
+        !sessionInit.sliceUrl ||
+        !sessionInit.origin ||
+        !sessionInit.anonymousToken ||
+        partData.length === 0
+      ) {
+        throw new CopilotTransientError(
+          `AugLoop session bootstrap incomplete (session=${Boolean(sessionInit?.sessionKey)}, parts=${partData.length}).`,
+        );
+      }
+
+      const now = Date.now();
+      const anonExpiry =
+        decodeJwtExpiryMs(sessionInit.anonymousToken) ??
+        now + Number(sessionInit.tokenExpirationSeconds ?? 86_400) * 1_000;
+
+      const laneSeed: DirectAugLoopLaneSeed = {
+        sessionKey: sessionInit.sessionKey,
+        sliceUrl: sessionInit.sliceUrl,
+        ...(sessionInit.sessionUrlBase ? { sessionUrlBase: sessionInit.sessionUrlBase } : {}),
+        origin: sessionInit.origin,
+        ...(sessionInit.routingSessionKey
+          ? { routingSessionKey: sessionInit.routingSessionKey }
+          : {}),
+        anonymousToken: sessionInit.anonymousToken,
+        anonymousTokenExpiresAt: anonExpiry,
+        partData,
+        fileUrl: fileUrl || activePage.url(),
+        ...(clientMetadata ? { clientMetadata } : {}),
+        seededAt: new Date().toISOString(),
+      };
+
+      const sliceHost = (() => {
+        try {
+          return new URL(laneSeed.sliceUrl).hostname;
+        } catch {
+          return "augloop";
+        }
+      })();
+      this.log(
+        `[copilot-web:direct] Seeded lane ${lane} in ${Date.now() - t0}ms (slice=${sliceHost}, parts=${partData.length}, hasAugToken=${Boolean(augToken)}, hasRefreshToken=${Boolean(refreshToken)}); Chromium closed.`,
+      );
+
+      return {
+        laneSeed,
+        ...(augToken ? { augToken } : {}),
+        ...(augTokenExpiresAt ? { augTokenExpiresAt } : {}),
+        ...(refreshToken ? { refreshToken } : {}),
+        ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
+        deckUrl: activePage.url(),
+      };
+    } finally {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  private nextCv(rt: DirectLaneRuntime): string {
+    rt.seq += 1;
+    return `${rt.cvBase}.${rt.seq}`;
+  }
+
+  private nextMsgId(rt: DirectLaneRuntime): string {
+    rt.seq += 1;
+    return `c${rt.seq}`;
+  }
+
+  private sendFrame(rt: DirectLaneRuntime, obj: Record<string, unknown>): void {
+    if (!rt.ws || rt.ws.readyState !== 1) {
+      throw new CopilotTransientError("Direct AugLoop WebSocket is not open.");
+    }
+    rt.ws.send(JSON.stringify(obj));
+  }
+
+  private async ensureLaneConnected(
+    rt: DirectLaneRuntime,
+    seed: DirectAugLoopLaneSeed,
+    augToken: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) throw new CopilotTurnCancelledError();
+
+    if (rt.ws && rt.ws.readyState === 1 && rt.wsReady) {
+      // Re-provision refreshed AugLoop token on existing open socket if it rotated.
+      if (rt.provisionedToken !== augToken) {
+        this.sendFrame(rt, {
+          authToken: augToken,
+          version: 1,
+          H_: {
+            T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
+            B_: ["AugLoop_Session_Protocol_Message"],
+          },
+          cv: this.nextCv(rt),
+          messageId: this.nextMsgId(rt),
+        });
+        rt.provisionedToken = augToken;
+      }
+      return;
+    }
+
+    this.closeLaneSocket(rt);
+
+    const t0 = Date.now();
+    const ws = this.createWebSocket(seed.sliceUrl, {
+      Origin: "https://powerpoint.officeapps.live.com",
+      "User-Agent": this.resolveUserAgent(),
+    });
+    rt.ws = ws;
+
+    let resolveInit!: (msg: { sessionKey?: string; sliceUrl?: string }) => void;
+    let rejectInit!: (err: Error) => void;
+    let resolveToken!: () => void;
+    let rejectToken!: (err: Error) => void;
+    let initSettled = false;
+    let tokenSettled = false;
+
+    const initPromise = new Promise<{ sessionKey?: string; sliceUrl?: string }>(
+      (resolve, reject) => {
+        resolveInit = (val) => {
+          if (initSettled) return;
+          initSettled = true;
+          resolve(val);
+        };
+        rejectInit = (err) => {
+          if (initSettled) return;
+          initSettled = true;
+          reject(err);
+        };
+      },
+    );
+    const tokenPromise = new Promise<void>((resolve, reject) => {
+      resolveToken = () => {
+        if (tokenSettled) return;
+        tokenSettled = true;
+        resolve();
+      };
+      rejectToken = (err) => {
+        if (tokenSettled) return;
+        tokenSettled = true;
+        reject(err);
+      };
+    });
+
+    const openPromise = new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener(
+        "error",
+        (ev) => {
+          const msg =
+            ev.error instanceof Error
+              ? ev.error.message
+              : typeof ev.message === "string"
+                ? ev.message
+                : "WebSocket connection failed";
+          reject(new CopilotTransientError(`Direct AugLoop WS open failed: ${msg}`));
+        },
+        { once: true },
+      );
+    });
+
+    ws.addEventListener("message", (ev) => {
+      if (rt.ws !== ws) return;
+      const raw =
+        typeof ev.data === "string"
+          ? ev.data
+          : Buffer.isBuffer(ev.data)
+            ? ev.data.toString("utf8")
+            : ev.data instanceof ArrayBuffer
+              ? Buffer.from(ev.data).toString("utf8")
+              : String(ev.data ?? "");
+      if (!raw || raw === "~") return;
+
+      let msg: {
+        messageId?: string;
+        H_?: { T_?: string };
+        sessionKey?: string;
+        sliceUrl?: string;
+        code?: number;
+        error?: string;
+        annotationType?: string;
+        ops?: Array<{
+          items?: Array<{
+            body?: {
+              queryId?: string;
+              chunkType?: string;
+              chunkContent?: string;
+              responseStatus?: string;
+              errorMessage?: string;
+              error?: { message?: string };
+              agentTelemetry?: { agentModelTypeUsed?: string };
+              finalResponse?: {
+                assistantResponse?: string;
+                thoughts?: string;
+                responseId?: string;
+                agentTelemetry?: {
+                  agentModelTypeUsed?: string;
+                  resolvedModelConfig?: { effort?: string };
+                };
+              };
+            };
+          }>;
+        }>;
+      };
+      try {
+        msg = JSON.parse(raw) as typeof msg;
+      } catch {
+        return;
+      }
+
+      if (typeof msg.messageId === "string" && msg.messageId.startsWith("s")) {
+        try {
+          ws.send(
+            JSON.stringify({
+              H_: { T_: "AugLoop_Session_Protocol_Response", B_: [] },
+              messageId: msg.messageId,
+            }),
+          );
+        } catch {
+          // Ignore send failure on closing socket.
+        }
+      }
+
+      const typeName = msg.H_?.T_ ?? "";
+      if (typeName === "AugLoop_Session_Protocol_SessionInitResponse") {
+        resolveInit({
+          ...(msg.sessionKey ? { sessionKey: msg.sessionKey } : {}),
+          ...(msg.sliceUrl ? { sliceUrl: msg.sliceUrl } : {}),
+        });
+        return;
+      }
+      if (typeName === "AugLoop_Session_Protocol_TokenProvisionResponse") {
+        resolveToken();
+        return;
+      }
+      if (typeName === "AugLoop_Session_Protocol_ErrorResponse") {
+        const errText = `AugLoop protocol error (code=${msg.code ?? "?"}): ${msg.error ?? "unknown"}`;
+        const err =
+          msg.code === 401 || msg.code === 403 || msg.code === 2101
+            ? new SeedExpiredError(errText)
+            : new CopilotTransientError(errText);
+        if (!initSettled) rejectInit(err);
+        if (!tokenSettled) rejectToken(err);
+        return;
+      }
+
+      if (
+        msg.annotationType !== "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation"
+      ) {
+        return;
+      }
+
+      const body = msg.ops?.[0]?.items?.[0]?.body;
+      if (!body?.queryId) return;
+      const pending = rt.pendingQueries.get(body.queryId);
+      if (!pending) return;
+
+      const usedModel =
+        body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
+        body.agentTelemetry?.agentModelTypeUsed;
+      if (usedModel) pending.modelUsed = usedModel;
+      const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
+      if (typeof effort === "string" && effort) pending.effort = effort;
+      if (typeof body.finalResponse?.responseId === "string" && body.finalResponse.responseId) {
+        pending.responseId = body.finalResponse.responseId;
+      }
+
+      if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
+        if (body.chunkType === "response") {
+          pending.accumulated += body.chunkContent;
+          pending.onDelta?.(body.chunkContent);
+        } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
+          const cleaned = cleanThoughtChunk(body.chunkContent);
+          if (cleaned) {
+            pending.thoughts = pending.thoughts ? `${pending.thoughts}\n${cleaned}` : cleaned;
+            pending.onThought?.(pending.thoughts);
+          }
+        }
+      }
+
+      if (body.finalResponse) {
+        const assistantResp =
+          typeof body.finalResponse.assistantResponse === "string"
+            ? body.finalResponse.assistantResponse
+            : "";
+        if (assistantResp.length > 0) {
+          if (
+            assistantResp.startsWith(pending.accumulated) &&
+            assistantResp.length > pending.accumulated.length
+          ) {
+            const tail = assistantResp.slice(pending.accumulated.length);
+            pending.accumulated = assistantResp;
+            pending.onDelta?.(tail);
+          }
+        }
+        if (typeof body.finalResponse.thoughts === "string") {
+          const cleaned = cleanThoughtChunk(body.finalResponse.thoughts);
+          if (cleaned) pending.thoughts = cleaned;
+        }
+        const status = typeof body.responseStatus === "string" ? body.responseStatus : "";
+        if (!assistantResp && status.startsWith("error")) {
+          rt.pendingQueries.delete(body.queryId);
+          if (
+            status === "error_missing_part_datas" ||
+            status === "error_missing_presentation_version"
+          ) {
+            pending.reject(new SeedExpiredError(`AugLoop session parts expired (${status}).`));
+          } else if (status === "error_query_canceled") {
+            pending.reject(new CopilotTransientError("AugLoop query was canceled by server."));
+          } else {
+            pending.reject(
+              new CopilotRefusedError(
+                `Microsoft Copilot refused this turn for ${
+                  pending.modelUsed ?? "the selected model"
+                } (${status}). The model is listed but not usable on this account; pick another model.`,
+              ),
+            );
+          }
+          return;
+        }
+        if (assistantResp.length > 0 || status !== "partial") {
+          rt.pendingQueries.delete(body.queryId);
+          pending.resolve({
+            text: assistantResp || pending.accumulated,
+            thought: pending.thoughts,
+            ...(pending.modelUsed ? { modelUsed: pending.modelUsed } : {}),
+            ...(pending.effort ? { effort: pending.effort } : {}),
+            ...(pending.responseId ? { responseId: pending.responseId } : {}),
+          });
+        }
+        return;
+      }
+
+      if (body.responseStatus === "failed" || body.errorMessage || body.error?.message) {
+        rt.pendingQueries.delete(body.queryId);
+        pending.reject(
+          new CopilotTransientError(
+            body.errorMessage ??
+              body.error?.message ??
+              "Copilot Web direct API returned a failed turn status.",
+          ),
+        );
+      }
+    });
+
+    ws.addEventListener("close", (ev) => {
+      if (rt.ws !== ws) return;
+      const err = new CopilotTransientError(
+        `Direct AugLoop WebSocket closed (code=${ev.code ?? "?"}).`,
+      );
+      if (!initSettled) rejectInit(err);
+      if (!tokenSettled) rejectToken(err);
+      this.closeLaneSocket(rt, err);
+    });
+
+    ws.addEventListener("error", (ev) => {
+      if (rt.ws !== ws) return;
+      const msg = ev.error instanceof Error ? ev.error.message : (ev.message ?? "socket error");
+      const err = new CopilotTransientError(`Direct AugLoop WebSocket error: ${msg}`);
+      if (!initSettled) rejectInit(err);
+      if (!tokenSettled) rejectToken(err);
+    });
+
+    try {
+      await Promise.race([
+        openPromise,
+        sleep(15_000, signal).then(() => {
+          throw new CopilotTransientError("Timed out opening Direct AugLoop WebSocket.");
+        }),
+      ]);
+
+      ws.send("~");
+      const clientMetadata = {
+        appName: "PowerPoint",
+        appPlatform: "Web",
+        appVersion: "20261220.10",
+        uiLanguage: "en-US",
+        releaseAudienceGroup: "Production",
+        runtimeVersion: "3.0.123",
+        ...seed.clientMetadata,
+        flights: "",
+      };
+      this.sendFrame(rt, {
+        protocolVersion: 2,
+        clientMetadata,
+        sessionKey: seed.sessionKey,
+        origin: seed.origin,
+        authToken: seed.anonymousToken,
+        messageId: this.nextMsgId(rt),
+        cv: this.nextCv(rt),
+        fileUrl: seed.fileUrl,
+        createBlobStorageContainer: false,
+        documentOpenType: 1,
+        H_: {
+          T_: "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage",
+          B_: ["AugLoop_Session_Protocol_SessionInitMessage", "AugLoop_Session_Protocol_Message"],
+        },
+      });
+
+      const initResp = await Promise.race([
+        initPromise,
+        sleep(15_000, signal).then(() => {
+          throw new CopilotTransientError("Timed out waiting for AugLoop SessionInitResponse.");
+        }),
+      ]);
+
+      if (initResp.sessionKey && initResp.sessionKey !== seed.sessionKey) {
+        throw new SeedExpiredError(
+          "AugLoop server allocated a fresh session instead of reattaching; re-seed required.",
+        );
+      }
+
+      this.sendFrame(rt, {
+        authToken: augToken,
+        version: 1,
+        H_: {
+          T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
+          B_: ["AugLoop_Session_Protocol_Message"],
+        },
+        cv: this.nextCv(rt),
+        messageId: this.nextMsgId(rt),
+      });
+
+      await Promise.race([
+        tokenPromise,
+        sleep(15_000, signal).then(() => {
+          throw new CopilotTransientError("Timed out waiting for AugLoop TokenProvisionResponse.");
+        }),
+      ]);
+
+      this.sendFrame(rt, {
+        annotationType: "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+        token: "out",
+        ignoreExistingAnnotations: false,
+        sendStateUpdates: false,
+        returnAnnotationDoesNotExist: true,
+        sendApologies: false,
+        H_: {
+          T_: "AugLoop_Session_Protocol_AnnotationActivationMessage",
+          B_: ["AugLoop_Session_Protocol_Message"],
+        },
+        cv: this.nextCv(rt),
+        messageId: this.nextMsgId(rt),
+      });
+
+      rt.wsReady = true;
+      rt.provisionedToken = augToken;
+      rt.keepaliveTimer = setInterval(() => {
+        if (rt.ws === ws && ws.readyState === 1) {
+          try {
+            ws.send("~");
+          } catch {
+            // Ignore.
+          }
+        }
+      }, WS_KEEPALIVE_MS);
+      rt.keepaliveTimer.unref();
+
+      this.log(
+        `[copilot-web:direct] Lane ${rt.lane} attached to AugLoop WS in ${Date.now() - t0}ms (zero Chromium).`,
+      );
+    } catch (err) {
+      this.closeLaneSocket(rt);
+      throw err;
+    }
+  }
+
+  private rememberModelEffort(modelId: string, effort: string): void {
+    const prev = readCopilotSessionState(this.profileDir);
+    if (!prev || prev.modelEfforts?.[modelId] === effort) return;
+    writeCopilotSessionState(this.profileDir, {
+      ...prev,
+      modelEfforts: { ...prev.modelEfforts, [modelId]: effort },
+    });
+  }
+
+  async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    const rt = this.getLane(turn.lane ?? 0);
+    let release!: () => void;
+    const prev = rt.queue;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    rt.queue = mine;
+    await prev;
+
+    this.activeTurns += 1;
+    rt.active = true;
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+
+    try {
+      return await this.executeDirectTurnWithAutoSeed(rt, turn);
+    } finally {
+      rt.active = false;
+      rt.lastUsed = Date.now();
+      this.activeTurns -= 1;
+      if (this.activeTurns === 0) this.resetIdleTimer();
+      release();
+    }
+  }
+
+  private async executeDirectTurnWithAutoSeed(
+    rt: DirectLaneRuntime,
+    turn: CopilotSendTurnOptions,
+  ): Promise<CopilotSendTurnResult> {
+    let forceReseed = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let emittedDelta = false;
+      try {
+        const seed = await this.ensureLaneSeed(rt, forceReseed, turn.signal);
+        let augToken: string;
+        try {
+          augToken = await this.ensureAugToken(false);
+        } catch (err) {
+          if (err instanceof SeedExpiredError && !forceReseed) {
+            forceReseed = true;
+            continue;
+          }
+          throw err;
+        }
+        await this.ensureLaneConnected(rt, seed, augToken, turn.signal);
+
+        if (turn.newConversation || !rt.conversationId) {
+          rt.conversationId = NodeCrypto.randomUUID();
+          rt.previousResponseId = undefined;
+          rt.history = [];
+        }
+
+        const t0 = Date.now();
+        const queryId = NodeCrypto.randomUUID();
+        const agentModelType = mapModelToAgentModelType(turn.model);
+        const effort = normalizeEffort(turn.effort ?? process.env.COPILOT_WEB_EFFORT);
+        const isChatMode = turn.allowEditing === false;
+
+        const turnPromise = new Promise<{
+          text: string;
+          thought: string;
+          modelUsed?: string;
+          effort?: string;
+          responseId?: string;
+        }>((resolve, reject) => {
+          rt.pendingQueries.set(queryId, {
+            accumulated: "",
+            thoughts: "",
+            onDelta: (delta) => {
+              emittedDelta = true;
+              turn.onDelta?.(delta);
+            },
+            onThought: turn.onThought,
+            resolve,
+            reject,
+          });
+        });
+
+        const onAbort = () => {
+          const pending = rt.pendingQueries.get(queryId);
+          if (pending) {
+            rt.pendingQueries.delete(queryId);
+            pending.reject(new CopilotTurnCancelledError());
+          }
+          // Reset conversation after an aborted turn so follow-ups don't collide.
+          rt.conversationId = undefined;
+          rt.previousResponseId = undefined;
+          rt.history = [];
+        };
+        if (turn.signal?.aborted) {
+          onAbort();
+          throw new CopilotTurnCancelledError();
+        }
+        turn.signal?.addEventListener("abort", onAbort, { once: true });
+
+        try {
+          this.sendFrame(rt, {
+            cv: this.nextCv(rt),
+            ops: [
+              {
+                parentPath: ["Signal", "AugLoop_PptAgentExperimental_PptAgentExperimentalSignal"],
+                items: [
+                  {
+                    id: queryId,
+                    body: {
+                      clientConfig: { clientName: "Aurora", clientUILocale: "en-US" },
+                      queryId,
+                      query: turn.prompt,
+                      ...(agentModelType ? { agentModelType } : {}),
+                      ...(effort ? { effort } : {}),
+                      allowResume: false,
+                      conversation: {
+                        conversationId: rt.conversationId,
+                        messages: rt.history,
+                        ...(rt.previousResponseId
+                          ? { previousResponseId: rt.previousResponseId }
+                          : {}),
+                      },
+                      featureOverrides: { SingleLineCOTEnabled: true },
+                      partData: seed.partData,
+                      documentState: {
+                        isDocDirty: false,
+                        isCreateNewFromBlank: false,
+                        isCreateNew: false,
+                        isIrm: false,
+                        slideCount: 1,
+                        hasSection: false,
+                      },
+                      documentConfig: {
+                        documentId: "",
+                        documentName: "",
+                        documentType: "",
+                        documentUrl: seed.fileUrl,
+                        isReadOnly: false,
+                      },
+                      connections: [],
+                      capabilities: { skills: [], plugins: [] },
+                      imageGenerationConfig: {},
+                      taskOperationParams: {
+                        scenario: "PptAgentExperimental",
+                        ttlInS: 172_800,
+                      },
+                      isAgentInChatMode: isChatMode,
+                      H_: {
+                        T_: "AugLoop_PptAgentExperimental_PptAgentExperimentalSignal",
+                        B_: ["AugLoop_Core_TaskSignal", "AugLoop_Signals_Signal"],
+                      },
+                    },
+                    contextId: `C${++rt.seq}`,
+                  },
+                ],
+                H_: {
+                  T_: "AugLoop_Signals_SignalOperation",
+                  B_: ["AugLoop_Core_Operation"],
+                },
+              },
+            ],
+            H_: {
+              T_: "AugLoop_Session_Protocol_SyncMessage",
+              B_: ["AugLoop_Session_Protocol_Message"],
+            },
+            messageId: this.nextMsgId(rt),
+          });
+
+          const timeoutTimer = setTimeout(() => {
+            const pending = rt.pendingQueries.get(queryId);
+            if (!pending) return;
+            rt.pendingQueries.delete(queryId);
+            pending.reject(
+              new CopilotTransientError(
+                `Direct AugLoop turn timed out after ${Math.round(this.turnTimeoutMs / 1_000)}s.`,
+              ),
+            );
+          }, this.turnTimeoutMs);
+          timeoutTimer.unref();
+
+          let result: Awaited<typeof turnPromise>;
+          try {
+            result = await turnPromise;
+          } finally {
+            clearTimeout(timeoutTimer);
+          }
+
+          const finalText = result.text.trim();
+          if (!finalText) {
+            throw new CopilotTransientError("Direct AugLoop API returned an empty response.");
+          }
+
+          if (result.responseId) {
+            rt.previousResponseId = result.responseId;
+          }
+          rt.history = trimHistory([
+            ...rt.history,
+            { role: "user", content: turn.prompt },
+            { role: "assistant", content: finalText },
+          ]);
+
+          const resolvedModelUsed = result.modelUsed ?? turn.model.id;
+          if (result.modelUsed && result.effort && !effort) {
+            this.rememberModelEffort(result.modelUsed, result.effort);
+          }
+
+          this.log(
+            `[copilot-web:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} effort=${result.effort ?? "?"} chatMode=${isChatMode} chars=${finalText.length}`,
+          );
+
+          return {
+            text: finalText,
+            ...(result.thought ? { thought: result.thought } : {}),
+            deckUrl: seed.fileUrl,
+            modelUsed: resolvedModelUsed,
+          };
+        } finally {
+          turn.signal?.removeEventListener("abort", onAbort);
+        }
+      } catch (err) {
+        if (
+          err instanceof SeedExpiredError &&
+          attempt === 0 &&
+          !emittedDelta &&
+          !turn.signal?.aborted
+        ) {
+          this.log(
+            `[copilot-web:direct] Lane ${rt.lane} seed/token expired (${err.message}); re-seeding once...`,
+          );
+          this.invalidateLaneSeed(rt);
+          forceReseed = true;
+          continue;
+        }
+        if (err instanceof SeedExpiredError) {
+          throw new CopilotTransientError(err.message);
+        }
+        throw err;
+      }
+    }
+    throw new CopilotTransientError("Direct AugLoop turn failed after re-seeding.");
+  }
+}
