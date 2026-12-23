@@ -214,6 +214,32 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new CopilotTurnCancelledError();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new CopilotTransientError(timeoutMessage));
+    }, ms);
+    timer.unref();
+    onAbort = () => reject(new CopilotTurnCancelledError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+  timeoutPromise.catch(() => {});
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 function buildBrowserLaunchEnv(): Record<string, string> | undefined {
   if (
     process.platform !== "win32" &&
@@ -403,7 +429,7 @@ function mapModelToAgentModelType(model: CopilotWebModelSpec): string | undefine
 function normalizeEffort(raw: string | undefined): string | undefined {
   const val = raw?.trim().toLowerCase();
   if (!val) return undefined;
-  if (["low", "medium", "high", "xhigh", "max"].includes(val)) return val;
+  if (["none", "low", "medium", "high", "xhigh", "max"].includes(val)) return val;
   return undefined;
 }
 
@@ -455,7 +481,7 @@ export class DirectAugLoopEngine {
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
-    this.undiciDispatcher = new UndiciAgent({ connect: { family: 4 } });
+    this.undiciDispatcher = new UndiciAgent({ connect: { family: 4, timeout: 30_000 } });
     this.createWebSocket =
       options.createWebSocket ??
       ((url, headers) =>
@@ -977,6 +1003,10 @@ export class DirectAugLoopEngine {
       const deckUrl = this.resolveDeckUrl();
       await activePage.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
 
+      // Wait briefly if a silent cookie-based SSO bounce through login.microsoftonline.com is running.
+      for (let ssoWait = 0; ssoWait < 25 && isMicrosoftAuthHost(activePage.url()); ssoWait += 1) {
+        await sleep(1_000, signal);
+      }
       if (isMicrosoftAuthHost(activePage.url())) {
         throw new CopilotAuthRequiredError(
           "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
@@ -1025,13 +1055,20 @@ export class DirectAugLoopEngine {
 
       // Wait for WacFrame_PowerPoint_0 and enabled "Chat with Copilot" button.
       let wacFrame: ReturnType<typeof activePage.frames>[number] | undefined;
-      for (let i = 0; i < 45; i += 1) {
+      let authHostTicks = 0;
+      for (let i = 0; i < 90; i += 1) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
         if (isMicrosoftAuthHost(activePage.url())) {
-          throw new CopilotAuthRequiredError(
-            "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
-          );
+          authHostTicks += 1;
+          if (authHostTicks >= 25) {
+            throw new CopilotAuthRequiredError(
+              "Microsoft session expired and redirected to login. Run `codex-copilot-web --signin`.",
+            );
+          }
+          await sleep(1_000, signal);
+          continue;
         }
+        authHostTicks = 0;
         wacFrame = activePage
           .frames()
           .find((f) => f.url().includes("powerpoint.officeapps.live.com/pods/ppt.aspx"));
@@ -1119,11 +1156,24 @@ export class DirectAugLoopEngine {
         }
       }
 
-      // Refresh storage-state.json so long-lived Microsoft cookies stay valid.
+      // Refresh storage-state.json cookies while preserving localStorage of unvisited origins.
       try {
+        const prevRaw = JSON.parse(NodeFS.readFileSync(this.storageStatePath, "utf8")) as {
+          origins?: Array<{ origin: string; localStorage?: unknown[] }>;
+        };
+        const freshState = (await context.storageState()) as {
+          cookies: unknown[];
+          origins: Array<{ origin: string; localStorage?: unknown[] }>;
+        };
+        const mergedOrigins = new Map<string, { origin: string; localStorage?: unknown[] }>();
+        for (const o of prevRaw.origins ?? []) mergedOrigins.set(o.origin, o);
+        for (const o of freshState.origins ?? []) mergedOrigins.set(o.origin, o);
         const tmpState = `${this.storageStatePath}.tmp-${process.pid}-${Date.now()}`;
-        await context.storageState({ path: tmpState });
-        NodeFS.chmodSync(tmpState, 0o600);
+        NodeFS.writeFileSync(
+          tmpState,
+          JSON.stringify({ cookies: freshState.cookies, origins: [...mergedOrigins.values()] }),
+          { mode: 0o600 },
+        );
         NodeFS.renameSync(tmpState, this.storageStatePath);
       } catch {
         // Non-fatal.
@@ -1259,6 +1309,7 @@ export class DirectAugLoopEngine {
         };
       },
     );
+    initPromise.catch(() => {});
     const tokenPromise = new Promise<void>((resolve, reject) => {
       resolveToken = () => {
         if (tokenSettled) return;
@@ -1271,23 +1322,45 @@ export class DirectAugLoopEngine {
         reject(err);
       };
     });
+    tokenPromise.catch(() => {});
 
+    let wsOpened = false;
     const openPromise = new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener(
+        "open",
+        () => {
+          wsOpened = true;
+          resolve();
+        },
+        { once: true },
+      );
       ws.addEventListener(
         "error",
         (ev) => {
           const msg =
-            ev.error instanceof Error
-              ? ev.error.message
-              : typeof ev.message === "string"
-                ? ev.message
+            ev.error instanceof Error && ev.error.message.trim()
+              ? ev.error.message.trim()
+              : typeof ev.message === "string" && ev.message.trim()
+                ? ev.message.trim()
                 : "WebSocket connection failed";
           reject(new CopilotTransientError(`Direct AugLoop WS open failed: ${msg}`));
         },
         { once: true },
       );
+      ws.addEventListener(
+        "close",
+        (ev) => {
+          if (wsOpened) return;
+          reject(
+            new CopilotTransientError(
+              `Direct AugLoop WS closed before open (code=${ev.code ?? "?"}).`,
+            ),
+          );
+        },
+        { once: true },
+      );
     });
+    openPromise.catch(() => {});
 
     ws.addEventListener("message", (ev) => {
       if (rt.ws !== ws) return;
@@ -1492,12 +1565,7 @@ export class DirectAugLoopEngine {
     });
 
     try {
-      await Promise.race([
-        openPromise,
-        sleep(15_000, signal).then(() => {
-          throw new CopilotTransientError("Timed out opening Direct AugLoop WebSocket.");
-        }),
-      ]);
+      await withTimeout(openPromise, 30_000, "Timed out opening Direct AugLoop WebSocket.", signal);
 
       ws.send("~");
       const clientMetadata = {
@@ -1527,12 +1595,12 @@ export class DirectAugLoopEngine {
         },
       });
 
-      const initResp = await Promise.race([
+      const initResp = await withTimeout(
         initPromise,
-        sleep(15_000, signal).then(() => {
-          throw new CopilotTransientError("Timed out waiting for AugLoop SessionInitResponse.");
-        }),
-      ]);
+        20_000,
+        "Timed out waiting for AugLoop SessionInitResponse.",
+        signal,
+      );
 
       if (initResp.sessionKey && initResp.sessionKey !== seed.sessionKey) {
         throw new SeedExpiredError(
@@ -1551,12 +1619,12 @@ export class DirectAugLoopEngine {
         messageId: this.nextMsgId(rt),
       });
 
-      await Promise.race([
+      await withTimeout(
         tokenPromise,
-        sleep(15_000, signal).then(() => {
-          throw new CopilotTransientError("Timed out waiting for AugLoop TokenProvisionResponse.");
-        }),
-      ]);
+        20_000,
+        "Timed out waiting for AugLoop TokenProvisionResponse.",
+        signal,
+      );
 
       this.sendFrame(rt, {
         annotationType: "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
@@ -1684,6 +1752,7 @@ export class DirectAugLoopEngine {
             reject,
           });
         });
+        turnPromise.catch(() => {});
 
         const onAbort = () => {
           const pending = rt.pendingQueries.get(queryId);

@@ -15,6 +15,7 @@ import {
   resolveCopilotModelCatalog,
 } from "./browserEngine.ts";
 import { readDirectSessionState } from "./directAugLoopEngine.ts";
+import { readDirectM365State } from "./directM365ChatEngine.ts";
 
 function flag(args: ReadonlyArray<string>, name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
@@ -48,6 +49,7 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
   if (command === "status") {
     const state = readCopilotSessionState(profileDir);
     const direct = readDirectSessionState(profileDir);
+    const directM365 = readDirectM365State(profileDir);
     const catalog = resolveCopilotModelCatalog(profileDir);
     const now = Date.now();
     process.stdout.write(
@@ -68,6 +70,13 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
             hasRefreshToken: Boolean(direct?.refreshToken),
             augTokenExpiresAt: direct?.augTokenExpiresAt
               ? new Date(direct.augTokenExpiresAt).toISOString()
+              : null,
+          },
+          directM365Session: {
+            ready: Boolean(directM365?.chathubBasePath && directM365?.refreshToken),
+            hasRefreshToken: Boolean(directM365?.refreshToken),
+            sydneyTokenExpiresAt: directM365?.sydneyTokenExpiresAt
+              ? new Date(directM365.sydneyTokenExpiresAt).toISOString()
               : null,
           },
           models: catalog.map((m) => ({ id: m.id, slug: m.slug, displayName: m.displayName })),

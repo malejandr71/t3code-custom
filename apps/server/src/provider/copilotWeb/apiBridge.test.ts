@@ -155,7 +155,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     }
   });
 
-  NodeTest.it("lists the fixed PowerPoint effort as the only Codex reasoning level", () => {
+  NodeTest.it("lists empirically verified direct-API reasoning levels in the Codex catalog", () => {
     const { models } = buildCopilotCodexModelCatalog() as {
       models: Array<{
         slug: string;
@@ -167,7 +167,18 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     NodeAssert.equal(opus.default_reasoning_level, "medium");
     NodeAssert.deepEqual(
       opus.supported_reasoning_levels.map((l) => l.effort),
-      ["medium"],
+      ["low", "medium", "high", "xhigh", "max"],
+    );
+    const sonnet = models.find((m) => m.slug === "copilot-sonnet-5.5")!;
+    NodeAssert.equal(sonnet.default_reasoning_level, "high");
+    NodeAssert.deepEqual(
+      sonnet.supported_reasoning_levels.map((l) => l.effort),
+      ["low", "medium", "high", "max"],
+    );
+    const gpt62Astra = models.find((m) => m.slug === "copilot-gpt-6.2-astra")!;
+    NodeAssert.deepEqual(
+      gpt62Astra.supported_reasoning_levels.map((l) => l.effort),
+      ["low", "medium", "high"],
     );
   });
 
@@ -928,6 +939,16 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       NodeAssert.equal(res.status, 200);
       NodeAssert.equal(recordedTurns[0]?.allowEditing, false);
       NodeAssert.equal(recordedTurns[0]?.effort, "high");
+
+      // Also maps Claude Code thinking.budget_tokens when output_config.effort is omitted.
+      recordedTurns.length = 0;
+      const res2 = await messagesTurn({
+        model: "claude-opus-5.5",
+        thinking: { type: "enabled", budget_tokens: 32_000 },
+        messages: [{ role: "user", content: "think deep" }],
+      });
+      NodeAssert.equal(res2.status, 200);
+      NodeAssert.equal(recordedTurns[0]?.effort, "max");
     },
   );
 

@@ -14,10 +14,13 @@ export interface CopilotWebModelSpec {
   readonly supportsVision: boolean;
   readonly supportsImageGen?: boolean;
   /**
-   * The reasoning effort Microsoft runs this model at (`resolvedModelConfig.effort`). PowerPoint
-   * offers no way to change it, so clients list it as the only choice. Undefined = not known.
+   * Default reasoning effort Microsoft runs this model at (`resolvedModelConfig.effort`).
    */
   readonly effort?: string;
+  /**
+   * Empirically verified reasoning efforts accepted by Microsoft's direct AugLoop backend.
+   */
+  readonly supportedEfforts?: ReadonlyArray<string>;
   readonly aliases: ReadonlyArray<string>;
 }
 
@@ -65,6 +68,7 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiLabel: "Opus 5.5",
     description: "Anthropic Claude Opus 5.5 via Microsoft PowerPoint Copilot.",
     effort: "medium",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -86,6 +90,7 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiLabel: "Sonnet 5.5",
     description: "Anthropic Claude Sonnet 5.5 via Microsoft PowerPoint Copilot.",
     effort: "high",
+    supportedEfforts: ["low", "medium", "high", "max"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -106,6 +111,8 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiGroup: "GPT",
     uiLabel: "GPT-6.3 Astra",
     description: "OpenAI GPT-6.3 Astra via Microsoft PowerPoint Copilot.",
+    effort: "high",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -119,6 +126,8 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiGroup: "GPT",
     uiLabel: "GPT-6.2 Astra",
     description: "OpenAI GPT-6.2 Astra via Microsoft PowerPoint Copilot.",
+    effort: "medium",
+    supportedEfforts: ["low", "medium", "high"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -132,6 +141,8 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiGroup: "GPT",
     uiLabel: "GPT-6.2 Sol",
     description: "OpenAI GPT-6.2 Sol via Microsoft PowerPoint Copilot.",
+    effort: "high",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,

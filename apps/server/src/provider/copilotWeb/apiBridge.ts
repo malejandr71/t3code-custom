@@ -1337,6 +1337,17 @@ export async function startCopilotApiBridge(
     if (isObject(body.output_config) && typeof body.output_config.effort === "string") {
       return body.output_config.effort.trim().toLowerCase();
     }
+    if (isObject(body.thinking)) {
+      const tType = str(body.thinking.type).toLowerCase();
+      if (tType === "disabled") return "none";
+      if (tType === "enabled" && typeof body.thinking.budget_tokens === "number") {
+        const budget = body.thinking.budget_tokens;
+        if (budget <= 4_000) return "low";
+        if (budget <= 10_000) return "medium";
+        if (budget <= 24_000) return "high";
+        return "max";
+      }
+    }
     return undefined;
   };
 
@@ -1449,9 +1460,13 @@ export async function startCopilotApiBridge(
           } else {
             await engine.close().catch(() => {});
           }
-          // PowerPoint recovery reloads the page and clears its chat; rebuild the full prompt if
-          // we were trying to send a delta.
-          if (backend !== "m365-chat" && !newConversation && params.buildCleanSlatePrompt) {
+          // PowerPoint recovery (or any backend reset) clears the lane's chat; rebuild the full
+          // prompt if we were trying to send a delta.
+          if (
+            (backend !== "m365-chat" || transientRetries >= 2) &&
+            !newConversation &&
+            params.buildCleanSlatePrompt
+          ) {
             promptText = params.buildCleanSlatePrompt("full");
             newConversation = true;
           }
@@ -2305,12 +2320,17 @@ export async function startCopilotApiBridge(
     if (req.method === "GET" && path === "/health") {
       const state = readCopilotSessionState(options.profileDir);
       const catalog = resolveCopilotModelCatalog(options.profileDir);
+      const directEnabled = !["0", "false"].includes(
+        (process.env.COPILOT_WEB_DIRECT_API ?? "").trim().toLowerCase(),
+      );
+      const directM365Enabled =
+        directEnabled &&
+        !["0", "false"].includes((process.env.M365_COPILOT_DIRECT_API ?? "").trim().toLowerCase());
       sendJson(res, 200, {
         ok: true,
         provider: "copilot-web",
-        directApi: !["0", "false"].includes(
-          (process.env.COPILOT_WEB_DIRECT_API ?? "").trim().toLowerCase(),
-        ),
+        directApi: directEnabled,
+        directM365Api: directM365Enabled,
         allowEditingByDefault: defaultAllowEditing,
         loggedIn: Boolean(state?.logged_in),
         email: state?.email ?? null,
@@ -2482,6 +2502,14 @@ function inheritedCodexModelMessages(): JsonObject | undefined {
   }
 }
 
+const COPILOT_EFFORT_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  low: "Faster responses with lighter reasoning",
+  medium: "Balanced reasoning",
+  high: "Deeper reasoning",
+  xhigh: "Extended reasoning for complex tasks",
+  max: "Maximum reasoning budget",
+};
+
 function formatCodexCatalogModels(catalog: ReadonlyArray<CopilotWebModelSpec>): JsonObject {
   const modelMessages = inheritedCodexModelMessages();
   return {
@@ -2495,12 +2523,18 @@ function formatCodexCatalogModels(catalog: ReadonlyArray<CopilotWebModelSpec>): 
         display_name: spec.displayName,
         description: spec.description,
         default_reasoning_level: spec.effort ?? "high",
-        supported_reasoning_levels: spec.effort
-          ? [{ effort: spec.effort, description: "Set by Microsoft; cannot be changed" }]
-          : [
-              { effort: "medium", description: "Balanced reasoning" },
-              { effort: "high", description: "Deeper reasoning (default)" },
-            ],
+        supported_reasoning_levels:
+          spec.supportedEfforts && spec.supportedEfforts.length > 0
+            ? spec.supportedEfforts.map((effort) => ({
+                effort,
+                description: COPILOT_EFFORT_DESCRIPTIONS[effort] ?? effort,
+              }))
+            : spec.effort
+              ? [{ effort: spec.effort, description: "Set by Microsoft; cannot be changed" }]
+              : [
+                  { effort: "medium", description: "Balanced reasoning" },
+                  { effort: "high", description: "Deeper reasoning (default)" },
+                ],
         shell_type: "unified_exec",
         visibility: "list",
         supported_in_api: true,
