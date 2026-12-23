@@ -429,7 +429,7 @@ function mapModelToAgentModelType(model: CopilotWebModelSpec): string | undefine
 function normalizeEffort(raw: string | undefined): string | undefined {
   const val = raw?.trim().toLowerCase();
   if (!val) return undefined;
-  if (["none", "low", "medium", "high", "xhigh", "max"].includes(val)) return val;
+  if (["low", "medium", "high", "xhigh", "max"].includes(val)) return val;
   return undefined;
 }
 

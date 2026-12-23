@@ -1339,7 +1339,7 @@ export async function startCopilotApiBridge(
     }
     if (isObject(body.thinking)) {
       const tType = str(body.thinking.type).toLowerCase();
-      if (tType === "disabled") return "none";
+      if (tType === "disabled") return "low";
       if (tType === "enabled" && typeof body.thinking.budget_tokens === "number") {
         const budget = body.thinking.budget_tokens;
         if (budget <= 4_000) return "low";
@@ -1978,6 +1978,7 @@ export async function startCopilotApiBridge(
           newConversation: built.newConversation,
           ...turnContext,
           allowEditing,
+          effort: requestedEffort,
           tools,
           signal: ac.signal,
           buildCleanSlatePrompt,
@@ -2202,6 +2203,7 @@ export async function startCopilotApiBridge(
           newConversation: built.newConversation,
           ...turnContext,
           allowEditing,
+          effort: requestedEffort,
           tools,
           signal: ac.signal,
           buildCleanSlatePrompt,
@@ -2502,6 +2504,14 @@ function inheritedCodexModelMessages(): JsonObject | undefined {
   }
 }
 
+const COPILOT_EFFORT_LABELS: Readonly<Record<string, string>> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
 const COPILOT_EFFORT_DESCRIPTIONS: Readonly<Record<string, string>> = {
   low: "Faster responses with lighter reasoning",
   medium: "Balanced reasoning",
@@ -2530,7 +2540,17 @@ function formatCodexCatalogModels(catalog: ReadonlyArray<CopilotWebModelSpec>): 
                 description: COPILOT_EFFORT_DESCRIPTIONS[effort] ?? effort,
               }))
             : spec.effort
-              ? [{ effort: spec.effort, description: "Set by Microsoft; cannot be changed" }]
+              ? [
+                  {
+                    effort: spec.effort,
+                    description:
+                      spec.backend === "m365-chat"
+                        ? spec.id.includes("sol")
+                          ? "Fixed by Microsoft 365 Copilot Chat (Sol reasoning)"
+                          : "Fixed by Microsoft 365 Copilot Chat (fast chat)"
+                        : "Set by Microsoft; cannot be changed",
+                  },
+                ]
               : [
                   { effort: "medium", description: "Balanced reasoning" },
                   { effort: "high", description: "Deeper reasoning (default)" },
@@ -2579,7 +2599,74 @@ export function buildM365CodexModelCatalog(): JsonObject {
   return formatCodexCatalogModels(M365_COPILOT_CHAT_MODELS);
 }
 
+/**
+ * Unified GPT-only Codex catalog combining both Microsoft 365 Copilot Chat GPT models and
+ * Microsoft PowerPoint Copilot GPT models (Claude models belong exclusively in Copilot · Claude).
+ */
 export function buildCopilotCodexModelCatalog(profileDir?: string): JsonObject {
-  const catalog = profileDir ? resolveCopilotModelCatalog(profileDir) : COPILOT_WEB_MODELS;
-  return formatCodexCatalogModels(catalog);
+  const all = profileDir
+    ? resolveCopilotModelCatalog(profileDir)
+    : [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS];
+  const gptOnly = all.filter((m) => m.supportsTools && m.uiGroup === "GPT");
+  return formatCodexCatalogModels(gptOnly);
+}
+
+export interface CopilotClaudeCustomModelEntry {
+  readonly slug: string;
+  readonly name: string;
+  readonly capabilities: {
+    readonly optionDescriptors: ReadonlyArray<{
+      readonly id: "effort";
+      readonly label: "Reasoning";
+      readonly type: "select";
+      readonly options: ReadonlyArray<{
+        readonly id: string;
+        readonly label: string;
+        readonly description: string;
+        readonly isDefault?: boolean;
+      }>;
+    }>;
+  };
+}
+
+/**
+ * Claude-only custom model definitions for the `Copilot · Claude` (Claude Code) provider in T3 Code,
+ * exposing only Microsoft PowerPoint's Claude models with their empirically verified effort levels.
+ */
+export function buildCopilotClaudeCustomModels(
+  profileDir?: string,
+): ReadonlyArray<CopilotClaudeCustomModelEntry> {
+  const all = profileDir ? resolveCopilotModelCatalog(profileDir) : COPILOT_WEB_MODELS;
+  const claudeOnly = all.filter(
+    (m) =>
+      m.supportsTools &&
+      m.backend !== "m365-chat" &&
+      (m.uiGroup === "Claude" || /^claude-/i.test(m.id)),
+  );
+  return claudeOnly.map((spec) => {
+    const efforts =
+      spec.supportedEfforts && spec.supportedEfforts.length > 0
+        ? spec.supportedEfforts
+        : ["low", "medium", "high", "xhigh", "max"];
+    const defaultEffort = spec.effort ?? "medium";
+    return {
+      slug: spec.id,
+      name: spec.displayName,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Reasoning",
+            type: "select",
+            options: efforts.map((effort) => ({
+              id: effort,
+              label: COPILOT_EFFORT_LABELS[effort] ?? effort,
+              description: COPILOT_EFFORT_DESCRIPTIONS[effort] ?? effort,
+              ...(effort === defaultEffort ? { isDefault: true } : {}),
+            })),
+          },
+        ],
+      },
+    };
+  });
 }

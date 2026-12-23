@@ -72,6 +72,9 @@ export async function runCliCommand() {
   } else if (command === "__chatgpt-web-bridge") {
     const { runChatGptWebBridgeCli } = await import("./provider/chatgptWeb/bridgeMain.ts");
     await runChatGptWebBridgeCli(process.argv.slice(3));
+  } else if (command === "__copilot-web-bridge") {
+    const { runCopilotWebBridgeCli } = await import("./provider/copilotWeb/bridgeMain.ts");
+    await runCopilotWebBridgeCli(process.argv.slice(3));
   } else if (command === "__nvidia-build-acp") {
     const { runNvidiaBuildAcpServer } = await import("./provider/nvidiaBuild/acpServer.ts");
     await runNvidiaBuildAcpServer();

@@ -83,6 +83,11 @@ const DEFAULT_CLAUDE_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabili
   optionDescriptors: [],
 });
 
+function isCopilotWebClaudeBinary(binaryPath: string | undefined): boolean {
+  const normalized = (binaryPath ?? "").trim().replaceAll("\\", "/");
+  return /(?:^|\/)claude-copilot-web(?:\.cmd|\.exe)?$/i.test(normalized);
+}
+
 function claudeProviderModels(
   builtInModels: ReadonlyArray<ServerProviderModel>,
   customModels: ClaudeSettings["customModels"],
@@ -779,8 +784,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 > {
   const resolvedEnvironment = environment ?? process.env;
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const isCopilotClaude =
+    isCopilotWebClaudeBinary(claudeSettings.binaryPath) && claudeSettings.customModels.length > 0;
   const allModels = claudeProviderModels(
-    modelCatalog.models.map((entry) => entry.model),
+    isCopilotClaude ? [] : modelCatalog.models.map((entry) => entry.model),
     claudeSettings.customModels,
   );
 
@@ -889,12 +896,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     claudeSettings.customModels,
     capabilities?.models,
   );
+  // Copilot · Claude exposes only PowerPoint's Claude models (customModels + any newly discovered
+  // Claude models from the bridge), never Anthropic's first-party subscription catalog or GPTs.
+  const builtInAndReportedModels = isCopilotClaude
+    ? reportedModels.filter((model) => /^claude-/i.test(model.slug))
+    : [...resolveClaudeModelsForVersion(modelCatalog, parsedVersion), ...reportedModels];
   const models = capClaudeCatalogEffort(
     modelCatalog,
-    claudeProviderModels(
-      [...resolveClaudeModelsForVersion(modelCatalog, parsedVersion), ...reportedModels],
-      claudeSettings.customModels,
-    ),
+    claudeProviderModels(builtInAndReportedModels, claudeSettings.customModels),
     capabilities?.effortCapSources ?? [],
   );
   // Skills are scanned per project when a composer asks (probeClaudeWorkspaceSnapshot), not at startup.
@@ -1025,8 +1034,10 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
     modelCatalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
   ): Effect.fn.Return<ServerProviderDraft> {
     const checkedAt = yield* nowIso;
+    const isCopilotClaude =
+      isCopilotWebClaudeBinary(claudeSettings.binaryPath) && claudeSettings.customModels.length > 0;
     const models = claudeProviderModels(
-      modelCatalog.models.map((entry) => entry.model),
+      isCopilotClaude ? [] : modelCatalog.models.map((entry) => entry.model),
       claudeSettings.customModels,
     );
 

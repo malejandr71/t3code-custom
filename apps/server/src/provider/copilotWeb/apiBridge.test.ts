@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
 import {
+  buildCopilotClaudeCustomModels,
   buildCopilotCodexModelCatalog,
   buildM365CodexModelCatalog,
   LaneManager,
@@ -155,32 +156,77 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     }
   });
 
-  NodeTest.it("lists empirically verified direct-API reasoning levels in the Codex catalog", () => {
-    const { models } = buildCopilotCodexModelCatalog() as {
-      models: Array<{
-        slug: string;
-        default_reasoning_level: string;
-        supported_reasoning_levels: Array<{ effort: string }>;
-      }>;
-    };
-    const opus = models.find((m) => m.slug === "copilot-opus-5.5")!;
-    NodeAssert.equal(opus.default_reasoning_level, "medium");
-    NodeAssert.deepEqual(
-      opus.supported_reasoning_levels.map((l) => l.effort),
-      ["low", "medium", "high", "xhigh", "max"],
-    );
-    const sonnet = models.find((m) => m.slug === "copilot-sonnet-5.5")!;
-    NodeAssert.equal(sonnet.default_reasoning_level, "high");
-    NodeAssert.deepEqual(
-      sonnet.supported_reasoning_levels.map((l) => l.effort),
-      ["low", "medium", "high", "max"],
-    );
-    const gpt62Astra = models.find((m) => m.slug === "copilot-gpt-6.2-astra")!;
-    NodeAssert.deepEqual(
-      gpt62Astra.supported_reasoning_levels.map((l) => l.effort),
-      ["low", "medium", "high"],
-    );
-  });
+  NodeTest.it(
+    "separates GPT-only Codex catalog from Claude-only Copilot customModels with verified efforts",
+    () => {
+      const { models } = buildCopilotCodexModelCatalog() as {
+        models: Array<{
+          slug: string;
+          default_reasoning_level: string;
+          supported_reasoning_levels: Array<{ effort: string }>;
+        }>;
+      };
+      // Codex GPT catalog contains M365 + PowerPoint GPT models only — no Claude or Auto.
+      NodeAssert.deepEqual(
+        models.map((m) => m.slug),
+        [
+          "m365-gpt-6.2-sol",
+          "m365-gpt-6.2",
+          "copilot-gpt-6.3-astra",
+          "copilot-gpt-6.2-sol",
+          "copilot-gpt-6.2-astra",
+        ],
+      );
+      const m365Sol = models.find((m) => m.slug === "m365-gpt-6.2-sol")!;
+      NodeAssert.equal(m365Sol.default_reasoning_level, "high");
+      NodeAssert.deepEqual(
+        m365Sol.supported_reasoning_levels.map((l) => l.effort),
+        ["high"],
+      );
+      const m365Fast = models.find((m) => m.slug === "m365-gpt-6.2")!;
+      NodeAssert.equal(m365Fast.default_reasoning_level, "medium");
+      NodeAssert.deepEqual(
+        m365Fast.supported_reasoning_levels.map((l) => l.effort),
+        ["medium"],
+      );
+      for (const slug of [
+        "copilot-gpt-6.3-astra",
+        "copilot-gpt-6.2-sol",
+        "copilot-gpt-6.2-astra",
+      ]) {
+        const entry = models.find((m) => m.slug === slug)!;
+        NodeAssert.deepEqual(
+          entry.supported_reasoning_levels.map((l) => l.effort),
+          ["low", "medium", "high", "xhigh", "max"],
+        );
+      }
+
+      // Copilot · Claude customModels contains PowerPoint Claude models only with all 5 verified efforts.
+      const claudeModels = buildCopilotClaudeCustomModels();
+      NodeAssert.deepEqual(
+        claudeModels.map((m) => m.slug),
+        ["claude-opus-5.5", "claude-sonnet-5.5"],
+      );
+      const opus = claudeModels.find((m) => m.slug === "claude-opus-5.5")!;
+      NodeAssert.deepEqual(
+        opus.capabilities.optionDescriptors[0]!.options.map((o) => o.id),
+        ["low", "medium", "high", "xhigh", "max"],
+      );
+      NodeAssert.equal(
+        opus.capabilities.optionDescriptors[0]!.options.find((o) => o.isDefault)?.id,
+        "medium",
+      );
+      const sonnet = claudeModels.find((m) => m.slug === "claude-sonnet-5.5")!;
+      NodeAssert.deepEqual(
+        sonnet.capabilities.optionDescriptors[0]!.options.map((o) => o.id),
+        ["low", "medium", "high", "xhigh", "max"],
+      );
+      NodeAssert.equal(
+        sonnet.capabilities.optionDescriptors[0]!.options.find((o) => o.isDefault)?.id,
+        "high",
+      );
+    },
+  );
 
   NodeTest.it("tells the model which tools ToolSearch loaded", async () => {
     recordedTurns.length = 0;
@@ -386,8 +432,10 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
 
   NodeTest.it("builds a valid Codex model catalog JSON", () => {
     const catalog = buildCopilotCodexModelCatalog() as { models: Array<{ slug: string }> };
-    NodeAssert.ok(catalog.models.some((m) => m.slug === "copilot-opus-5.5"));
+    NodeAssert.ok(catalog.models.some((m) => m.slug === "m365-gpt-6.2-sol"));
+    NodeAssert.ok(catalog.models.some((m) => m.slug === "m365-gpt-6.2"));
     NodeAssert.ok(catalog.models.some((m) => m.slug === "copilot-gpt-6.3-astra"));
+    NodeAssert.ok(!catalog.models.some((m) => m.slug === "copilot-opus-5.5"));
     NodeAssert.ok(!catalog.models.some((m) => m.slug === "copilot-gpt-image-2"));
 
     const m365Catalog = buildM365CodexModelCatalog() as {
@@ -395,7 +443,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     };
     NodeAssert.deepEqual(
       m365Catalog.models.map((m) => m.slug),
-      ["m365-gpt-6.2", "m365-gpt-6.2-sol"],
+      ["m365-gpt-6.2-sol", "m365-gpt-6.2"],
     );
   });
 
@@ -949,6 +997,22 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res2.status, 200);
       NodeAssert.equal(recordedTurns[0]?.effort, "max");
+
+      // Streaming /v1/messages (used by Claude Code CLI) must also forward output_config.effort.
+      recordedTurns.length = 0;
+      const res3 = await fetch(`${baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": "test-secret-token", "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-5.5",
+          stream: true,
+          output_config: { effort: "xhigh" },
+          messages: [{ role: "user", content: "stream with xhigh" }],
+        }),
+      });
+      NodeAssert.equal(res3.status, 200);
+      await res3.text();
+      NodeAssert.equal(recordedTurns[0]?.effort, "xhigh");
     },
   );
 
@@ -1107,10 +1171,14 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
   NodeTest.it("advertises image input for M365 models only", () => {
     const m365 = buildM365CodexModelCatalog() as { models: Array<{ input_modalities: string[] }> };
     NodeAssert.ok(m365.models.every((m) => m.input_modalities.includes("image")));
-    const ppt = buildCopilotCodexModelCatalog() as {
-      models: Array<{ input_modalities: string[] }>;
+    const unified = buildCopilotCodexModelCatalog() as {
+      models: Array<{ slug: string; input_modalities: string[] }>;
     };
-    NodeAssert.ok(ppt.models.every((m) => !m.input_modalities.includes("image")));
+    const m365Entries = unified.models.filter((m) => m.slug.startsWith("m365-"));
+    const pptEntries = unified.models.filter((m) => !m.slug.startsWith("m365-"));
+    NodeAssert.ok(m365Entries.length > 0 && pptEntries.length > 0);
+    NodeAssert.ok(m365Entries.every((m) => m.input_modalities.includes("image")));
+    NodeAssert.ok(pptEntries.every((m) => !m.input_modalities.includes("image")));
   });
   NodeTest.it("recovers only the failing backend, never the whole shared browser", async () => {
     recordedTurns.length = 0;

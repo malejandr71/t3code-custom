@@ -1,0 +1,440 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Self-contained AppImage/fork bootstrapper for built-in Copilot Claude and Copilot GPT providers.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ProviderInstanceConfig,
+} from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+
+import * as Settings from "../../serverSettings.ts";
+import { buildCopilotClaudeCustomModels, buildCopilotCodexModelCatalog } from "./apiBridge.ts";
+
+export const COPILOT_CLAUDE_INSTANCE_ID = ProviderInstanceId.make("copilot_web_claude");
+export const COPILOT_GPT_INSTANCE_ID = ProviderInstanceId.make("copilot_web_codex");
+const LEGACY_M365_INSTANCE_ID = ProviderInstanceId.make("m365_copilot_codex");
+
+export const COPILOT_CLAUDE_DISPLAY_NAME = "Copilot · Claude";
+export const COPILOT_GPT_DISPLAY_NAME = "Copilot · GPT";
+
+const WRAPPER_MARKER = "Managed by T3 Code Copilot Web";
+const MIGRATION_MARKER_NAME = ".providers-v2-migrated";
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+export function renderCodexCopilotWrapper(selfInvocation: SelfInvocation): string {
+  const selfCmd = shellQuote(selfInvocation.command);
+  const selfEntry = selfInvocation.entrypoint ? shellQuote(selfInvocation.entrypoint) : "";
+  return `#!/usr/bin/env bash
+# ${WRAPPER_MARKER}: Codex CLI backed by Microsoft Copilot GPT models (M365 + PowerPoint).
+# Zero Codex quota used. Completely separate from ChatGPT Web and subscription Codex.
+set -euo pipefail
+
+STATE_DIR="\${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="\${COPILOT_WEB_BRIDGE_PORT:-18791}"
+CATALOG="$STATE_DIR/codex-models.json"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+LOG_FILE="$STATE_DIR/bridge.log"
+PID_FILE="$STATE_DIR/bridge.pid"
+LOCK_FILE="$STATE_DIR/bridge.lock"
+
+SELF_CMD=${selfCmd}
+SELF_ENTRY=${selfEntry || "''"}
+T3_CLI_SHIM="\${T3CODE_CLI_PATH:-$HOME/.t3/bin/t3}"
+FORK_BRIDGE="\${T3CODE_FORK_DIR:-$HOME/t3code-fork}/apps/server/src/provider/copilotWeb/bridgeMain.ts"
+
+find_node() {
+  if [ -n "\${COPILOT_WEB_NODE:-}" ]; then echo "$COPILOT_WEB_NODE"; return; fi
+  local candidate
+  for candidate in "$(command -v node 2>/dev/null || true)" "$HOME/.local/bin/node" $(ls -d "$HOME"/.local/opt/node-v*/bin/node 2>/dev/null | sort -V -r); do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      if "$candidate" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>=24||(a===23&&b>=6)||(a===22&&b>=18)?0:1)' 2>/dev/null; then
+        echo "$candidate"; return
+      fi
+    fi
+  done
+  return 1
+}
+
+run_bridge_cli() {
+  if [ -x "$SELF_CMD" ]; then
+    if [ -n "$SELF_ENTRY" ]; then
+      if [ -f "$SELF_ENTRY" ] || [[ "$SELF_ENTRY" == *".asar/"* ]]; then
+        ELECTRON_RUN_AS_NODE=1 "$SELF_CMD" "$SELF_ENTRY" __copilot-web-bridge "$@"
+        return $?
+      fi
+    else
+      ELECTRON_RUN_AS_NODE=1 "$SELF_CMD" __copilot-web-bridge "$@"
+      return $?
+    fi
+  fi
+  if [ -x "$T3_CLI_SHIM" ]; then
+    "$T3_CLI_SHIM" __copilot-web-bridge "$@"
+    return $?
+  fi
+  if [ -f "$FORK_BRIDGE" ]; then
+    local node_bin
+    node_bin="$(find_node)" || { echo "codex-copilot-web: Node.js 22.18+ required." >&2; exit 1; }
+    "$node_bin" "$FORK_BRIDGE" "$@"
+    return $?
+  fi
+  echo "codex-copilot-web: T3 Code Copilot bridge runtime not found. Open T3 Code once to refresh." >&2
+  exit 1
+}
+
+spawn_bridge_daemon() {
+  if [ -x "$SELF_CMD" ]; then
+    if [ -n "$SELF_ENTRY" ]; then
+      if [ -f "$SELF_ENTRY" ] || [[ "$SELF_ENTRY" == *".asar/"* ]]; then
+        ELECTRON_RUN_AS_NODE=1 setsid "$SELF_CMD" "$SELF_ENTRY" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+        return 0
+      fi
+    else
+      ELECTRON_RUN_AS_NODE=1 setsid "$SELF_CMD" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+      return 0
+    fi
+  fi
+  if [ -x "$T3_CLI_SHIM" ]; then
+    setsid "$T3_CLI_SHIM" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+    return 0
+  fi
+  if [ -f "$FORK_BRIDGE" ]; then
+    local node_bin
+    node_bin="$(find_node)" || { echo "codex-copilot-web: Node.js 22.18+ required." >&2; exit 1; }
+    setsid "$node_bin" "$FORK_BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+    return 0
+  fi
+  echo "codex-copilot-web: T3 Code Copilot bridge runtime not found." >&2
+  return 1
+}
+
+find_codex() {
+  if [ -n "\${COPILOT_WEB_CODEX:-}" ]; then echo "$COPILOT_WEB_CODEX"; return; fi
+  local managed
+  managed="$(ls -d "$HOME"/.t3/tools/codex/*/bin/codex 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$managed" ] && [ -x "$managed" ]; then echo "$managed"; return; fi
+  if command -v codex >/dev/null 2>&1; then command -v codex; return; fi
+  echo "codex-copilot-web: no Codex CLI found (set COPILOT_WEB_CODEX)." >&2
+  exit 1
+}
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+if [ ! -s "$TOKEN_FILE" ]; then
+  (umask 077 && head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > "$TOKEN_FILE")
+fi
+COPILOT_WEB_BRIDGE_TOKEN="$(cat "$TOKEN_FILE")"
+export COPILOT_WEB_BRIDGE_TOKEN
+
+bridge_healthy() {
+  curl -fsS -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1
+}
+
+start_bridge() {
+  (
+    exec 9>"$LOCK_FILE"
+    flock -x 9
+    bridge_healthy && exit 0
+    cd "$STATE_DIR"
+    spawn_bridge_daemon
+    pid=$!
+    for _ in $(seq 1 80); do
+      if bridge_healthy; then
+        if kill -0 "$pid" 2>/dev/null; then
+          echo "$pid" > "$PID_FILE"
+        fi
+        exit 0
+      fi
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    echo "codex-copilot-web: the bridge did not start; see $LOG_FILE" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    exit 1
+  )
+}
+
+case "\${1:-}" in
+  --signin)
+    run_bridge_cli signin
+    exit $?
+    ;;
+  --signin-fresh)
+    run_bridge_cli signin --fresh
+    exit $?
+    ;;
+  --logout)
+    run_bridge_cli logout
+    exit $?
+    ;;
+  --status)
+    run_bridge_cli status
+    exit $?
+    ;;
+  --bridge-start)
+    bridge_healthy || start_bridge
+    curl -fsS -m 3 "http://127.0.0.1:$PORT/health"; echo
+    exit 0
+    ;;
+  --bridge-status)
+    curl -fsS -m 3 "http://127.0.0.1:$PORT/health" && echo || { echo "bridge not running"; exit 1; }
+    exit 0
+    ;;
+  --bridge-stop)
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+    else
+      listener_pid="$(ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\\([0-9]\\+\\).*/\\1/p' | head -n 1 || true)"
+      if [ -n "$listener_pid" ] && ps -p "$listener_pid" -o args= 2>/dev/null | grep -Eq 'copilotWeb/bridgeMain\\.ts|__copilot-web-bridge'; then
+        kill "$listener_pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$PID_FILE"
+    exit 0
+    ;;
+esac
+
+if [ ! -s "$CATALOG" ]; then
+  run_bridge_cli catalog > "$CATALOG.tmp" && mv "$CATALOG.tmp" "$CATALOG"
+fi
+
+case "\${1:-}" in
+  --version|-V|--help|-h|help|login|logout|completion) ;;
+  *) bridge_healthy || start_bridge ;;
+esac
+
+CODEX_BIN="$(find_codex)"
+exec "$CODEX_BIN" \\
+  -c 'model_provider="copilot_gpt"' \\
+  -c "model_providers.copilot_gpt={name=\\"Copilot GPT\\",base_url=\\"http://127.0.0.1:$PORT/v1\\",wire_api=\\"responses\\",requires_openai_auth=false,env_key=\\"COPILOT_WEB_BRIDGE_TOKEN\\",stream_idle_timeout_ms=3600000,request_max_retries=1,stream_max_retries=1}" \\
+  -c "model_catalog_json=\\"$CATALOG\\"" \\
+  -c 'model="m365-gpt-6.2-sol"' \\
+  "$@"
+`;
+}
+
+export function renderClaudeCopilotWrapper(): string {
+  return `#!/usr/bin/env bash
+# ${WRAPPER_MARKER}: Claude Code CLI backed by Microsoft PowerPoint Copilot Claude models.
+# Completely separate from subscription Claude Code.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CODEX_WRAPPER="$SCRIPT_DIR/codex-copilot-web"
+STATE_DIR="\${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="\${COPILOT_WEB_BRIDGE_PORT:-18791}"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+
+case "\${1:-}" in
+  --signin|--signin-fresh|--logout|--status|--bridge-start|--bridge-status|--bridge-stop)
+    exec "$CODEX_WRAPPER" "$@"
+    ;;
+esac
+
+case "\${1:-}" in
+  --version|-v|--help|-h) ;;
+  *) "$CODEX_WRAPPER" --bridge-start >/dev/null ;;
+esac
+
+CLAUDE_BIN="\${COPILOT_WEB_CLAUDE:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
+if [ ! -x "$CLAUDE_BIN" ]; then
+  echo "claude-copilot-web: Claude Code CLI not found (set COPILOT_WEB_CLAUDE)." >&2
+  exit 1
+fi
+
+TOKEN="$(cat "$TOKEN_FILE")"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT"
+export ANTHROPIC_AUTH_TOKEN="$TOKEN"
+export ANTHROPIC_API_KEY="$TOKEN"
+export ANTHROPIC_MODEL="\${COPILOT_WEB_CLAUDE_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="\${COPILOT_WEB_OPUS_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="\${COPILOT_WEB_SONNET_MODEL:-claude-sonnet-5.5}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="\${COPILOT_WEB_HAIKU_MODEL:-claude-sonnet-5.5}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+
+CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
+if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
+  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
+    [ -f "$skill" ] || continue
+    dir="$(dirname "$skill")"
+    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+    fi
+  done
+fi
+
+exec "$CLAUDE_BIN" "$@"
+`;
+}
+
+function writeManagedWrapper(targetPath: string, content: string): void {
+  const dir = NodePath.dirname(targetPath);
+  NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let shouldWrite = true;
+  try {
+    const stat = NodeFS.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      // Replace legacy symlinks pointing into a local fork checkout with self-contained wrappers.
+      NodeFS.unlinkSync(targetPath);
+    } else if (stat.isFile()) {
+      const existing = NodeFS.readFileSync(targetPath, "utf8");
+      if (existing === content || !existing.includes(WRAPPER_MARKER)) {
+        shouldWrite = false;
+      }
+    }
+  } catch {
+    // Missing: write fresh.
+  }
+  if (shouldWrite) {
+    const tmp = `${targetPath}.tmp-${NodeCrypto.randomUUID()}`;
+    NodeFS.writeFileSync(tmp, content, { mode: 0o755 });
+    NodeFS.chmodSync(tmp, 0o755);
+    NodeFS.renameSync(tmp, targetPath);
+  }
+}
+
+function writeCatalogAtomically(catalogPath: string, payload: unknown): void {
+  const next = `${JSON.stringify(payload, null, 2)}\n`;
+  try {
+    if (NodeFS.readFileSync(catalogPath, "utf8") === next) return;
+  } catch {
+    // Missing or unreadable.
+  }
+  const tmp = `${catalogPath}.tmp-${NodeCrypto.randomUUID()}`;
+  NodeFS.writeFileSync(tmp, next, { mode: 0o600 });
+  NodeFS.renameSync(tmp, catalogPath);
+}
+
+/**
+ * Ensures the two clean, built-in Microsoft Copilot providers (`Copilot · Claude` for PowerPoint
+ * Claude models and `Copilot · GPT` for M365 + PowerPoint GPT models) and their self-contained
+ * wrapper scripts exist out of the box when running the packaged AppImage or fork checkout.
+ */
+export const seedBuiltInCopilotProviders = Effect.fn(
+  "BuiltInCopilotProviders.seedBuiltInCopilotProviders",
+)(function* () {
+  if ((yield* HostProcess.Platform) === "win32") return;
+  const env = yield* HostProcess.Environment;
+  if (env.VITEST !== undefined || env.NODE_ENV === "test") return;
+
+  const home = yield* HostProcess.HomeDirectory;
+  const selfInvocation = yield* resolveSelfInvocation();
+  const stateDir = NodePath.join(home, ".t3", "copilot-web");
+  const binDir = NodePath.join(stateDir, "bin");
+  const profileDir = NodePath.join(stateDir, "default");
+
+  NodeFS.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  writeManagedWrapper(
+    NodePath.join(binDir, "codex-copilot-web"),
+    renderCodexCopilotWrapper(selfInvocation),
+  );
+  writeManagedWrapper(NodePath.join(binDir, "claude-copilot-web"), renderClaudeCopilotWrapper());
+
+  // Keep the GPT-only Codex catalog synced in-process on every startup.
+  writeCatalogAtomically(
+    NodePath.join(stateDir, "codex-models.json"),
+    buildCopilotCodexModelCatalog(profileDir),
+  );
+
+  const serverSettings = yield* Settings.ServerSettingsService;
+  const current = yield* serverSettings.getSettings;
+
+  const claudeCustomModels = buildCopilotClaudeCustomModels(profileDir);
+  const existingClaude = current.providerInstances[COPILOT_CLAUDE_INSTANCE_ID];
+  const existingClaudeConfig = (existingClaude?.config ?? {}) as Record<string, unknown>;
+  const claudeDisplayName =
+    !existingClaude?.displayName || existingClaude.displayName === "Copilot Web · Claude"
+      ? COPILOT_CLAUDE_DISPLAY_NAME
+      : existingClaude.displayName;
+  const nextClaudeInstance: ProviderInstanceConfig = {
+    ...existingClaude,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: claudeDisplayName,
+    accentColor: existingClaude?.accentColor ?? "#7B61FF",
+    enabled: existingClaude?.enabled ?? true,
+    usageAccess: existingClaude?.usageAccess ?? "allowed",
+    config: {
+      ...existingClaudeConfig,
+      binaryPath: "~/.t3/copilot-web/bin/claude-copilot-web",
+      homePath: "~/.t3/copilot-web/claude-home",
+      customModels: claudeCustomModels,
+    },
+  };
+  if (!NodeUtil.isDeepStrictEqual(existingClaude, nextClaudeInstance)) {
+    yield* serverSettings.updateProviderInstance({
+      operation: "upsert",
+      instanceId: COPILOT_CLAUDE_INSTANCE_ID,
+      instance: nextClaudeInstance,
+    });
+  }
+
+  const existingGpt = current.providerInstances[COPILOT_GPT_INSTANCE_ID];
+  const existingGptConfig = (existingGpt?.config ?? {}) as Record<string, unknown>;
+  const gptDisplayName =
+    !existingGpt?.displayName || existingGpt.displayName === "Copilot Web · Codex"
+      ? COPILOT_GPT_DISPLAY_NAME
+      : existingGpt.displayName;
+  const nextGptInstance: ProviderInstanceConfig = {
+    ...existingGpt,
+    driver: ProviderDriverKind.make("codex"),
+    displayName: gptDisplayName,
+    accentColor: existingGpt?.accentColor ?? "#0078D4",
+    enabled: existingGpt?.enabled ?? true,
+    usageAccess: existingGpt?.usageAccess ?? "allowed",
+    config: {
+      ...existingGptConfig,
+      setupMode: "existing",
+      binaryPath: "~/.t3/copilot-web/bin/codex-copilot-web",
+    },
+  };
+  if (!NodeUtil.isDeepStrictEqual(existingGpt, nextGptInstance)) {
+    yield* serverSettings.updateProviderInstance({
+      operation: "upsert",
+      instanceId: COPILOT_GPT_INSTANCE_ID,
+      instance: nextGptInstance,
+    });
+  }
+
+  // Remove the redundant M365-only Codex duplicate (M365 GPT models now live inside Copilot · GPT).
+  const legacyM365 = current.providerInstances[LEGACY_M365_INSTANCE_ID];
+  const legacyBinary = String(
+    (legacyM365?.config as Record<string, unknown> | undefined)?.binaryPath ?? "",
+  );
+  if (legacyM365 && legacyBinary.includes("codex-m365-copilot")) {
+    yield* serverSettings.updateProviderInstance({
+      operation: "remove",
+      instanceId: LEGACY_M365_INSTANCE_ID,
+    });
+  }
+
+  // One-time cleanup of stale hiddenModels lists from the old mixed Copilot provider setup.
+  const migrationMarker = NodePath.join(stateDir, MIGRATION_MARKER_NAME);
+  if (!NodeFS.existsSync(migrationMarker)) {
+    const latest = yield* serverSettings.getSettings;
+    const prefs = latest.providerModelPreferences ?? {};
+    const hasLegacyPrefs =
+      Boolean(prefs[COPILOT_CLAUDE_INSTANCE_ID]?.hiddenModels?.length) ||
+      Boolean(prefs[COPILOT_GPT_INSTANCE_ID]?.hiddenModels?.length);
+    if (hasLegacyPrefs) {
+      yield* serverSettings.updateSettings({
+        providerModelPreferences: {
+          ...prefs,
+          [COPILOT_CLAUDE_INSTANCE_ID]: { hiddenModels: [], modelOrder: [] },
+          [COPILOT_GPT_INSTANCE_ID]: { hiddenModels: [], modelOrder: [] },
+        },
+      });
+    }
+    const nowIso = DateTime.formatIso(yield* DateTime.now);
+    NodeFS.writeFileSync(migrationMarker, `${nowIso}\n`, { mode: 0o600 });
+  }
+});

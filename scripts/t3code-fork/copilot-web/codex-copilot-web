@@ -140,8 +140,8 @@ esac
 
 CODEX_BIN="$(find_codex)"
 exec "$CODEX_BIN" \
-  -c 'model_provider="copilot_web"' \
-  -c "model_providers.copilot_web={name=\"Copilot Web\",base_url=\"http://127.0.0.1:$PORT/v1\",wire_api=\"responses\",requires_openai_auth=false,env_key=\"COPILOT_WEB_BRIDGE_TOKEN\",stream_idle_timeout_ms=3600000,request_max_retries=1,stream_max_retries=1}" \
+  -c 'model_provider="copilot_gpt"' \
+  -c "model_providers.copilot_gpt={name=\"Copilot GPT\",base_url=\"http://127.0.0.1:$PORT/v1\",wire_api=\"responses\",requires_openai_auth=false,env_key=\"COPILOT_WEB_BRIDGE_TOKEN\",stream_idle_timeout_ms=3600000,request_max_retries=1,stream_max_retries=1}" \
   -c "model_catalog_json=\"$CATALOG\"" \
-  -c 'model="copilot-opus-5.5"' \
+  -c 'model="m365-gpt-6.2-sol"' \
   "$@"
