@@ -569,6 +569,51 @@ NodeTest.describe("DirectAugLoopEngine", () => {
   });
 
   NodeTest.it(
+    "reports a failed shared WebSocket handshake to both turns and lets a later turn reconnect",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-ws-failure-"));
+      writeDirectSessionState(tmpDir, {
+        version: 1,
+        augToken: "test-token",
+        augTokenExpiresAt: FAR_FUTURE_MS,
+        lanes: { "0": makeSeed() },
+        updatedAt: FIXED_ISO,
+      });
+      let connections = 0;
+      const engine = new DirectAugLoopEngine({
+        profileDir: tmpDir,
+        log: () => {},
+        createWebSocket: () => {
+          connections += 1;
+          const socket = new MockAugLoopSocket(false);
+          queueMicrotask(() => socket.emit("close", { code: 1006 }));
+          return socket;
+        },
+      });
+      const model = resolveCopilotWebModel("claude-opus-5.5");
+      try {
+        await Promise.all(
+          [0, 1].map((lane) =>
+            NodeAssert.rejects(
+              engine.sendTurn({ model, lane, prompt: "Test connection" }),
+              /WS closed before open/,
+            ),
+          ),
+        );
+        NodeAssert.equal(connections, 2);
+        await NodeAssert.rejects(
+          engine.sendTurn({ model, prompt: "Retry connection" }),
+          /WS closed before open/,
+        );
+        NodeAssert.equal(connections, 4);
+      } finally {
+        await engine.close();
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
     "multiplexes 3 parallel lanes over ONE shared AugLoop WS & seed with isolated conversations and non-disruptive aborts",
     async () => {
       const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-mux-test-"));

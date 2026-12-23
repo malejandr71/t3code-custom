@@ -1345,11 +1345,11 @@ export class DirectAugLoopEngine {
         }
         throw lastErr;
       })();
-      connectPromise.catch(() => {});
       sh.connectInFlight = connectPromise;
-      connectPromise.finally(() => {
+      const clearConnectionAttempt = () => {
         if (sh.connectInFlight === connectPromise) sh.connectInFlight = undefined;
-      });
+      };
+      void connectPromise.then(clearConnectionAttempt, clearConnectionAttempt);
     }
 
     await this.raceWithAbort(sh.connectInFlight, signal);
