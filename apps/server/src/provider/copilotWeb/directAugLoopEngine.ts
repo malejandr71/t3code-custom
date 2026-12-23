@@ -147,19 +147,23 @@ interface PendingQuery {
   reject: (err: Error) => void;
 }
 
-interface DirectLaneRuntime {
-  readonly lane: number;
-  epoch: number;
+interface DirectSharedTransport {
   ws: DirectAugLoopSocketLike | undefined;
   wsReady: boolean;
   keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   provisionedToken: string | undefined;
   cvBase: string;
   seq: number;
+  pendingQueries: Map<string, PendingQuery>;
+  connectInFlight: Promise<void> | undefined;
+}
+
+interface DirectLaneRuntime {
+  readonly lane: number;
+  epoch: number;
   conversationId: string | undefined;
   previousResponseId: string | undefined;
   history: Array<{ readonly role: "user" | "assistant"; readonly content: string }>;
-  pendingQueries: Map<string, PendingQuery>;
   queue: Promise<void>;
   active: boolean;
   lastUsed: number;
@@ -467,6 +471,16 @@ export class DirectAugLoopEngine {
   private readonly lanes = new Map<number, DirectLaneRuntime>();
   private state: DirectAugLoopPersistedState;
   private epochCounter = 0;
+  private readonly shared: DirectSharedTransport = {
+    ws: undefined,
+    wsReady: false,
+    keepaliveTimer: undefined,
+    provisionedToken: undefined,
+    cvBase: NodeCrypto.randomBytes(16).toString("base64").replace(/=+$/, ""),
+    seq: 0,
+    pendingQueries: new Map(),
+    connectInFlight: undefined,
+  };
   private refreshInFlight: Promise<string> | undefined;
   private seedInFlight: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -508,14 +522,26 @@ export class DirectAugLoopEngine {
     return this.getLane(lane).epoch;
   }
 
-  hasValidSeed(lane = 0): boolean {
-    const seed = this.state.lanes[String(this.clampLane(lane))];
+  private isSeedValid(seed: DirectAugLoopLaneSeed | undefined): seed is DirectAugLoopLaneSeed {
     if (!seed) return false;
     return (
       Boolean(
         seed.sessionKey && seed.sliceUrl && seed.anonymousToken && seed.partData.length > 0,
       ) && seed.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS
     );
+  }
+
+  private getValidSharedSeed(): DirectAugLoopLaneSeed | undefined {
+    const primary = this.state.lanes["0"];
+    if (this.isSeedValid(primary)) return primary;
+    for (const seed of Object.values(this.state.lanes)) {
+      if (this.isSeedValid(seed)) return seed;
+    }
+    return undefined;
+  }
+
+  hasValidSeed(_lane = 0): boolean {
+    return this.getValidSharedSeed() !== undefined;
   }
 
   getStatusSummary(): {
@@ -547,16 +573,9 @@ export class DirectAugLoopEngine {
       rt = {
         lane: key,
         epoch: (this.epochCounter += 1),
-        ws: undefined,
-        wsReady: false,
-        keepaliveTimer: undefined,
-        provisionedToken: undefined,
-        cvBase: NodeCrypto.randomBytes(16).toString("base64").replace(/=+$/, ""),
-        seq: 0,
         conversationId: undefined,
         previousResponseId: undefined,
         history: [],
-        pendingQueries: new Map(),
         queue: Promise.resolve(),
         active: false,
         lastUsed: Date.now(),
@@ -607,15 +626,16 @@ export class DirectAugLoopEngine {
     writeDirectSessionState(this.profileDir, this.state);
   }
 
-  private closeLaneSocket(rt: DirectLaneRuntime, reason?: Error): void {
-    if (rt.keepaliveTimer) {
-      clearInterval(rt.keepaliveTimer);
-      rt.keepaliveTimer = undefined;
+  private closeSharedSocket(reason?: Error): void {
+    const sh = this.shared;
+    if (sh.keepaliveTimer) {
+      clearInterval(sh.keepaliveTimer);
+      sh.keepaliveTimer = undefined;
     }
-    const ws = rt.ws;
-    rt.ws = undefined;
-    rt.wsReady = false;
-    rt.provisionedToken = undefined;
+    const ws = sh.ws;
+    sh.ws = undefined;
+    sh.wsReady = false;
+    sh.provisionedToken = undefined;
     if (ws) {
       try {
         ws.close();
@@ -623,24 +643,24 @@ export class DirectAugLoopEngine {
         // Ignore.
       }
     }
-    if (rt.pendingQueries.size > 0) {
+    if (sh.pendingQueries.size > 0) {
       const err = reason ?? new CopilotTransientError("Direct AugLoop WebSocket closed.");
-      for (const pending of rt.pendingQueries.values()) {
+      for (const pending of sh.pendingQueries.values()) {
         pending.reject(err);
       }
-      rt.pendingQueries.clear();
+      sh.pendingQueries.clear();
     }
   }
 
-  private invalidateLaneSeed(rt: DirectLaneRuntime): void {
-    this.closeLaneSocket(rt);
-    rt.conversationId = undefined;
-    rt.previousResponseId = undefined;
-    rt.history = [];
-    rt.epoch = this.epochCounter += 1;
-    const nextLanes = { ...this.state.lanes };
-    delete nextLanes[String(rt.lane)];
-    this.persistState({ lanes: nextLanes });
+  private invalidateSharedSeed(): void {
+    this.closeSharedSocket();
+    for (const rt of this.lanes.values()) {
+      rt.conversationId = undefined;
+      rt.previousResponseId = undefined;
+      rt.history = [];
+      rt.epoch = this.epochCounter += 1;
+    }
+    this.persistState({ lanes: {} });
   }
 
   private resetIdleTimer(): void {
@@ -648,9 +668,7 @@ export class DirectAugLoopEngine {
     if (this.idleCloseMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       if (this.activeTurns > 0) return;
-      for (const rt of this.lanes.values()) {
-        this.closeLaneSocket(rt);
-      }
+      this.closeSharedSocket();
     }, this.idleCloseMs);
     this.idleTimer.unref();
   }
@@ -659,18 +677,35 @@ export class DirectAugLoopEngine {
     const targets = lane === undefined ? [...this.lanes.values()] : [this.getLane(lane)];
     for (const rt of targets) {
       if (lane === undefined && rt.active) continue;
-      this.closeLaneSocket(rt);
       rt.conversationId = undefined;
       rt.previousResponseId = undefined;
       rt.history = [];
       rt.epoch = this.epochCounter += 1;
+    }
+    // Only reset the shared WS if no other lane currently has an in-flight query on it.
+    if (this.shared.pendingQueries.size === 0) {
+      this.closeSharedSocket();
     }
   }
 
   async resetLane(lane?: number): Promise<void> {
     const targets = lane === undefined ? [...this.lanes.values()] : [this.getLane(lane)];
     for (const rt of targets) {
-      this.invalidateLaneSeed(rt);
+      rt.conversationId = undefined;
+      rt.previousResponseId = undefined;
+      rt.history = [];
+      rt.epoch = this.epochCounter += 1;
+    }
+    // Never disrupt other lanes' active turns or discard a valid 24h seed on a transient blip.
+    if (this.shared.pendingQueries.size > 0) return;
+    const existing = this.getValidSharedSeed();
+    const seededAtMs = existing?.seededAt ? Date.parse(existing.seededAt) : 0;
+    if (existing && Number.isFinite(seededAtMs) && Date.now() - seededAtMs < 5 * 60_000) {
+      this.closeSharedSocket();
+    } else if (lane === undefined) {
+      this.invalidateSharedSeed();
+    } else {
+      this.closeSharedSocket();
     }
   }
 
@@ -679,8 +714,8 @@ export class DirectAugLoopEngine {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
     }
+    this.closeSharedSocket();
     for (const rt of this.lanes.values()) {
-      this.closeLaneSocket(rt);
       rt.conversationId = undefined;
       rt.previousResponseId = undefined;
       rt.history = [];
@@ -742,26 +777,21 @@ export class DirectAugLoopEngine {
     return this.refreshInFlight;
   }
 
-  /** Ensures a valid 24h seeded AugLoop session exists for `lane` (one-time ephemeral headless seed). */
-  private async ensureLaneSeed(
-    rt: DirectLaneRuntime,
+  /**
+   * Ensures ONE valid 24h seeded AugLoop session exists for the shared multiplexed WebSocket.
+   * All parallel lanes share this single seed (isolated by queryId & conversationId), so lanes 1..N
+   * never launch extra Chromium bootstraps.
+   */
+  private async ensureSharedSeed(
     forceReseed: boolean,
     signal?: AbortSignal,
   ): Promise<DirectAugLoopLaneSeed> {
-    const existing = this.state.lanes[String(rt.lane)];
-    if (
-      !forceReseed &&
-      existing &&
-      existing.sessionKey &&
-      existing.sliceUrl &&
-      existing.anonymousToken &&
-      existing.partData.length > 0 &&
-      existing.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS
-    ) {
+    const existing = this.getValidSharedSeed();
+    if (!forceReseed && existing) {
       return existing;
     }
 
-    // Serialize seeding so two lanes don't launch Chromium concurrently.
+    // Serialize seeding so concurrent lanes never launch Chromium simultaneously.
     let seeded!: DirectAugLoopLaneSeed;
     const prev = this.seedInFlight;
     let releaseSeed!: () => void;
@@ -771,30 +801,26 @@ export class DirectAugLoopEngine {
     await prev;
     try {
       // Re-check after waiting on the mutex (unless forced).
-      const recheck = this.state.lanes[String(rt.lane)];
-      if (
-        !forceReseed &&
-        recheck &&
-        recheck.anonymousTokenExpiresAt > Date.now() + ANON_TOKEN_REFRESH_LEAD_MS &&
-        recheck.partData.length > 0
-      ) {
+      const recheck = this.getValidSharedSeed();
+      if (!forceReseed && recheck) {
         return recheck;
       }
       const res = this.seedLaneFn
-        ? await this.seedLaneFn(rt.lane, signal)
-        : await this.seedLaneViaPlaywright(rt.lane, signal);
-      const nextLanes = { ...this.state.lanes, [String(rt.lane)]: res.laneSeed };
+        ? await this.seedLaneFn(0, signal)
+        : await this.seedLaneViaPlaywright(0, signal);
       this.persistState({
-        lanes: nextLanes,
+        lanes: { "0": res.laneSeed },
         ...(res.augToken ? { augToken: res.augToken } : {}),
         ...(res.augTokenExpiresAt ? { augTokenExpiresAt: res.augTokenExpiresAt } : {}),
         ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
         ...(res.refreshTokenExpiresAt ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt } : {}),
       });
-      rt.conversationId = undefined;
-      rt.previousResponseId = undefined;
-      rt.history = [];
-      rt.epoch = this.epochCounter += 1;
+      for (const laneRt of this.lanes.values()) {
+        laneRt.conversationId = undefined;
+        laneRt.previousResponseId = undefined;
+        laneRt.history = [];
+        laneRt.epoch = this.epochCounter += 1;
+      }
       seeded = res.laneSeed;
     } finally {
       releaseSeed();
@@ -1236,57 +1262,129 @@ export class DirectAugLoopEngine {
     }
   }
 
-  private nextCv(rt: DirectLaneRuntime): string {
-    rt.seq += 1;
-    return `${rt.cvBase}.${rt.seq}`;
+  private nextCv(): string {
+    this.shared.seq += 1;
+    return `${this.shared.cvBase}.${this.shared.seq}`;
   }
 
-  private nextMsgId(rt: DirectLaneRuntime): string {
-    rt.seq += 1;
-    return `c${rt.seq}`;
+  private nextMsgId(): string {
+    this.shared.seq += 1;
+    return `c${this.shared.seq}`;
   }
 
-  private sendFrame(rt: DirectLaneRuntime, obj: Record<string, unknown>): void {
-    if (!rt.ws || rt.ws.readyState !== 1) {
+  private sendFrame(obj: Record<string, unknown>): void {
+    const ws = this.shared.ws;
+    if (!ws || ws.readyState !== 1) {
       throw new CopilotTransientError("Direct AugLoop WebSocket is not open.");
     }
-    rt.ws.send(JSON.stringify(obj));
+    ws.send(JSON.stringify(obj));
   }
 
-  private async ensureLaneConnected(
-    rt: DirectLaneRuntime,
+  private raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(new CopilotTurnCancelledError());
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new CopilotTurnCancelledError());
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+  }
+
+  private async ensureSharedConnected(
     seed: DirectAugLoopLaneSeed,
     augToken: string,
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) throw new CopilotTurnCancelledError();
-
-    if (rt.ws && rt.ws.readyState === 1 && rt.wsReady) {
+    const sh = this.shared;
+    if (sh.ws && sh.ws.readyState === 1 && sh.wsReady) {
       // Re-provision refreshed AugLoop token on existing open socket if it rotated.
-      if (rt.provisionedToken !== augToken) {
-        this.sendFrame(rt, {
+      if (sh.provisionedToken !== augToken) {
+        this.sendFrame({
           authToken: augToken,
           version: 1,
           H_: {
             T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
             B_: ["AugLoop_Session_Protocol_Message"],
           },
-          cv: this.nextCv(rt),
-          messageId: this.nextMsgId(rt),
+          cv: this.nextCv(),
+          messageId: this.nextMsgId(),
         });
-        rt.provisionedToken = augToken;
+        sh.provisionedToken = augToken;
       }
       return;
     }
 
-    this.closeLaneSocket(rt);
+    if (!sh.connectInFlight) {
+      const connectPromise = (async () => {
+        let lastErr: unknown;
+        for (let connectAttempt = 0; connectAttempt < 2; connectAttempt += 1) {
+          try {
+            await this.ensureSharedConnectedOnce(seed, augToken);
+            return;
+          } catch (err) {
+            lastErr = err;
+            if (
+              err instanceof CopilotTurnCancelledError ||
+              err instanceof SeedExpiredError ||
+              connectAttempt === 1
+            ) {
+              throw err;
+            }
+            await sleep(1_500);
+          }
+        }
+        throw lastErr;
+      })();
+      connectPromise.catch(() => {});
+      sh.connectInFlight = connectPromise;
+      connectPromise.finally(() => {
+        if (sh.connectInFlight === connectPromise) sh.connectInFlight = undefined;
+      });
+    }
+
+    await this.raceWithAbort(sh.connectInFlight, signal);
+  }
+
+  private async ensureSharedConnectedOnce(
+    seed: DirectAugLoopLaneSeed,
+    augToken: string,
+  ): Promise<void> {
+    const sh = this.shared;
+    if (sh.ws && sh.ws.readyState === 1 && sh.wsReady) {
+      if (sh.provisionedToken !== augToken) {
+        this.sendFrame({
+          authToken: augToken,
+          version: 1,
+          H_: {
+            T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
+            B_: ["AugLoop_Session_Protocol_Message"],
+          },
+          cv: this.nextCv(),
+          messageId: this.nextMsgId(),
+        });
+        sh.provisionedToken = augToken;
+      }
+      return;
+    }
+
+    this.closeSharedSocket();
 
     const t0 = Date.now();
     const ws = this.createWebSocket(seed.sliceUrl, {
       Origin: "https://powerpoint.officeapps.live.com",
       "User-Agent": this.resolveUserAgent(),
     });
-    rt.ws = ws;
+    sh.ws = ws;
 
     let resolveInit!: (msg: { sessionKey?: string; sliceUrl?: string }) => void;
     let rejectInit!: (err: Error) => void;
@@ -1337,13 +1435,26 @@ export class DirectAugLoopEngine {
       ws.addEventListener(
         "error",
         (ev) => {
-          const msg =
+          const base =
             ev.error instanceof Error && ev.error.message.trim()
               ? ev.error.message.trim()
               : typeof ev.message === "string" && ev.message.trim()
                 ? ev.message.trim()
                 : "WebSocket connection failed";
-          reject(new CopilotTransientError(`Direct AugLoop WS open failed: ${msg}`));
+          const rawCause =
+            ev.error instanceof Error ? (ev.error as { cause?: unknown }).cause : undefined;
+          const causeMsg =
+            rawCause instanceof Error
+              ? rawCause.message
+              : typeof rawCause === "string"
+                ? rawCause
+                : "";
+          const full = causeMsg && !base.includes(causeMsg) ? `${base} (${causeMsg})` : base;
+          reject(
+            /\b(401|403|404|410)\b|Unauthorized|Forbidden/i.test(full)
+              ? new SeedExpiredError(`Direct AugLoop WS auth/seed rejected: ${full}`)
+              : new CopilotTransientError(`Direct AugLoop WS open failed: ${full}`),
+          );
         },
         { once: true },
       );
@@ -1363,7 +1474,7 @@ export class DirectAugLoopEngine {
     openPromise.catch(() => {});
 
     ws.addEventListener("message", (ev) => {
-      if (rt.ws !== ws) return;
+      if (sh.ws !== ws) return;
       const raw =
         typeof ev.data === "string"
           ? ev.data
@@ -1455,7 +1566,7 @@ export class DirectAugLoopEngine {
 
       const body = msg.ops?.[0]?.items?.[0]?.body;
       if (!body?.queryId) return;
-      const pending = rt.pendingQueries.get(body.queryId);
+      const pending = sh.pendingQueries.get(body.queryId);
       if (!pending) return;
 
       const usedModel =
@@ -1502,7 +1613,7 @@ export class DirectAugLoopEngine {
         }
         const status = typeof body.responseStatus === "string" ? body.responseStatus : "";
         if (!assistantResp && status.startsWith("error")) {
-          rt.pendingQueries.delete(body.queryId);
+          sh.pendingQueries.delete(body.queryId);
           if (
             status === "error_missing_part_datas" ||
             status === "error_missing_presentation_version"
@@ -1522,7 +1633,7 @@ export class DirectAugLoopEngine {
           return;
         }
         if (assistantResp.length > 0 || status !== "partial") {
-          rt.pendingQueries.delete(body.queryId);
+          sh.pendingQueries.delete(body.queryId);
           pending.resolve({
             text: assistantResp || pending.accumulated,
             thought: pending.thoughts,
@@ -1535,7 +1646,7 @@ export class DirectAugLoopEngine {
       }
 
       if (body.responseStatus === "failed" || body.errorMessage || body.error?.message) {
-        rt.pendingQueries.delete(body.queryId);
+        sh.pendingQueries.delete(body.queryId);
         pending.reject(
           new CopilotTransientError(
             body.errorMessage ??
@@ -1547,17 +1658,17 @@ export class DirectAugLoopEngine {
     });
 
     ws.addEventListener("close", (ev) => {
-      if (rt.ws !== ws) return;
+      if (sh.ws !== ws) return;
       const err = new CopilotTransientError(
         `Direct AugLoop WebSocket closed (code=${ev.code ?? "?"}).`,
       );
       if (!initSettled) rejectInit(err);
       if (!tokenSettled) rejectToken(err);
-      this.closeLaneSocket(rt, err);
+      this.closeSharedSocket(err);
     });
 
     ws.addEventListener("error", (ev) => {
-      if (rt.ws !== ws) return;
+      if (sh.ws !== ws) return;
       const msg = ev.error instanceof Error ? ev.error.message : (ev.message ?? "socket error");
       const err = new CopilotTransientError(`Direct AugLoop WebSocket error: ${msg}`);
       if (!initSettled) rejectInit(err);
@@ -1565,7 +1676,7 @@ export class DirectAugLoopEngine {
     });
 
     try {
-      await withTimeout(openPromise, 30_000, "Timed out opening Direct AugLoop WebSocket.", signal);
+      await withTimeout(openPromise, 30_000, "Timed out opening Direct AugLoop WebSocket.");
 
       ws.send("~");
       const clientMetadata = {
@@ -1578,14 +1689,14 @@ export class DirectAugLoopEngine {
         ...seed.clientMetadata,
         flights: "",
       };
-      this.sendFrame(rt, {
+      this.sendFrame({
         protocolVersion: 2,
         clientMetadata,
         sessionKey: seed.sessionKey,
         origin: seed.origin,
         authToken: seed.anonymousToken,
-        messageId: this.nextMsgId(rt),
-        cv: this.nextCv(rt),
+        messageId: this.nextMsgId(),
+        cv: this.nextCv(),
         fileUrl: seed.fileUrl,
         createBlobStorageContainer: false,
         documentOpenType: 1,
@@ -1599,7 +1710,6 @@ export class DirectAugLoopEngine {
         initPromise,
         20_000,
         "Timed out waiting for AugLoop SessionInitResponse.",
-        signal,
       );
 
       if (initResp.sessionKey && initResp.sessionKey !== seed.sessionKey) {
@@ -1608,25 +1718,24 @@ export class DirectAugLoopEngine {
         );
       }
 
-      this.sendFrame(rt, {
+      this.sendFrame({
         authToken: augToken,
         version: 1,
         H_: {
           T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
           B_: ["AugLoop_Session_Protocol_Message"],
         },
-        cv: this.nextCv(rt),
-        messageId: this.nextMsgId(rt),
+        cv: this.nextCv(),
+        messageId: this.nextMsgId(),
       });
 
       await withTimeout(
         tokenPromise,
         20_000,
         "Timed out waiting for AugLoop TokenProvisionResponse.",
-        signal,
       );
 
-      this.sendFrame(rt, {
+      this.sendFrame({
         annotationType: "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
         token: "out",
         ignoreExistingAnnotations: false,
@@ -1637,14 +1746,14 @@ export class DirectAugLoopEngine {
           T_: "AugLoop_Session_Protocol_AnnotationActivationMessage",
           B_: ["AugLoop_Session_Protocol_Message"],
         },
-        cv: this.nextCv(rt),
-        messageId: this.nextMsgId(rt),
+        cv: this.nextCv(),
+        messageId: this.nextMsgId(),
       });
 
-      rt.wsReady = true;
-      rt.provisionedToken = augToken;
-      rt.keepaliveTimer = setInterval(() => {
-        if (rt.ws === ws && ws.readyState === 1) {
+      sh.wsReady = true;
+      sh.provisionedToken = augToken;
+      sh.keepaliveTimer = setInterval(() => {
+        if (sh.ws === ws && ws.readyState === 1) {
           try {
             ws.send("~");
           } catch {
@@ -1652,13 +1761,13 @@ export class DirectAugLoopEngine {
           }
         }
       }, WS_KEEPALIVE_MS);
-      rt.keepaliveTimer.unref();
+      sh.keepaliveTimer.unref();
 
       this.log(
-        `[copilot-web:direct] Lane ${rt.lane} attached to AugLoop WS in ${Date.now() - t0}ms (zero Chromium).`,
+        `[copilot-web:direct] Shared AugLoop WS attached in ${Date.now() - t0}ms (zero Chromium, multiplexed up to ${this.maxLaneCount} lanes).`,
       );
     } catch (err) {
-      this.closeLaneSocket(rt);
+      this.closeSharedSocket();
       throw err;
     }
   }
@@ -1708,7 +1817,7 @@ export class DirectAugLoopEngine {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let emittedDelta = false;
       try {
-        const seed = await this.ensureLaneSeed(rt, forceReseed, turn.signal);
+        const seed = await this.ensureSharedSeed(forceReseed, turn.signal);
         let augToken: string;
         try {
           augToken = await this.ensureAugToken(false);
@@ -1719,7 +1828,7 @@ export class DirectAugLoopEngine {
           }
           throw err;
         }
-        await this.ensureLaneConnected(rt, seed, augToken, turn.signal);
+        await this.ensureSharedConnected(seed, augToken, turn.signal);
 
         if (turn.newConversation || !rt.conversationId) {
           rt.conversationId = NodeCrypto.randomUUID();
@@ -1733,6 +1842,26 @@ export class DirectAugLoopEngine {
         const effort = normalizeEffort(turn.effort ?? process.env.COPILOT_WEB_EFFORT);
         const isChatMode = turn.allowEditing === false;
 
+        const stallTimeoutMs =
+          (effort === "max" || effort === "xhigh") && this.turnTimeoutMs >= 60_000
+            ? Math.max(this.turnTimeoutMs, 360_000)
+            : this.turnTimeoutMs;
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        const armStallTimeout = () => {
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+          timeoutTimer = setTimeout(() => {
+            const pending = this.shared.pendingQueries.get(queryId);
+            if (!pending) return;
+            this.shared.pendingQueries.delete(queryId);
+            pending.reject(
+              new CopilotTransientError(
+                `Direct AugLoop turn timed out after ${Math.round(stallTimeoutMs / 1_000)}s.`,
+              ),
+            );
+          }, stallTimeoutMs);
+          timeoutTimer.unref();
+        };
+
         const turnPromise = new Promise<{
           text: string;
           thought: string;
@@ -1740,14 +1869,18 @@ export class DirectAugLoopEngine {
           effort?: string;
           responseId?: string;
         }>((resolve, reject) => {
-          rt.pendingQueries.set(queryId, {
+          this.shared.pendingQueries.set(queryId, {
             accumulated: "",
             thoughts: "",
             onDelta: (delta) => {
               emittedDelta = true;
+              armStallTimeout();
               turn.onDelta?.(delta);
             },
-            onThought: turn.onThought,
+            onThought: (thought) => {
+              armStallTimeout();
+              turn.onThought?.(thought);
+            },
             resolve,
             reject,
           });
@@ -1755,12 +1888,12 @@ export class DirectAugLoopEngine {
         turnPromise.catch(() => {});
 
         const onAbort = () => {
-          const pending = rt.pendingQueries.get(queryId);
+          const pending = this.shared.pendingQueries.get(queryId);
           if (pending) {
-            rt.pendingQueries.delete(queryId);
+            this.shared.pendingQueries.delete(queryId);
             pending.reject(new CopilotTurnCancelledError());
           }
-          // Reset conversation after an aborted turn so follow-ups don't collide.
+          // Reset only this lane's conversation after an aborted turn; other lanes keep running.
           rt.conversationId = undefined;
           rt.previousResponseId = undefined;
           rt.history = [];
@@ -1772,8 +1905,8 @@ export class DirectAugLoopEngine {
         turn.signal?.addEventListener("abort", onAbort, { once: true });
 
         try {
-          this.sendFrame(rt, {
-            cv: this.nextCv(rt),
+          this.sendFrame({
+            cv: this.nextCv(),
             ops: [
               {
                 parentPath: ["Signal", "AugLoop_PptAgentExperimental_PptAgentExperimentalSignal"],
@@ -1824,7 +1957,7 @@ export class DirectAugLoopEngine {
                         B_: ["AugLoop_Core_TaskSignal", "AugLoop_Signals_Signal"],
                       },
                     },
-                    contextId: `C${++rt.seq}`,
+                    contextId: `C${++this.shared.seq}`,
                   },
                 ],
                 H_: {
@@ -1837,26 +1970,16 @@ export class DirectAugLoopEngine {
               T_: "AugLoop_Session_Protocol_SyncMessage",
               B_: ["AugLoop_Session_Protocol_Message"],
             },
-            messageId: this.nextMsgId(rt),
+            messageId: this.nextMsgId(),
           });
 
-          const timeoutTimer = setTimeout(() => {
-            const pending = rt.pendingQueries.get(queryId);
-            if (!pending) return;
-            rt.pendingQueries.delete(queryId);
-            pending.reject(
-              new CopilotTransientError(
-                `Direct AugLoop turn timed out after ${Math.round(this.turnTimeoutMs / 1_000)}s.`,
-              ),
-            );
-          }, this.turnTimeoutMs);
-          timeoutTimer.unref();
+          armStallTimeout();
 
           let result: Awaited<typeof turnPromise>;
           try {
             result = await turnPromise;
           } finally {
-            clearTimeout(timeoutTimer);
+            if (timeoutTimer) clearTimeout(timeoutTimer);
           }
 
           const finalText = result.text.trim();
@@ -1899,9 +2022,9 @@ export class DirectAugLoopEngine {
           !turn.signal?.aborted
         ) {
           this.log(
-            `[copilot-web:direct] Lane ${rt.lane} seed/token expired (${err.message}); re-seeding once...`,
+            `[copilot-web:direct] Shared seed/token expired on lane ${rt.lane} (${err.message}); re-seeding once...`,
           );
-          this.invalidateLaneSeed(rt);
+          this.invalidateSharedSeed();
           forceReseed = true;
           continue;
         }

@@ -1661,4 +1661,92 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
       }
     },
   );
+
+  NodeTest.it(
+    "aborts in-flight streaming /v1/messages immediately when client disconnects (no zombie lane lock) and caps heavy-effort refusal retries",
+    async () => {
+      turns.length = 0;
+      let abortedSeen = false;
+      let startedTurn!: () => void;
+      const turnStarted = new Promise<void>((r) => {
+        startedTurn = r;
+      });
+      let resolveAborted!: () => void;
+      const abortedDone = new Promise<void>((r) => {
+        resolveAborted = r;
+      });
+      onSend = async (opts) => {
+        startedTurn();
+        await new Promise<void>((_resolve, reject) => {
+          opts.signal?.addEventListener(
+            "abort",
+            () => {
+              abortedSeen = true;
+              resolveAborted();
+              reject(new CopilotTurnCancelledError());
+            },
+            { once: true },
+          );
+        });
+        return "unreachable";
+      };
+
+      const clientAc = new AbortController();
+      const pendingFetch = fetch(`${baseUrl}/v1/messages`, {
+        method: "POST",
+        signal: clientAc.signal,
+        headers: {
+          "x-api-key": "t",
+          "content-type": "application/json",
+          "x-claude-code-session-id": "abort-zombie-session",
+        },
+        body: JSON.stringify({
+          model: "claude-opus-5.5",
+          stream: true,
+          output_config: { effort: "max" },
+          system:
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+          messages: [{ role: "user", content: "long work" }],
+        }),
+      }).catch(() => {});
+
+      await turnStarted;
+      clientAc.abort();
+      await Promise.all([pendingFetch, abortedDone]);
+      NodeAssert.equal(abortedSeen, true, "client disconnect must abort the active turn");
+      NodeAssert.ok(
+        !turns[0]!.prompt.includes("running within the Claude Agent SDK"),
+        "Claude Agent SDK identity phrase must be sanitized",
+      );
+
+      // Verify effort=max caps refusal retries to 1 retry (2 total attempts, never 4).
+      turns.length = 0;
+      onSend = async () => "I can only help with this presentation in PowerPoint.";
+      try {
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "content-type": "application/json",
+            "x-claude-code-session-id": "max-refusal-cap",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            output_config: { effort: "max" },
+            tools: [{ name: "Bash", description: "run", input_schema: { type: "object" } }],
+            messages: [{ role: "user", content: "check repo" }],
+          }),
+        });
+        NodeAssert.equal(res.status, 200);
+        NodeAssert.equal(
+          turns.length,
+          2,
+          "effort=max should cap clean-slate retries at 1 (2 attempts)",
+        );
+      } finally {
+        onSend = undefined;
+      }
+    },
+  );
 });

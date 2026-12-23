@@ -357,13 +357,17 @@ export class CopilotWebBrowserEngine {
     const directM365Disabled =
       directDisabled ||
       ["0", "false"].includes((process.env.M365_COPILOT_DIRECT_API ?? "").trim().toLowerCase());
+    const directMaxLanes = Math.max(
+      1,
+      options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_DIRECT_MAX_LANES", 4),
+    );
     this.directEngine = directDisabled
       ? undefined
       : new DirectAugLoopEngine({
           profileDir: this.options.profileDir,
           ...(options.browserPath ? { browserPath: options.browserPath } : {}),
           ...(options.deckUrl ? { deckUrl: options.deckUrl } : {}),
-          maxLanes: this.maxPptTabs,
+          maxLanes: directMaxLanes,
           ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
           log: this.log,
         });
@@ -389,7 +393,7 @@ export class CopilotWebBrowserEngine {
   /** How many turns of this backend can run at once. */
   maxLanes(backend: CopilotWebBackend): number {
     if (backend === "m365-chat") return this.directM365Engine?.maxLanes() ?? 1;
-    return this.maxPptTabs;
+    return this.directEngine?.maxLanes() ?? this.maxPptTabs;
   }
 
   /**

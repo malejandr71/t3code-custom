@@ -292,7 +292,11 @@ function sanitizePowerPointSystemText(text: string): string {
   if (!text.trim()) return text;
   return text
     .replace(
-      /You are Claude Code,\s*Anthropic's official CLI for Claude\.?/gi,
+      /You are Claude Code,\s*Anthropic's official CLI for Claude(?:,\s*running within the Claude Agent SDK)?\.?/gi,
+      "Follow these software engineering workflow guidelines:",
+    )
+    .replace(
+      /You are a Claude agent,\s*built on Anthropic's Claude Agent SDK\.?/gi,
       "Follow these software engineering workflow guidelines:",
     )
     .replace(
@@ -1380,6 +1384,8 @@ export async function startCopilotApiBridge(
     thought: string;
     unrecoveredRefusal: boolean;
   }> => {
+    const isHeavyEffort = params.effort === "max" || params.effort === "xhigh";
+    const maxRepairs = isHeavyEffort ? 1 : 3;
     let promptText = params.prompt;
     let newConversation = params.newConversation;
     let allowEditing = params.allowEditing;
@@ -1426,8 +1432,8 @@ export async function startCopilotApiBridge(
             const prose =
               params.tools.length > 0 ? extractStreamableProse(accumulated) : accumulated;
             // When tools are present and retries remain, hold prose until the turn finishes
-            // so late refusals (>320 chars) and attempt 3 cannot leak before retry logic runs.
-            if (params.tools.length > 0 && repairs < 3 && !streamedProse) {
+            // so late refusals (>320 chars) cannot leak before retry logic runs.
+            if (params.tools.length > 0 && repairs < maxRepairs && !streamedProse) {
               return;
             }
             if (prose.startsWith(streamedProse) && prose.length > streamedProse.length) {
@@ -1451,6 +1457,20 @@ export async function startCopilotApiBridge(
         ) {
           transientRetries += 1;
           log(`[copilot-bridge] transient error, retry ${transientRetries}: ${String(err)}`);
+          // Brief backoff before reconnecting so transient network/WS drops settle cleanly.
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, transientRetries * 1_000);
+            t.unref();
+            params.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          if (params.signal.aborted) throw new CopilotTurnCancelledError();
           // Recover only this request's tab: other tabs may be mid-turn for other threads.
           const backend = params.model.backend ?? "powerpoint";
           if (transientRetries === 1) {
@@ -1534,14 +1554,15 @@ export async function startCopilotApiBridge(
         parsed.toolCalls.length === 0 &&
         params.tools.length > 0 &&
         isCopilotToolAvoidance(parsed.visibleText, freshUserTurn);
-      if ((needsRepair || refused) && repairs < 3 && !streamedProse) {
+      if ((needsRepair || refused) && repairs < maxRepairs && !streamedProse) {
         repairs += 1;
+        const preview = parsed.visibleText.replace(/\s+/g, " ").trim().slice(0, 140);
         log(
           `[copilot-bridge] ${needsRepair ? "malformed tool call" : "inability refusal"} on ${params.model.id}; ${
             !needsRepair && !isM365 && params.buildCleanSlatePrompt
-              ? `starting clean-slate retry ${repairs}`
-              : `sending clarification retry ${repairs}`
-          }`,
+              ? `starting clean-slate retry ${repairs}/${maxRepairs}`
+              : `sending clarification retry ${repairs}/${maxRepairs}`
+          }${preview ? ` (preview: ${JSON.stringify(preview)})` : ""}`,
         );
         if (needsRepair) {
           promptText =
@@ -1555,17 +1576,18 @@ export async function startCopilotApiBridge(
         } else if (params.buildCleanSlatePrompt) {
           // Never argue with a refusal inside the same PowerPoint chat (Claude doubles down once
           // a refusal is in context). Start a fresh chat with progressively cleaner context.
-          const mode: "full" | "compact" | "minimal" = startedFresh
-            ? repairs === 1
-              ? "compact"
-              : "minimal"
-            : repairs === 1
-              ? "full"
-              : repairs === 2
-                ? "compact"
-                : "minimal";
+          const mode: "full" | "compact" | "minimal" =
+            repairs === maxRepairs
+              ? "minimal"
+              : startedFresh
+                ? repairs === 1
+                  ? "compact"
+                  : "minimal"
+                : repairs === 1
+                  ? "full"
+                  : "compact";
           promptText = params.buildCleanSlatePrompt(mode);
-          if (repairs === 3) {
+          if (repairs === maxRepairs) {
             promptText +=
               "\n\nContinue the requested task directly by emitting the next ```t3_tool_call JSON block.";
           }
@@ -1590,7 +1612,7 @@ export async function startCopilotApiBridge(
     req: NodeHttp.IncomingMessage,
     res: NodeHttp.ServerResponse,
     body: JsonObject,
-    lease: LaneLease,
+    acquireLease: (signal: AbortSignal) => Promise<LaneLease>,
   ) => {
     const stream = body.stream !== false;
     const requestedModel = str(body.model) || DEFAULT_COPILOT_WEB_MODEL_ID;
@@ -1603,42 +1625,17 @@ export async function startCopilotApiBridge(
 
     const backendKey = targetModel.backend ?? "powerpoint";
     const sessionHeader = responsesSessionKey(req, body, backendKey);
-    // Continue with a delta only while this thread's lane still holds its conversation.
-    const prev = lease.continued ? store.get(sessionHeader) : undefined;
-    const deltaStart =
-      prev && prev.model === targetModel.id ? alignedDeltaStart(input, prev.keys) : undefined;
-
-    const built = buildResponsesPrompt({
-      items: input,
-      deltaStart,
-      tools,
-      allowEditing,
-      ...(targetModel.backend ? { backend: targetModel.backend } : {}),
-      topInstructions: str(body.instructions),
-    });
-    const turnContext = {
-      images: collectTurnImages(
-        deltaStart !== undefined ? input.slice(deltaStart) : currentTurnItems(input),
-      ),
-      freshUserTurn: endsWithFreshUserMessage(input),
-      harnessName: "Codex",
-    };
-    saveTurnDebug(options.profileDir, backendKey, {
-      model: targetModel.id,
-      freshUserTurn: turnContext.freshUserTurn,
-      deltaStart,
-      tools,
-      prompt: built.text,
-    });
 
     const responseId = newId("resp");
     const createdAt = Math.floor(Date.now() / 1000);
     const ac = new AbortController();
-    req.on("close", () => {
+    res.once("close", () => {
       if (!res.writableEnded) ac.abort();
     });
+    if (res.destroyed || res.closed) ac.abort();
 
     let sseWrite: ((type: string, payload: JsonObject) => void) | undefined;
+    let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
     if (stream) {
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
@@ -1646,7 +1643,7 @@ export async function startCopilotApiBridge(
         connection: "keep-alive",
       });
       sseWrite = (type, payload) => {
-        if (!res.writableEnded) {
+        if (!res.writableEnded && !res.destroyed) {
           res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
         }
       };
@@ -1660,6 +1657,10 @@ export async function startCopilotApiBridge(
           output: [],
         },
       });
+      keepaliveTimer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) res.write(": keepalive\n\n");
+      }, 10_000);
+      keepaliveTimer.unref();
     }
 
     let outputIndex = 0;
@@ -1690,7 +1691,37 @@ export async function startCopilotApiBridge(
       });
     };
 
+    let lease: LaneLease | undefined;
     try {
+      lease = await acquireLease(ac.signal);
+      // Continue with a delta only while this thread's lane still holds its conversation.
+      const prev = lease.continued ? store.get(sessionHeader) : undefined;
+      const deltaStart =
+        prev && prev.model === targetModel.id ? alignedDeltaStart(input, prev.keys) : undefined;
+
+      const built = buildResponsesPrompt({
+        items: input,
+        deltaStart,
+        tools,
+        allowEditing,
+        ...(targetModel.backend ? { backend: targetModel.backend } : {}),
+        topInstructions: str(body.instructions),
+      });
+      const turnContext = {
+        images: collectTurnImages(
+          deltaStart !== undefined ? input.slice(deltaStart) : currentTurnItems(input),
+        ),
+        freshUserTurn: endsWithFreshUserMessage(input),
+        harnessName: "Codex",
+      };
+      saveTurnDebug(options.profileDir, backendKey, {
+        model: targetModel.id,
+        freshUserTurn: turnContext.freshUserTurn,
+        deltaStart,
+        tools,
+        prompt: built.text,
+      });
+
       const { rawText, parsed, unrecoveredRefusal } = await executeWithRetries({
         lane: lease.lane,
         prompt: built.text,
@@ -1843,6 +1874,9 @@ export async function startCopilotApiBridge(
           error: { code: failure.code, message: failure.message },
         });
       }
+    } finally {
+      if (keepaliveTimer) clearInterval(keepaliveTimer);
+      lease?.release();
     }
   };
 
@@ -1850,7 +1884,7 @@ export async function startCopilotApiBridge(
     req: NodeHttp.IncomingMessage,
     res: NodeHttp.ServerResponse,
     body: JsonObject,
-    lease: LaneLease,
+    acquireLease: (signal: AbortSignal) => Promise<LaneLease>,
   ) => {
     const stream = Boolean(body.stream);
     const requestedModel = str(body.model) || DEFAULT_COPILOT_WEB_MODEL_ID;
@@ -1864,39 +1898,11 @@ export async function startCopilotApiBridge(
 
     const backendKey = targetModel.backend ?? "powerpoint";
     const sessionKey = messagesSessionKey(req, body, backendKey);
-    const prev = sessionKey && lease.continued ? store.get(sessionKey) : undefined;
-    const deltaStart =
-      prev && prev.model === targetModel.id
-        ? alignedMessagesDeltaStart(messages, prev.keys)
-        : undefined;
-    const prevToolNames = prev?.toolNames ? new Set(prev.toolNames) : undefined;
-    const addedTools =
-      deltaStart !== undefined && prevToolNames
-        ? tools.filter((t) => !prevToolNames.has(t.callName))
-        : [];
-
-    const built = buildMessagesPrompt({
-      systemText,
-      messages,
-      tools,
-      harnessName: "Claude Code",
-      allowEditing,
-      ...(targetModel.backend ? { backend: targetModel.backend } : {}),
-      ...(deltaStart !== undefined ? { deltaStart } : {}),
-      ...(addedTools.length > 0 ? { addedTools } : {}),
-    });
     const turnContext = {
       images: collectTurnImages(trailingNonAssistant(messages)),
       freshUserTurn: endsWithFreshUserMessage(messages),
       harnessName: "Claude Code",
     };
-    saveTurnDebug(options.profileDir, backendKey, {
-      model: targetModel.id,
-      freshUserTurn: turnContext.freshUserTurn,
-      deltaStart,
-      tools,
-      prompt: built.text,
-    });
     const buildCleanSlatePrompt = (mode: "full" | "compact" | "minimal") =>
       buildMessagesPrompt({
         systemText,
@@ -1924,11 +1930,43 @@ export async function startCopilotApiBridge(
 
     const msgId = newId("msg");
     const ac = new AbortController();
-    req.on("close", () => {
+    res.once("close", () => {
       if (!res.writableEnded) ac.abort();
     });
+    if (res.destroyed || res.closed) ac.abort();
 
-    const inputTokens = estimateTokens(built.text.length);
+    const buildForLease = (lease: LaneLease) => {
+      const prev = sessionKey && lease.continued ? store.get(sessionKey) : undefined;
+      const deltaStart =
+        prev && prev.model === targetModel.id
+          ? alignedMessagesDeltaStart(messages, prev.keys)
+          : undefined;
+      const prevToolNames = prev?.toolNames ? new Set(prev.toolNames) : undefined;
+      const addedTools =
+        deltaStart !== undefined && prevToolNames
+          ? tools.filter((t) => !prevToolNames.has(t.callName))
+          : [];
+      const built = buildMessagesPrompt({
+        systemText,
+        messages,
+        tools,
+        harnessName: "Claude Code",
+        allowEditing,
+        ...(targetModel.backend ? { backend: targetModel.backend } : {}),
+        ...(deltaStart !== undefined ? { deltaStart } : {}),
+        ...(addedTools.length > 0 ? { addedTools } : {}),
+      });
+      saveTurnDebug(options.profileDir, backendKey, {
+        model: targetModel.id,
+        freshUserTurn: turnContext.freshUserTurn,
+        deltaStart,
+        tools,
+        prompt: built.text,
+      });
+      return built;
+    };
+
+    const approxInputTokens = estimateTokens(systemText.length + JSON.stringify(messages).length);
 
     if (stream) {
       res.writeHead(200, {
@@ -1937,7 +1975,7 @@ export async function startCopilotApiBridge(
         connection: "keep-alive",
       });
       const writeEvent = (event: string, data: JsonObject) => {
-        if (!res.writableEnded) {
+        if (!res.writableEnded && !res.destroyed) {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         }
       };
@@ -1952,9 +1990,15 @@ export async function startCopilotApiBridge(
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: inputTokens, output_tokens: 1 },
+          usage: { input_tokens: approxInputTokens, output_tokens: 1 },
         },
       });
+      // Standard Anthropic SSE ping every 10s prevents Claude Code's 5-minute stream idle timeout
+      // during lane waits, one-time AugLoop seeding, or deep Opus 5.5 xhigh/max thinking.
+      const pingTimer = setInterval(() => {
+        writeEvent("ping", { type: "ping" });
+      }, 10_000);
+      pingTimer.unref();
 
       let blockIndex = 0;
       let textBlockOpen = false;
@@ -1970,7 +2014,10 @@ export async function startCopilotApiBridge(
         });
       };
 
+      let lease: LaneLease | undefined;
       try {
+        lease = await acquireLease(ac.signal);
+        const built = buildForLease(lease);
         const { rawText, parsed, unrecoveredRefusal } = await executeWithRetries({
           lane: lease.lane,
           prompt: built.text,
@@ -2058,12 +2105,19 @@ export async function startCopilotApiBridge(
           error: { type: failure.code, message: failure.message },
         });
         res.end();
+      } finally {
+        clearInterval(pingTimer);
+        lease?.release();
       }
       return;
     }
 
     // Non-streaming Anthropic response
+    let lease: LaneLease | undefined;
     try {
+      lease = await acquireLease(ac.signal);
+      const built = buildForLease(lease);
+      const inputTokens = estimateTokens(built.text.length);
       const { rawText, parsed, unrecoveredRefusal } = await executeWithRetries({
         lane: lease.lane,
         prompt: built.text,
@@ -2116,6 +2170,8 @@ export async function startCopilotApiBridge(
         type: "error",
         error: { type: failure.code, message: failure.message },
       });
+    } finally {
+      lease?.release();
     }
   };
 
@@ -2123,7 +2179,7 @@ export async function startCopilotApiBridge(
     req: NodeHttp.IncomingMessage,
     res: NodeHttp.ServerResponse,
     body: JsonObject,
-    lease: LaneLease,
+    acquireLease: (signal: AbortSignal) => Promise<LaneLease>,
   ) => {
     const stream = Boolean(body.stream);
     const requestedModel = str(body.model) || DEFAULT_COPILOT_WEB_MODEL_ID;
@@ -2169,9 +2225,10 @@ export async function startCopilotApiBridge(
     const completionId = newId("chatcmpl");
     const created = Math.floor(Date.now() / 1000);
     const ac = new AbortController();
-    req.on("close", () => {
+    res.once("close", () => {
       if (!res.writableEnded) ac.abort();
     });
+    if (res.destroyed || res.closed) ac.abort();
 
     if (stream) {
       res.writeHead(200, {
@@ -2180,7 +2237,7 @@ export async function startCopilotApiBridge(
         connection: "keep-alive",
       });
       const sendChunk = (delta: JsonObject, finishReason: string | null = null) => {
-        if (res.writableEnded) return;
+        if (res.writableEnded || res.destroyed) return;
         res.write(
           `data: ${JSON.stringify({
             id: completionId,
@@ -2193,9 +2250,15 @@ export async function startCopilotApiBridge(
       };
 
       sendChunk({ role: "assistant" });
+      const keepaliveTimer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) res.write(": keepalive\n\n");
+      }, 10_000);
+      keepaliveTimer.unref();
       let streamedText = "";
 
+      let lease: LaneLease | undefined;
       try {
+        lease = await acquireLease(ac.signal);
         const { rawText, parsed } = await executeWithRetries({
           lane: lease.lane,
           prompt: built.text,
@@ -2242,20 +2305,29 @@ export async function startCopilotApiBridge(
         } else {
           sendChunk({}, "stop");
         }
-        res.write("data: [DONE]\n\n");
-        res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
       } catch (err) {
         const failure = classifyError(err);
-        res.write(
-          `data: ${JSON.stringify({ error: { code: failure.code, message: failure.message } })}\n\n`,
-        );
-        res.write("data: [DONE]\n\n");
-        res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(
+            `data: ${JSON.stringify({ error: { code: failure.code, message: failure.message } })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      } finally {
+        clearInterval(keepaliveTimer);
+        lease?.release();
       }
       return;
     }
 
+    let lease: LaneLease | undefined;
     try {
+      lease = await acquireLease(ac.signal);
       const { rawText, parsed } = await executeWithRetries({
         lane: lease.lane,
         prompt: built.text,
@@ -2311,6 +2383,8 @@ export async function startCopilotApiBridge(
       sendJson(res, failure.status, {
         error: { code: failure.code, message: failure.message },
       });
+    } finally {
+      lease?.release();
     }
   };
 
@@ -2425,21 +2499,14 @@ export async function startCopilotApiBridge(
     }
     const backendKey = targetModel.backend ?? "powerpoint";
     const laneKey = requestLaneKey(req, body, path, backendKey);
-    const waitAbort = new AbortController();
-    res.once("close", () => {
-      if (!res.writableEnded) waitAbort.abort();
-    });
 
     activeRequests += 1;
-    let lease: LaneLease | undefined;
     try {
-      lease = await laneManager.acquire(backendKey, laneKey, waitAbort.signal);
-      await handler(req, res, body, lease);
+      await handler(req, res, body, (signal) => laneManager.acquire(backendKey, laneKey, signal));
     } catch (err) {
-      // Only reachable when the client left while waiting for a lane.
+      // Only reachable when the client left before the handler caught cancellation.
       if (!(err instanceof CopilotTurnCancelledError)) throw err;
     } finally {
-      lease?.release();
       activeRequests -= 1;
       lastActivity = Date.now();
     }

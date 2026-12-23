@@ -567,4 +567,119 @@ NodeTest.describe("DirectAugLoopEngine", () => {
       NodeFS.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  NodeTest.it(
+    "multiplexes 3 parallel lanes over ONE shared AugLoop WS & seed with isolated conversations and non-disruptive aborts",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-mux-test-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          augToken: "aug-mux",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        const sockets: MockAugLoopSocket[] = [];
+        const activeQueries = new Map<
+          string,
+          { sock: MockAugLoopSocket; prompt: string; convId: string }
+        >();
+        const acLane2 = new AbortController();
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          maxLanes: 4,
+          log: () => {},
+          seedLaneFn: async () => {
+            throw new Error("Additional lanes must share lane 0 seed and never launch Chromium");
+          },
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sockets.push(sock);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                const qid = String(body.queryId);
+                const prompt = String(body.query);
+                const convId = String(
+                  (body.conversation as { conversationId: string }).conversationId,
+                );
+                activeQueries.set(qid, { sock: s, prompt, convId });
+                // Wait until all 3 lanes have dispatched concurrently on the single WS.
+                if (activeQueries.size === 3) {
+                  acLane2.abort();
+                  for (const [id, info] of activeQueries.entries()) {
+                    if (info.prompt === "L2") continue;
+                    info.sock.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: id,
+                                responseStatus: "complete",
+                                finalResponse: {
+                                  assistantResponse: `DONE:${info.prompt}`,
+                                  agentTelemetry: { agentModelTypeUsed: "Opus55Med" },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }
+                }
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          const opus = resolveCopilotWebModel("claude-opus-5.5");
+          const [r0, r1, r2Err] = await Promise.all([
+            engine.sendTurn({ prompt: "L0", model: opus, lane: 0, newConversation: true }),
+            engine.sendTurn({ prompt: "L1", model: opus, lane: 1, newConversation: true }),
+            engine
+              .sendTurn({
+                prompt: "L2",
+                model: opus,
+                lane: 2,
+                newConversation: true,
+                signal: acLane2.signal,
+              })
+              .then(
+                () => undefined,
+                (err) => err,
+              ),
+          ]);
+          NodeAssert.equal(sockets.length, 1, "all 3 lanes must multiplex over 1 shared WS");
+          NodeAssert.equal(r0.text, "DONE:L0");
+          NodeAssert.equal(r1.text, "DONE:L1");
+          NodeAssert.ok(
+            r2Err instanceof CopilotTurnCancelledError,
+            "aborting lane 2 must cancel lane 2 without hurting lanes 0 or 1",
+          );
+          const convIds = new Set([...activeQueries.values()].map((v) => v.convId));
+          NodeAssert.equal(convIds.size, 3, "each lane must have an isolated conversationId");
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });
