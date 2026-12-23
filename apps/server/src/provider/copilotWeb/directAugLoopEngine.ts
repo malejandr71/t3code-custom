@@ -37,7 +37,8 @@ const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
 const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
 const WS_KEEPALIVE_MS = 25_000;
-const TURN_TIMEOUT_MS = 240_000;
+const TURN_TIMEOUT_MS = 120_000;
+const SEED_DEADLINE_MS = 95_000;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CHARS = 120_000;
 
@@ -482,7 +483,9 @@ export class DirectAugLoopEngine {
     connectInFlight: undefined,
   };
   private refreshInFlight: Promise<string> | undefined;
-  private seedInFlight: Promise<void> = Promise.resolve();
+  private activeSeedPromise: Promise<DirectAugLoopLaneSeed> | undefined;
+  private activeSeedAbort: AbortController | undefined;
+  private activeSeedWaiters = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private activeTurns = 0;
 
@@ -714,6 +717,7 @@ export class DirectAugLoopEngine {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;
     }
+    this.activeSeedAbort?.abort();
     this.closeSharedSocket();
     for (const rt of this.lanes.values()) {
       rt.conversationId = undefined;
@@ -786,46 +790,63 @@ export class DirectAugLoopEngine {
     forceReseed: boolean,
     signal?: AbortSignal,
   ): Promise<DirectAugLoopLaneSeed> {
+    if (signal?.aborted) throw new CopilotTurnCancelledError();
     const existing = this.getValidSharedSeed();
     if (!forceReseed && existing) {
       return existing;
     }
 
-    // Serialize seeding so concurrent lanes never launch Chromium simultaneously.
-    let seeded!: DirectAugLoopLaneSeed;
-    const prev = this.seedInFlight;
-    let releaseSeed!: () => void;
-    this.seedInFlight = new Promise<void>((r) => {
-      releaseSeed = r;
-    });
-    await prev;
-    try {
-      // Re-check after waiting on the mutex (unless forced).
-      const recheck = this.getValidSharedSeed();
-      if (!forceReseed && recheck) {
-        return recheck;
-      }
-      const res = this.seedLaneFn
-        ? await this.seedLaneFn(0, signal)
-        : await this.seedLaneViaPlaywright(0, signal);
-      this.persistState({
-        lanes: { "0": res.laneSeed },
-        ...(res.augToken ? { augToken: res.augToken } : {}),
-        ...(res.augTokenExpiresAt ? { augTokenExpiresAt: res.augTokenExpiresAt } : {}),
-        ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
-        ...(res.refreshTokenExpiresAt ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt } : {}),
-      });
-      for (const laneRt of this.lanes.values()) {
-        laneRt.conversationId = undefined;
-        laneRt.previousResponseId = undefined;
-        laneRt.history = [];
-        laneRt.epoch = this.epochCounter += 1;
-      }
-      seeded = res.laneSeed;
-    } finally {
-      releaseSeed();
+    // Single-flight seeding: all concurrent callers share ONE bootstrap attempt (so a transient
+    // failure never triggers a serial storm of Chromium launches), and each caller aborts cleanly.
+    if (!this.activeSeedPromise) {
+      const seedAc = new AbortController();
+      this.activeSeedAbort = seedAc;
+      const seedPromise = (async () => {
+        const recheck = this.getValidSharedSeed();
+        if (!forceReseed && recheck) {
+          return recheck;
+        }
+        const res = this.seedLaneFn
+          ? await this.seedLaneFn(0, seedAc.signal)
+          : await this.seedLaneViaPlaywright(0, seedAc.signal);
+        this.persistState({
+          lanes: { "0": res.laneSeed },
+          ...(res.augToken ? { augToken: res.augToken } : {}),
+          ...(res.augTokenExpiresAt ? { augTokenExpiresAt: res.augTokenExpiresAt } : {}),
+          ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+          ...(res.refreshTokenExpiresAt
+            ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt }
+            : {}),
+        });
+        for (const laneRt of this.lanes.values()) {
+          laneRt.conversationId = undefined;
+          laneRt.previousResponseId = undefined;
+          laneRt.history = [];
+          laneRt.epoch = this.epochCounter += 1;
+        }
+        return res.laneSeed;
+      })();
+      this.activeSeedPromise = seedPromise;
+      const clearSeed = () => {
+        if (this.activeSeedPromise === seedPromise) {
+          this.activeSeedPromise = undefined;
+          this.activeSeedAbort = undefined;
+        }
+      };
+      void seedPromise.then(clearSeed, clearSeed);
     }
-    return seeded;
+
+    const sharedPromise = this.activeSeedPromise;
+    const sharedAbort = this.activeSeedAbort;
+    this.activeSeedWaiters += 1;
+    try {
+      return await this.raceWithAbort(sharedPromise, signal);
+    } finally {
+      this.activeSeedWaiters = Math.max(0, this.activeSeedWaiters - 1);
+      if (this.activeSeedWaiters === 0 && this.activeSeedAbort === sharedAbort) {
+        sharedAbort?.abort();
+      }
+    }
   }
 
   /**
@@ -1026,8 +1047,9 @@ export class DirectAugLoopEngine {
 
       attachListeners(page);
       let activePage = page;
+      const deadline = Date.now() + SEED_DEADLINE_MS;
       const deckUrl = this.resolveDeckUrl();
-      await activePage.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      await activePage.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 40_000 });
 
       // Wait briefly if a silent cookie-based SSO bounce through login.microsoftonline.com is running.
       for (let ssoWait = 0; ssoWait < 25 && isMicrosoftAuthHost(activePage.url()); ssoWait += 1) {
@@ -1082,7 +1104,7 @@ export class DirectAugLoopEngine {
       // Wait for WacFrame_PowerPoint_0 and enabled "Chat with Copilot" button.
       let wacFrame: ReturnType<typeof activePage.frames>[number] | undefined;
       let authHostTicks = 0;
-      for (let i = 0; i < 90; i += 1) {
+      for (let i = 0; i < 45 && Date.now() < deadline; i += 1) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
         if (isMicrosoftAuthHost(activePage.url())) {
           authHostTicks += 1;
@@ -1120,7 +1142,9 @@ export class DirectAugLoopEngine {
       // Click "Chat with Copilot" and focus the composer to trigger UploadRichContent & AugLoop init.
       for (
         let attempt = 1;
-        attempt <= 4 && (partData.length === 0 || !sessionInit?.sessionKey);
+        attempt <= 3 &&
+        Date.now() < deadline &&
+        (partData.length === 0 || !sessionInit?.sessionKey);
         attempt += 1
       ) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
@@ -1131,7 +1155,7 @@ export class DirectAugLoopEngine {
           .catch(() => {});
         for (
           let tick = 0;
-          tick < 10 && (partData.length === 0 || !sessionInit?.sessionKey);
+          tick < 8 && Date.now() < deadline && (partData.length === 0 || !sessionInit?.sessionKey);
           tick += 1
         ) {
           await sleep(1_000, signal);
@@ -1844,7 +1868,7 @@ export class DirectAugLoopEngine {
 
         const stallTimeoutMs =
           (effort === "max" || effort === "xhigh") && this.turnTimeoutMs >= 60_000
-            ? Math.max(this.turnTimeoutMs, 360_000)
+            ? Math.max(this.turnTimeoutMs, 210_000)
             : this.turnTimeoutMs;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         const armStallTimeout = () => {

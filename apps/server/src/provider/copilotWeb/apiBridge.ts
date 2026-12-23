@@ -1254,6 +1254,7 @@ export async function startCopilotApiBridge(
   }> => {
     const isHeavyEffort = params.effort === "max" || params.effort === "xhigh";
     const maxRepairs = isHeavyEffort ? 1 : 3;
+    const turnStartedAt = Date.now();
     let promptText = params.prompt;
     let newConversation = params.newConversation;
     let repairs = 0;
@@ -1297,9 +1298,14 @@ export async function startCopilotApiBridge(
             if (!params.onDelta) return;
             const prose =
               params.tools.length > 0 ? extractStreamableProse(accumulated) : accumulated;
-            // When tools are present and retries remain, hold prose until the turn finishes
-            // so late refusals (>320 chars) cannot leak before retry logic runs.
-            if (params.tools.length > 0 && repairs < maxRepairs && !streamedProse) {
+            // Hold prose on M365 while refusal retries remain so a refusal doesn't stream before
+            // the clarification retry runs. PowerPoint returns in one turn, so stream prose live.
+            if (
+              params.model.backend === "m365-chat" &&
+              params.tools.length > 0 &&
+              repairs < maxRepairs &&
+              !streamedProse
+            ) {
               return;
             }
             if (prose.startsWith(streamedProse) && prose.length > streamedProse.length) {
@@ -1313,12 +1319,21 @@ export async function startCopilotApiBridge(
         if (res.thought && !thoughtAcc) thoughtAcc = res.thought;
       } catch (err) {
         if (err instanceof CopilotTurnCancelledError || params.signal.aborted) throw err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // Never compound multi-minute bootstrap or hard turn timeouts into 3x bridge retries.
+        const isSlowFailure =
+          /AugLoop session bootstrap|editor frame did not load|Direct AugLoop turn timed out|ERR_CONNECTION_/i.test(
+            errMsg,
+          );
+        const maxTransientRetries = /Direct AugLoop/i.test(errMsg) ? 1 : 2;
         if (
+          !isSlowFailure &&
+          Date.now() - turnStartedAt < 75_000 &&
           (err instanceof CopilotTransientError ||
             /empty response|timed out|timeout|closed|frame|intercepts pointer events|locator\./i.test(
-              err instanceof Error ? err.message : String(err),
+              errMsg,
             )) &&
-          transientRetries < 2 &&
+          transientRetries < maxTransientRetries &&
           !streamedProse
         ) {
           transientRetries += 1;

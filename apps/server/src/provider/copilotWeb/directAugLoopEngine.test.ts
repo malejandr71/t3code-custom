@@ -7,6 +7,7 @@ import * as NodeTest from "node:test";
 
 import {
   CopilotRefusedError,
+  CopilotTransientError,
   CopilotTurnCancelledError,
   readCopilotSessionState,
 } from "./browserEngine.ts";
@@ -719,6 +720,58 @@ NodeTest.describe("DirectAugLoopEngine", () => {
           );
           const convIds = new Set([...activeQueries.values()].map((v) => v.convId));
           NodeAssert.equal(convIds.size, 3, "each lane must have an isolated conversationId");
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "shares a single in-flight seed attempt across concurrent lanes (no serial Chromium storm on failure) and honors per-waiter abort",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-seed-sf-test-"));
+      try {
+        let seedCalls = 0;
+        let rejectSeed!: (err: Error) => void;
+        const seedGate = new Promise<never>((_resolve, reject) => {
+          rejectSeed = reject;
+        });
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          maxLanes: 4,
+          log: () => {},
+          seedLaneFn: async () => {
+            seedCalls += 1;
+            return await seedGate;
+          },
+        });
+        const opus = resolveCopilotWebModel("claude-opus-5.5");
+        const ac2 = new AbortController();
+        try {
+          const p0 = engine.sendTurn({ prompt: "A", model: opus, lane: 0 });
+          const p1 = engine.sendTurn({ prompt: "B", model: opus, lane: 1 });
+          const p2 = engine.sendTurn({ prompt: "C", model: opus, lane: 2, signal: ac2.signal });
+
+          // Abort waiter 2 while seeding is still running: it cancels immediately without killing
+          // the shared attempt for lanes 0 and 1.
+          ac2.abort();
+          await NodeAssert.rejects(p2, CopilotTurnCancelledError);
+          NodeAssert.equal(seedCalls, 1);
+
+          // Fail the shared seed once: lanes 0 and 1 both receive the error without launching a 2nd seed.
+          rejectSeed(
+            new CopilotTransientError(
+              "PowerPoint editor frame did not load during AugLoop session bootstrap.",
+            ),
+          );
+          await Promise.all([
+            NodeAssert.rejects(p0, /editor frame did not load/),
+            NodeAssert.rejects(p1, /editor frame did not load/),
+          ]);
+          NodeAssert.equal(seedCalls, 1, "concurrent lanes must share ONE seed attempt");
         } finally {
           await engine.close();
         }

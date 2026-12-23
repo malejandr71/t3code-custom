@@ -809,9 +809,17 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
+      const streamedDeltas = [...sse.matchAll(/^data: (.+)$/gm)]
+        .map(
+          (m) => JSON.parse(m[1]!) as { type?: string; delta?: { type?: string; text?: string } },
+        )
+        .filter((ev) => ev.type === "content_block_delta" && ev.delta?.type === "text_delta")
+        .map((ev) => ev.delta?.text ?? "");
+      const streamedText = streamedDeltas.join("");
       NodeAssert.equal(recordedTurns.length, 1);
-      NodeAssert.ok(sse.includes("Chat only"));
-      NodeAssert.ok(sse.includes("ردّي هنا هيفضل"));
+      NodeAssert.ok(streamedDeltas.length > 1, "PowerPoint prose should stream incrementally");
+      NodeAssert.ok(streamedText.includes("Chat only"));
+      NodeAssert.ok(streamedText.includes("ردّي هنا هيفضل"));
       NodeAssert.ok(sse.includes("event: message_stop"));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
     } finally {
@@ -1706,6 +1714,37 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           body.content[0]?.text,
           "I can only help with this presentation in PowerPoint.",
         );
+      } finally {
+        onSend = undefined;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "fails fast without 3x bridge retries on slow bootstrap or turn-timeout errors",
+    async () => {
+      turns.length = 0;
+      onSend = async () => {
+        throw new CopilotTransientError(
+          "PowerPoint editor frame did not load during AugLoop session bootstrap.",
+        );
+      };
+      try {
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "content-type": "application/json",
+            "x-claude-code-session-id": "fast-fail-bootstrap",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "hello" }],
+          }),
+        });
+        NodeAssert.equal(res.status, 503);
+        NodeAssert.equal(turns.length, 1, "bootstrap failure must not multiply into 3x retries");
       } finally {
         onSend = undefined;
       }
