@@ -5,7 +5,7 @@ import * as NodeHttps from "node:https";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
-import { Agent as UndiciAgent, WebSocket as UndiciWebSocket } from "undici";
+import { Agent as UndiciAgent, WebSocket as UndiciWebSocket, ping as undiciPing } from "undici";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
 import {
@@ -38,7 +38,7 @@ const DEFAULT_USER_AGENT =
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
 const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
-const WS_KEEPALIVE_MS = 20_000;
+const WS_KEEPALIVE_MS = 15_000;
 const TURN_TIMEOUT_MS = 120_000;
 const SEED_DEADLINE_MS = 95_000;
 const MAX_HISTORY_MESSAGES = 20;
@@ -153,6 +153,10 @@ class SeedExpiredError extends Error {
 interface PendingQuery {
   accumulated: string;
   thoughts: string;
+  startedAt: number;
+  firstFrameAt?: number;
+  frameCount: number;
+  thoughtChunks: number;
   modelUsed?: string;
   effort?: string;
   responseId?: string;
@@ -1346,7 +1350,9 @@ export class DirectAugLoopEngine {
             this.log(
               `[copilot-web:direct] PowerPoint editor frame not loaded yet; reloading page (${reloadCount}/3)...`,
             );
-            await activePage.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+            await activePage
+              .reload({ waitUntil: "domcontentloaded", timeout: 25_000 })
+              .catch(() => {});
             continue;
           }
         } else {
@@ -1819,6 +1825,8 @@ export class DirectAugLoopEngine {
         body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
         body.agentTelemetry?.agentModelTypeUsed;
       if (usedModel) pending.modelUsed = usedModel;
+      pending.frameCount += 1;
+      if (pending.firstFrameAt === undefined) pending.firstFrameAt = Date.now();
       // Liveness comes only from frames for this queryId, never from other multiplexed lanes.
       if (typeof body.responseStatus === "string" || typeof body.chunkType === "string") {
         pending.onProgress?.();
@@ -1834,6 +1842,7 @@ export class DirectAugLoopEngine {
           pending.accumulated += body.chunkContent;
           pending.onDelta?.(body.chunkContent);
         } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
+          pending.thoughtChunks += 1;
           const cleaned = cleanThoughtChunk(body.chunkContent);
           if (cleaned) {
             pending.thoughts = pending.thoughts ? `${pending.thoughts}\n${cleaned}` : cleaned;
@@ -1909,6 +1918,18 @@ export class DirectAugLoopEngine {
 
     ws.addEventListener("close", (ev) => {
       if (sh.ws !== ws) return;
+      if (sh.pendingQueries.size > 0) {
+        const now = Date.now();
+        const details = [...sh.pendingQueries.values()]
+          .map(
+            (q) =>
+              `elapsed=${Math.round((now - q.startedAt) / 1_000)}s frames=${q.frameCount} thoughts=${q.thoughtChunks} chars=${q.accumulated.length}`,
+          )
+          .join("; ");
+        this.log(
+          `[copilot-web:direct] Shared AugLoop WS closed (code=${ev.code ?? "?"}) with ${sh.pendingQueries.size} pending turn(s): ${details}`,
+        );
+      }
       const err = new CopilotTransientError(
         `Direct AugLoop WebSocket closed (code=${ev.code ?? "?"}).`,
       );
@@ -2005,8 +2026,12 @@ export class DirectAugLoopEngine {
         if (sh.ws === ws && ws.readyState === 1) {
           try {
             ws.send("~");
-            const pingable = ws as unknown as { ping?: () => void };
-            if (typeof pingable.ping === "function") pingable.ping();
+            if (ws instanceof UndiciWebSocket) {
+              undiciPing(ws);
+            } else {
+              const pingable = ws as unknown as { ping?: () => void };
+              if (typeof pingable.ping === "function") pingable.ping();
+            }
           } catch {
             // Ignore.
           }
@@ -2139,16 +2164,17 @@ export class DirectAugLoopEngine {
 
         const heavyEffort = effort === "max" || effort === "xhigh";
         // Unit tests pass a short turnTimeoutMs; production uses effort-scaled deadlines.
+        // Opus 5.5 xhigh/max routinely think for 2-6.5 minutes before emitting final output.
         const shortTestTimeout = this.turnTimeoutMs < 60_000;
         const firstOutputTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 240_000
+            ? 420_000
             : 150_000;
         const idleTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 300_000
+            ? 420_000
             : 180_000;
         let sawOutput = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2182,6 +2208,9 @@ export class DirectAugLoopEngine {
           this.shared.pendingQueries.set(queryId, {
             accumulated: "",
             thoughts: "",
+            startedAt: t0,
+            frameCount: 0,
+            thoughtChunks: 0,
             onDelta: (delta) => {
               emittedDelta = true;
               sawOutput = true;

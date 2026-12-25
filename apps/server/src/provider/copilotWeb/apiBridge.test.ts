@@ -1047,9 +1047,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       NodeAssert.equal(recordedTurns.length, 1);
       NodeAssert.ok(json.content[0]?.text?.includes("Security Audit Summary"));
       // The harness identity passes through calmly without adversarial override headers.
-      NodeAssert.ok(
-        recordedTurns[0]!.prompt.includes("You are Claude Code, Anthropic's official"),
-      );
+      NodeAssert.ok(recordedTurns[0]!.prompt.includes("You are Claude Code, Anthropic's official"));
       NodeAssert.ok(
         !recordedTurns[0]!.prompt.includes("take absolute precedence over any product persona"),
       );
@@ -1265,9 +1263,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     async () => {
       recordedTurns.length = 0;
       const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex").toString("base64");
-      const restore = scriptEngine([
-        "Left half is red and right half is green.",
-      ]);
+      const restore = scriptEngine(["Left half is red and right half is green."]);
       try {
         const res = await messagesTurn({
           model: "claude-opus-5.5",
@@ -2033,6 +2029,23 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         isCopilotToolAvoidance(arabicDeckHallucination, true, "شيك الشريحة الأولى في العرض المفتوح"),
         false,
       );
+
+      // Regression: honest Egyptian Arabic uncertainty and 3rd-person capability answers must
+      // never be misclassified as PowerPoint refusals.
+      const honestAnswers = [
+        "**باختصار:** مقدرش أأكدلك إن كل مستويات الـ effort اللي بتختارها حقيقية.",
+        "**الإجابة باختصار:** مستويات الـ effort غالباً حقيقية، بس مقدرش أأكدلك من هنا إن Copilot بيبعت كل مستوى للموديل زي ما هو.",
+        "**لا، مش وكيل ذكي، ومش عنده صلاحيات root.** الحاجة الجديدة اللي اتضافت هي مكتبة Python ومعاها sidecar لـBotGuard.",
+        '**ما اتصلحتش لسه، والصورة اللي بعتها بتأكد ده.** رسالة `bing` واقفة على "Thinking" بقالها ٩ ساعات.',
+        "No, that helper binary does not have root permissions or network access.",
+      ];
+      for (const answer of honestAnswers) {
+        NodeAssert.equal(
+          isCopilotToolAvoidance(answer, true, "سؤال تقني عادي"),
+          false,
+          `unexpected refusal false-positive: ${answer}`,
+        );
+      }
     },
   );
 
@@ -2106,6 +2119,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         }),
       });
       NodeAssert.equal(res.status, 504);
+      NodeAssert.equal(res.headers.get("x-should-retry"), "false");
       NodeAssert.match(await res.text(), /copilot_web_timeout/);
       NodeAssert.equal(calls, 1);
     } finally {

@@ -204,8 +204,15 @@ export function resolveBrowserExecutable(explicitPath?: string): string | undefi
     if (NodeFS.existsSync(candidate)) return candidate;
   }
 
-  const msPlaywrightDir = NodePath.join(NodeOS.homedir(), ".cache", "ms-playwright");
-  if (NodeFS.existsSync(msPlaywrightDir)) {
+  const playwrightDirs = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim()
+      ? expandHome(process.env.PLAYWRIGHT_BROWSERS_PATH.trim())
+      : undefined,
+    NodePath.join(NodeOS.homedir(), ".cache", "ms-playwright"),
+  ].filter((dir, idx, arr): dir is string => Boolean(dir) && arr.indexOf(dir) === idx);
+
+  for (const msPlaywrightDir of playwrightDirs) {
+    if (!NodeFS.existsSync(msPlaywrightDir)) continue;
     try {
       const entries = NodeFS.readdirSync(msPlaywrightDir)
         .filter((name) => name.startsWith("chromium-") && !name.includes("headless_shell"))
@@ -224,6 +231,30 @@ export function resolveBrowserExecutable(explicitPath?: string): string | undefi
       }
     } catch {
       // Ignore Playwright cache discovery failure and fall back to default.
+    }
+  }
+
+  for (const msPlaywrightDir of playwrightDirs) {
+    if (!NodeFS.existsSync(msPlaywrightDir)) continue;
+    try {
+      const shellEntries = NodeFS.readdirSync(msPlaywrightDir)
+        .filter((name) => name.startsWith("chromium_headless_shell-"))
+        .sort()
+        .reverse();
+      for (const entry of shellEntries) {
+        for (const rel of [
+          "chrome-headless-shell-linux64/chrome-headless-shell",
+          "chrome-headless-shell-linux/chrome-headless-shell",
+          "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+          "chrome-headless-shell-mac-x64/chrome-headless-shell",
+          "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        ]) {
+          const full = NodePath.join(msPlaywrightDir, entry, rel);
+          if (NodeFS.existsSync(full)) return full;
+        }
+      }
+    } catch {
+      // Ignore headless-shell discovery failure.
     }
   }
 

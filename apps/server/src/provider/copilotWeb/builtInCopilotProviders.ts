@@ -41,7 +41,9 @@ export function hydrateCopilotClaudeInstanceConfig(
       typeof entry.value === "string" &&
       entry.value.trim().length > 0,
   ) as { readonly value: string } | undefined;
-  const profileDir = homeEnv ? NodePath.join(expandHome(homeEnv.value.trim()), "default") : undefined;
+  const profileDir = homeEnv
+    ? NodePath.join(expandHome(homeEnv.value.trim()), "default")
+    : undefined;
   return {
     ...instance,
     config: {
@@ -164,6 +166,9 @@ launch_detached_bridge() {
       --property="StandardError=append:$LOG_FILE"
       --setenv="COPILOT_WEB_BRIDGE_TOKEN=$COPILOT_WEB_BRIDGE_TOKEN"
     )
+    if [ -n "\${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+      run_args+=(--setenv="PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH")
+    fi
     if [ "$use_electron" = "1" ]; then
       run_args+=(--setenv=ELECTRON_RUN_AS_NODE=1)
     fi
@@ -370,6 +375,12 @@ export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 export MAX_MCP_OUTPUT_TOKENS="\${MAX_MCP_OUTPUT_TOKENS:-25000}"
 export BASH_MAX_OUTPUT_LENGTH="\${BASH_MAX_OUTPUT_LENGTH:-30000}"
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
+# Opus 5.5 xhigh/max routinely think for 2-6.5 minutes before emitting output; raise Claude Code's
+# stream/API timeout above that window and cap retries so a refused/timed-out turn never loops 10x.
+export API_TIMEOUT_MS="\${API_TIMEOUT_MS:-900000}"
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS="\${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-900000}"
+export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="\${CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS:-900000}"
+export CLAUDE_CODE_MAX_RETRIES="\${CLAUDE_CODE_MAX_RETRIES:-2}"
 
 CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
 if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
