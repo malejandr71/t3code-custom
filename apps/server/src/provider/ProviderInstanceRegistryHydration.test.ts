@@ -19,6 +19,17 @@ import {
   layerSettingsWatcher,
 } from "./ProviderInstanceRegistryHydration.ts";
 import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
+import {
+  ANTIGRAVITY_GOOGLE_INSTANCE_ID,
+  seedBuiltInGoogleProviders,
+} from "./google/builtInGoogleProviders.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
+import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
+import * as NodePath from "node:path";
 
 const projectId = ProjectId.make("project-a");
 const instanceId = ProviderInstanceId.make("codex_work");
@@ -56,6 +67,35 @@ describe("deriveProviderInstanceConfigMap", () => {
     const merged = deriveProviderInstanceConfigMap(settings);
 
     expect(merged[instanceId]).toBe(settings.providerInstances[instanceId]);
+  });
+
+  it("hydrates Opus 5.5 and Sonnet 5.5 customModels on additional Copilot · Claude account instances", () => {
+    const secondId = ProviderInstanceId.make("copilot_web_claude_2");
+    const settings = settingsWith({
+      providerInstances: {
+        [secondId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          config: {
+            binaryPath: "~/.t3/copilot-web/bin/claude-copilot-web",
+            homePath: "~/.t3/copilot-web/accounts/copilot_web_claude_2/claude-home",
+          },
+          environment: [
+            {
+              name: "COPILOT_WEB_HOME",
+              value: "~/.t3/copilot-web/accounts/copilot_web_claude_2",
+              sensitive: false,
+            },
+            { name: "COPILOT_WEB_BRIDGE_PORT", value: "18792", sensitive: false },
+          ],
+        },
+      },
+    });
+
+    const merged = deriveProviderInstanceConfigMap(settings);
+    const customModels = (merged[secondId]?.config as { customModels?: Array<{ slug: string }> })
+      ?.customModels;
+
+    expect(customModels?.map((m) => m.slug)).toEqual(["claude-opus-5.5", "claude-sonnet-5.5"]);
   });
 });
 
@@ -107,5 +147,23 @@ describe("layerSettingsWatcher", () => {
         yield* change(yield* settings.updateSettings({ secretProviders: provider("Renamed") }));
         expect(reloads()).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(ServerSettingsService.layerTest())),
+  );
+});
+
+describe("seedBuiltInGoogleProviders", () => {
+  effectIt.effect("skips under Vitest so startup seeding never touches a real home", () =>
+    Effect.gen(function* () {
+      const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-hydration-google-"));
+      try {
+        yield* seedBuiltInGoogleProviders().pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+        const settings = yield* (yield* ServerSettingsService).getSettings;
+        expect(settings.providerInstances[ANTIGRAVITY_GOOGLE_INSTANCE_ID]).toBeUndefined();
+        expect(NodeFS.existsSync(NodePath.join(home, ".config"))).toBe(false);
+      } finally {
+        NodeFS.rmSync(home, { recursive: true, force: true });
+      }
+    }).pipe(Effect.provide(ServerSettingsService.layerTest())),
   );
 });

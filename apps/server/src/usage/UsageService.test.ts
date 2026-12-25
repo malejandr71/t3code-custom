@@ -3279,6 +3279,69 @@ describe("UsageService", () => {
   );
 
   it.effect(
+    "does not stall readSummary on an unlisted model when cached rates are already loaded",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T00:00:00Z"));
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(transcript, claudeLine(1, 5, "claude-fable-5")),
+        );
+        const releaseFetch = yield* Deferred.make<void>();
+        const fetchStarted = yield* Deferred.make<void>();
+        let fetchCount = 0;
+        const serviceLayer = layerService({
+          prefix: "usage-service-unlisted-bg",
+          home,
+          settings,
+          ratesResponse: () => {
+            fetchCount += 1;
+            if (fetchCount === 1) {
+              return Effect.succeed(
+                Response.json({
+                  "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+                }),
+              );
+            }
+            return Deferred.succeed(fetchStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseFetch)),
+              Effect.as(
+                Response.json({
+                  "claude-fable-5": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5 },
+                  "brand-new-unlisted-model": {
+                    input_cost_per_token: 2e-5,
+                    output_cost_per_token: 6e-5,
+                  },
+                }),
+              ),
+            );
+          },
+        });
+
+        const service = yield* UsageService.make.pipe(Effect.provide(serviceLayer));
+        yield* service.readSummary(WINDOW);
+        assert.strictEqual(fetchCount, 1);
+
+        // Advance past RATES_REFRESH_FLOOR_MS and record an unlisted model.
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* Effect.promise(() =>
+          NodeFSP.appendFile(transcript, claudeLine(2, 4, "brand-new-unlisted-model")),
+        );
+
+        // readSummary must return immediately with cached pricing instead of blocking on releaseFetch.
+        const summary = yield* service.readSummary({ ...WINDOW, awaitRefresh: true });
+        assert.strictEqual(summary.pricing.status, "cached");
+        yield* Deferred.await(fetchStarted);
+        assert.strictEqual(fetchCount, 2);
+
+        yield* Deferred.succeed(releaseFetch, undefined);
+        const refreshed = yield* service.refreshRates;
+        assert.strictEqual(refreshed.status, "fresh");
+        assert.strictEqual(fetchCount, 2);
+      }),
+  );
+
+  it.effect(
     "matches exact aggregation with pre-aggregated daily rollups across duplicates, aliases, overrides, filters, and malformed lines",
     () =>
       Effect.gen(function* () {

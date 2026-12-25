@@ -1,5 +1,5 @@
 import { T, useGT } from "gt-react";
-import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 
 /** A step's outcome: the page to approve on (null: already signed in), or why it failed. */
@@ -27,10 +28,20 @@ type SignIn =
   | { readonly phase: "ready" | "finishing"; readonly url: string }
   | { readonly phase: "failed"; readonly url: string | null; readonly message: string };
 
+function isSilentWaitingPollError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("waiting for browser sign-in") ||
+    lower.includes("isn't an address") ||
+    lower.includes("paste the whole address") ||
+    lower.includes("couldn't finish the sign-in")
+  );
+}
+
 /**
- * The paste-back sign-in for an MCP server: the user approves in a browser, then pastes the
- * address it lands on, which is often a localhost page on another machine. Callers decide who
- * signs in, the agent or T3.
+ * One-click browser sign-in for an MCP server: opens the approval page and captures the
+ * localhost callback automatically (like Claude Code / Codex / Antigravity). Keeps a collapsible
+ * paste-back fallback for remote/SSH environments where the browser runs on another machine.
  */
 export function useMcpSignInDialog(
   options: {
@@ -44,6 +55,7 @@ export function useMcpSignInDialog(
   const { copyToClipboard, isCopied } = useCopyToClipboard();
   const [signIn, setSignIn] = useState<SignIn | null>(null);
   const [callbackUrl, setCallbackUrl] = useState("");
+  const [showManualFallback, setShowManualFallback] = useState(false);
   // Counts attempts, so a result that lands after a close or a restart changes nothing.
   const attempt = useRef(0);
   // A second thread may report the same failure while the browser is open.
@@ -53,6 +65,7 @@ export function useMcpSignInDialog(
     attempt.current += 1;
     setSignIn(null);
     setActive(null);
+    setShowManualFallback(false);
   };
   const done = (server: string) => {
     close();
@@ -65,6 +78,7 @@ export function useMcpSignInDialog(
     setActive(flow);
     setSignIn({ phase: "starting" });
     setCallbackUrl("");
+    setShowManualFallback(false);
     const result = await flow.start();
     if (current !== attempt.current) return;
     if (!result.ok) {
@@ -91,9 +105,10 @@ export function useMcpSignInDialog(
   useEffect(() => {
     if (!active || signIn?.phase !== "ready" || callbackUrl.trim().length > 0) return;
     const current = attempt.current;
+    const currentUrl = signIn.url;
     let cancelled = false;
     let inFlight = false;
-    const timer = window.setInterval(() => {
+    const poll = () => {
       if (cancelled || inFlight || current !== attempt.current) return;
       inFlight = true;
       void active
@@ -102,17 +117,20 @@ export function useMcpSignInDialog(
           if (cancelled || current !== attempt.current) return;
           if (result.ok) {
             done(active.server);
+          } else if (!isSilentWaitingPollError(result.message)) {
+            setSignIn({ phase: "failed", url: currentUrl, message: result.message });
           }
         })
         .finally(() => {
           inFlight = false;
         });
-    }, 2500);
+    };
+    const timer = window.setInterval(poll, 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [active, signIn?.phase, callbackUrl]);
+  }, [active, signIn?.phase, signIn?.phase === "ready" ? signIn.url : null, callbackUrl]);
   const url = signIn !== null && signIn.phase !== "starting" ? signIn.url : null;
 
   const dialog = active && (
@@ -127,14 +145,15 @@ export function useMcpSignInDialog(
           <DialogTitle>{gt`Sign in to ${{ server: active.server }}`}</DialogTitle>
           <DialogDescription>
             <T>
-              Approve access in your browser. On this machine it finishes automatically once
-              approved; if the final page didn't load, paste its address below.
+              Approve access in your browser. T3 Code captures the callback automatically and
+              connects right away.
             </T>
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           {signIn?.phase === "starting" ? (
-            <p className="text-sm text-muted-foreground">
+            <p className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+              <Spinner size="sm" tone="muted" />
               <T>Starting the sign-in…</T>
             </p>
           ) : null}
@@ -147,8 +166,21 @@ export function useMcpSignInDialog(
                 void finish(url);
               }}
             >
+              {signIn?.phase === "ready" || signIn?.phase === "finishing" ? (
+                <div className="flex items-center gap-2.5 rounded-lg border border-border/60 bg-muted/35 px-3 py-2.5 text-sm text-muted-foreground">
+                  <Spinner size="sm" tone="muted" />
+                  <span>
+                    {signIn.phase === "finishing" ? (
+                      <T>Finishing sign-in…</T>
+                    ) : (
+                      <T>Waiting for approval in your browser…</T>
+                    )}
+                  </span>
+                </div>
+              ) : null}
               <div className="flex flex-wrap gap-2">
                 <Button
+                  type="button"
                   variant="outline"
                   size="sm"
                   onClick={() => void ensureLocalApi().shell.openExternal(url)}
@@ -156,24 +188,40 @@ export function useMcpSignInDialog(
                   <ExternalLinkIcon aria-hidden />
                   <T>Open sign-in page</T>
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => copyToClipboard(url)}>
+                <Button type="button" variant="ghost" size="sm" onClick={() => copyToClipboard(url)}>
                   {isCopied ? <CheckIcon aria-hidden /> : <CopyIcon aria-hidden />}
                   <T>Copy link</T>
                 </Button>
               </div>
-              <label className="grid gap-1.5 text-sm">
-                <T>Callback address (optional if your browser already finished)</T>
-                <Input
-                  // Browsers can hide `http://`, which the environment adds back.
-                  inputMode="url"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={callbackUrl}
-                  maxLength={16_384}
-                  disabled={signIn?.phase === "finishing"}
-                  onChange={(event) => setCallbackUrl(event.target.value)}
-                />
-              </label>
+              <div className="grid gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowManualFallback((prev) => !prev)}
+                  className="inline-flex w-fit cursor-pointer items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  <ChevronDownIcon
+                    aria-hidden
+                    className={`size-3.5 transition-transform ${showManualFallback ? "rotate-0" : "-rotate-90"}`}
+                  />
+                  <T>Using another machine? Paste callback address manually</T>
+                </button>
+                {showManualFallback ? (
+                  <label className="grid gap-1.5 text-xs text-muted-foreground">
+                    <T>Callback address</T>
+                    <Input
+                      // Browsers can hide `http://`, which the environment adds back.
+                      inputMode="url"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="http://127.0.0.1:.../callback?code=..."
+                      value={callbackUrl}
+                      maxLength={16_384}
+                      disabled={signIn?.phase === "finishing"}
+                      onChange={(event) => setCallbackUrl(event.target.value)}
+                    />
+                  </label>
+                ) : null}
+              </div>
             </form>
           ) : null}
           {signIn?.phase === "failed" ? (
@@ -186,11 +234,11 @@ export function useMcpSignInDialog(
           <Button variant="outline" onClick={close}>
             <T>Cancel</T>
           </Button>
-          {url === null && signIn?.phase === "failed" ? (
+          {signIn?.phase === "failed" ? (
             <Button onClick={() => void begin()}>
               <T>Try again</T>
             </Button>
-          ) : (
+          ) : showManualFallback && callbackUrl.trim().length > 0 ? (
             <Button
               type="submit"
               form={formId}
@@ -198,7 +246,7 @@ export function useMcpSignInDialog(
             >
               <T>Finish sign-in</T>
             </Button>
-          )}
+          ) : null}
         </DialogFooter>
       </DialogPopup>
     </Dialog>

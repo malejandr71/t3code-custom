@@ -14,7 +14,42 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as Settings from "../../serverSettings.ts";
+import { expandHome } from "../chatgptWeb/browserEngine.ts";
 import { buildCopilotClaudeCustomModels, buildCopilotCodexModelCatalog } from "./apiBridge.ts";
+
+/**
+ * Hydrates `customModels` (Opus 5.5 + Sonnet 5.5 with all verified effort options) for any
+ * additional `Copilot · Claude` account instance that points at `claude-copilot-web` without
+ * explicit customModels of its own. Leaves all other instances unchanged.
+ */
+export function hydrateCopilotClaudeInstanceConfig(
+  instance: ProviderInstanceConfig,
+): ProviderInstanceConfig {
+  if (instance.driver !== "claudeAgent") return instance;
+  const cfg = (instance.config ?? {}) as Record<string, unknown>;
+  const binaryPath = typeof cfg.binaryPath === "string" ? cfg.binaryPath.trim() : "";
+  if (!/(?:^|[\\/])claude-copilot-web$/.test(binaryPath)) return instance;
+  if (Array.isArray(cfg.customModels) && cfg.customModels.length > 0) return instance;
+  const envList = Array.isArray(instance.environment) ? instance.environment : [];
+  const homeEnv = envList.find(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      "name" in entry &&
+      entry.name === "COPILOT_WEB_HOME" &&
+      "value" in entry &&
+      typeof entry.value === "string" &&
+      entry.value.trim().length > 0,
+  ) as { readonly value: string } | undefined;
+  const profileDir = homeEnv ? NodePath.join(expandHome(homeEnv.value.trim()), "default") : undefined;
+  return {
+    ...instance,
+    config: {
+      ...cfg,
+      customModels: buildCopilotClaudeCustomModels(profileDir),
+    },
+  };
+}
 
 export const COPILOT_CLAUDE_INSTANCE_ID = ProviderInstanceId.make("copilot_web_claude");
 export const COPILOT_GPT_INSTANCE_ID = ProviderInstanceId.make("copilot_web_codex");
@@ -28,6 +63,21 @@ const MIGRATION_MARKER_NAME = ".providers-v2-migrated";
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+/** Default PowerPoint/M365 Copilot bridge port; extra Microsoft accounts start at 18792. */
+export const DEFAULT_COPILOT_BRIDGE_PORT = 18791;
+export const FIRST_EXTRA_COPILOT_BRIDGE_PORT = 18792;
+
+/**
+ * Picks the next free bridge port for an additional Microsoft account so it never clobbers the
+ * default 18791 account. Pair it with a dedicated `COPILOT_WEB_HOME` profile directory.
+ */
+export function allocateNextCopilotBridgePort(usedPorts: ReadonlySet<number>): number {
+  let port = FIRST_EXTRA_COPILOT_BRIDGE_PORT;
+  while (usedPorts.has(port) || port === DEFAULT_COPILOT_BRIDGE_PORT) port += 1;
+  if (port > 65_535) throw new Error("No free Copilot bridge port is available.");
+  return port;
 }
 
 export function renderCodexCopilotWrapper(selfInvocation: SelfInvocation): string {
@@ -90,27 +140,70 @@ run_bridge_cli() {
   exit 1
 }
 
+systemd_user_available() {
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local state
+  state="$(systemctl --user is-system-running 2>/dev/null || true)"
+  [ "$state" = "running" ] || [ "$state" = "degraded" ]
+}
+
+launch_detached_bridge() {
+  local unit="copilot-web-bridge-\${PORT}.service"
+  local use_electron="$1"
+  shift
+  if systemd_user_available; then
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+    local -a run_args=(
+      --user
+      --unit="$unit"
+      --collect
+      --property=KillMode=process
+      --working-directory="$STATE_DIR"
+      --property="StandardOutput=append:$LOG_FILE"
+      --property="StandardError=append:$LOG_FILE"
+      --setenv="COPILOT_WEB_BRIDGE_TOKEN=$COPILOT_WEB_BRIDGE_TOKEN"
+    )
+    if [ "$use_electron" = "1" ]; then
+      run_args+=(--setenv=ELECTRON_RUN_AS_NODE=1)
+    fi
+    if systemd-run "\${run_args[@]}" "$@" >/dev/null 2>&1; then
+      BRIDGE_UNIT="$unit"
+      BRIDGE_PID="$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || true)"
+      return 0
+    fi
+  fi
+  BRIDGE_UNIT=""
+  if [ "$use_electron" = "1" ]; then
+    ELECTRON_RUN_AS_NODE=1 setsid "$@" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+  else
+    setsid "$@" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+  fi
+  BRIDGE_PID=$!
+  return 0
+}
+
 spawn_bridge_daemon() {
   if [ -x "$SELF_CMD" ]; then
     if [ -n "$SELF_ENTRY" ]; then
       if [ -f "$SELF_ENTRY" ] || [[ "$SELF_ENTRY" == *".asar/"* ]]; then
-        ELECTRON_RUN_AS_NODE=1 setsid "$SELF_CMD" "$SELF_ENTRY" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
-        return 0
+        launch_detached_bridge 1 "$SELF_CMD" "$SELF_ENTRY" __copilot-web-bridge serve --port "$PORT"
+        return $?
       fi
     else
-      ELECTRON_RUN_AS_NODE=1 setsid "$SELF_CMD" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
-      return 0
+      launch_detached_bridge 1 "$SELF_CMD" __copilot-web-bridge serve --port "$PORT"
+      return $?
     fi
   fi
   if [ -x "$T3_CLI_SHIM" ]; then
-    setsid "$T3_CLI_SHIM" __copilot-web-bridge serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
-    return 0
+    launch_detached_bridge 0 "$T3_CLI_SHIM" __copilot-web-bridge serve --port "$PORT"
+    return $?
   fi
   if [ -f "$FORK_BRIDGE" ]; then
     local node_bin
     node_bin="$(find_node)" || { echo "codex-copilot-web: Node.js 22.18+ required." >&2; exit 1; }
-    setsid "$node_bin" "$FORK_BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
-    return 0
+    launch_detached_bridge 0 "$node_bin" "$FORK_BRIDGE" serve --port "$PORT"
+    return $?
   fi
   echo "codex-copilot-web: T3 Code Copilot bridge runtime not found." >&2
   return 1
@@ -144,16 +237,26 @@ start_bridge() {
     flock -x 9
     bridge_healthy && exit 0
     cd "$STATE_DIR"
+    BRIDGE_UNIT=""
+    BRIDGE_PID=""
     spawn_bridge_daemon
-    pid=$!
+    pid="$BRIDGE_PID"
     for _ in $(seq 1 80); do
       if bridge_healthy; then
-        if kill -0 "$pid" 2>/dev/null; then
+        if [ -n "$BRIDGE_UNIT" ]; then
+          pid="$(systemctl --user show -p MainPID --value "$BRIDGE_UNIT" 2>/dev/null || echo "$pid")"
+        fi
+        if [ -n "$pid" ] && [ "$pid" != "0" ] && kill -0 "$pid" 2>/dev/null; then
           echo "$pid" > "$PID_FILE"
         fi
         exit 0
       fi
-      kill -0 "$pid" 2>/dev/null || break
+      if [ -n "$BRIDGE_UNIT" ]; then
+        unit_state="$(systemctl --user is-active "$BRIDGE_UNIT" 2>/dev/null || true)"
+        [ "$unit_state" = "active" ] || [ "$unit_state" = "activating" ] || break
+      else
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || break
+      fi
       sleep 0.25
     done
     echo "codex-copilot-web: the bridge did not start; see $LOG_FILE" >&2
@@ -189,6 +292,10 @@ case "\${1:-}" in
     exit 0
     ;;
   --bridge-stop)
+    if systemd_user_available; then
+      systemctl --user stop "copilot-web-bridge-\${PORT}.service" 2>/dev/null || true
+      systemctl --user reset-failed "copilot-web-bridge-\${PORT}.service" 2>/dev/null || true
+    fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
       kill "$(cat "$PID_FILE")" 2>/dev/null || true
     else
@@ -260,6 +367,9 @@ export ANTHROPIC_DEFAULT_SONNET_MODEL="\${COPILOT_WEB_SONNET_MODEL:-claude-sonne
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="\${COPILOT_WEB_HAIKU_MODEL:-claude-sonnet-5.5}"
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+export MAX_MCP_OUTPUT_TOKENS="\${MAX_MCP_OUTPUT_TOKENS:-25000}"
+export BASH_MAX_OUTPUT_LENGTH="\${BASH_MAX_OUTPUT_LENGTH:-30000}"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
 
 CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
 if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then

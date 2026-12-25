@@ -10,6 +10,7 @@ import { Agent as UndiciAgent, WebSocket as UndiciWebSocket } from "undici";
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
 import {
   CopilotAuthRequiredError,
+  CopilotModelMismatchError,
   CopilotRefusedError,
   CopilotTransientError,
   CopilotTurnCancelledError,
@@ -19,6 +20,7 @@ import {
   writeCopilotSessionState,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
+  type CopilotTurnImage,
 } from "./browserEngine.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
 
@@ -36,11 +38,18 @@ const DEFAULT_USER_AGENT =
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
 const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
-const WS_KEEPALIVE_MS = 25_000;
+const WS_KEEPALIVE_MS = 20_000;
 const TURN_TIMEOUT_MS = 120_000;
 const SEED_DEADLINE_MS = 95_000;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CHARS = 120_000;
+const MAX_AUGLOOP_TURN_IMAGES = 4;
+
+export interface DirectAugLoopUploadedImage {
+  readonly fileId: string;
+  readonly fileKey: string;
+  readonly fileName: string;
+}
 
 export interface DirectAugLoopPart {
   readonly key: string;
@@ -121,6 +130,17 @@ export interface DirectAugLoopEngineOptions {
   readonly refreshTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
   /** Test seam: override ephemeral Playwright session seeding. */
   readonly seedLaneFn?: (lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>;
+  /** Test seam: override direct AugLoop `/files` image upload. */
+  readonly uploadImageFn?: (params: {
+    readonly sliceUrl: string;
+    readonly sessionKey: string;
+    readonly origin: string;
+    readonly augToken: string;
+    readonly image: CopilotTurnImage;
+    readonly fileKey: string;
+    readonly fileName: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<DirectAugLoopUploadedImage>;
 }
 
 class SeedExpiredError extends Error {
@@ -138,6 +158,8 @@ interface PendingQuery {
   responseId?: string;
   onDelta?: ((delta: string) => void) | undefined;
   onThought?: ((thought: string) => void) | undefined;
+  /** Query-matched status/progress frame: refreshes liveness only. */
+  onProgress?: (() => void) | undefined;
   resolve: (result: {
     text: string;
     thought: string;
@@ -263,8 +285,167 @@ function buildBrowserLaunchEnv(): Record<string, string> | undefined {
 }
 
 function isTransientNetworkError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /ETIMEDOUT|ECONNRESET|ENETUNREACH|EAI_AGAIN|socket hang up|EPIPE|ECONNREFUSED/i.test(msg);
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; cur && depth < 4; depth += 1) {
+    if (cur instanceof Error) {
+      parts.push(cur.message);
+      const code = (cur as NodeJS.ErrnoException).code;
+      if (typeof code === "string") parts.push(code);
+      cur = (cur as { cause?: unknown }).cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  return /ETIMEDOUT|ECONNRESET|ENETUNREACH|EAI_AGAIN|socket hang up|EPIPE|ECONNREFUSED|socket disconnected|before secure TLS|EPROTO|ERR_SSL|UND_ERR_SOCKET/i.test(
+    parts.join(" "),
+  );
+}
+
+export function extForAugLoopImageMime(mimeType: string): string {
+  const low = mimeType.trim().toLowerCase().split(";", 1)[0] ?? "";
+  if (low === "image/jpeg" || low === "image/jpg") return "jpg";
+  if (low === "image/webp") return "webp";
+  if (low === "image/gif") return "gif";
+  return "png";
+}
+
+export function resolveAugLoopFilesUrl(sliceUrl: string): string {
+  const parsed = new URL(sliceUrl);
+  const protocol = parsed.protocol === "ws:" ? "http:" : "https:";
+  return `${protocol}//${parsed.host}/files`;
+}
+
+/**
+ * Uploads one image directly to the AugLoop slice `/files` endpoint over IPv4 using the exact
+ * `multipart/mixed` wire format PowerPoint's web client sends (zero Chromium required).
+ */
+export async function uploadAugLoopImageDirect(params: {
+  readonly sliceUrl: string;
+  readonly sessionKey: string;
+  readonly origin: string;
+  readonly augToken: string;
+  readonly image: CopilotTurnImage;
+  readonly fileKey: string;
+  readonly fileName: string;
+  readonly signal?: AbortSignal;
+}): Promise<DirectAugLoopUploadedImage> {
+  if (params.signal?.aborted) throw new CopilotTurnCancelledError();
+  const uploadUrl = new URL(resolveAugLoopFilesUrl(params.sliceUrl));
+  const boundary = `file-upload-${NodeCrypto.randomUUID()}`;
+  const headerPart = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Type: application/octet-stream\r\n` +
+      `Content-Length: ${params.image.data.byteLength}\r\n` +
+      `x-key: ${params.fileKey}\r\n` +
+      `\r\n`,
+    "utf8",
+  );
+  const footerPart = Buffer.from(`\r\n--${boundary}--`, "utf8");
+  const payload = Buffer.concat([headerPart, params.image.data, footerPart]);
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (params.signal?.aborted) throw new CopilotTurnCancelledError();
+    try {
+      const res = await new Promise<{ readonly status: number; readonly body: string }>(
+        (resolve, reject) => {
+          const req = NodeHttps.request(
+            {
+              protocol: uploadUrl.protocol,
+              hostname: uploadUrl.hostname,
+              port: uploadUrl.port || 443,
+              path: `${uploadUrl.pathname}${uploadUrl.search}`,
+              method: "POST",
+              family: 4,
+              timeout: 30_000,
+              headers: {
+                Authorization: `Bearer ${params.augToken}`,
+                "Content-Type": `multipart/mixed; boundary=${boundary}`,
+                "Content-Length": payload.byteLength,
+                "x-session-key": params.sessionKey,
+                "x-origin": params.origin,
+                "x-total-length": String(params.image.data.byteLength),
+                Origin: "https://powerpoint.officeapps.live.com",
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept-Encoding": "gzip, deflate",
+              },
+            },
+            (incoming) => {
+              const chunks: Buffer[] = [];
+              incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
+              incoming.on("end", () => {
+                const raw = Buffer.concat(chunks);
+                const enc = String(incoming.headers["content-encoding"] ?? "").toLowerCase();
+                try {
+                  const decoded =
+                    enc === "gzip"
+                      ? NodeZlib.gunzipSync(raw)
+                      : enc === "deflate"
+                        ? NodeZlib.inflateSync(raw)
+                        : raw;
+                  resolve({ status: incoming.statusCode ?? 0, body: decoded.toString("utf8") });
+                } catch {
+                  resolve({ status: incoming.statusCode ?? 0, body: raw.toString("utf8") });
+                }
+              });
+              incoming.on("error", reject);
+            },
+          );
+          const onAbort = () => {
+            req.destroy(new CopilotTurnCancelledError());
+          };
+          params.signal?.addEventListener("abort", onAbort, { once: true });
+          req.on("close", () => params.signal?.removeEventListener("abort", onAbort));
+          req.on("timeout", () => req.destroy(new Error("ETIMEDOUT uploading image to AugLoop")));
+          req.on("error", reject);
+          req.write(payload);
+          req.end();
+        },
+      );
+      if (res.status === 401 || res.status === 403) {
+        throw new SeedExpiredError(
+          `Direct AugLoop image upload rejected with HTTP ${res.status}: ${res.body.slice(0, 160)}`,
+        );
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new CopilotTransientError(
+          `Direct AugLoop image upload failed (HTTP ${res.status}): ${res.body.slice(0, 200)}`,
+        );
+      }
+      let containerFileId = params.fileKey;
+      try {
+        const parsed = JSON.parse(res.body) as { fileId?: unknown };
+        if (typeof parsed.fileId === "string" && parsed.fileId.trim()) {
+          containerFileId = parsed.fileId.trim();
+        }
+      } catch {
+        // Non-JSON response body; fileKey still identifies the uploaded blob.
+      }
+      return {
+        fileId: containerFileId,
+        fileKey: params.fileKey,
+        fileName: params.fileName,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof CopilotTurnCancelledError || err instanceof SeedExpiredError) {
+        throw err;
+      }
+      const isNet = isTransientNetworkError(err);
+      if (!isNet || attempt === 4) {
+        if (isNet) {
+          throw new CopilotTransientError(
+            `Direct AugLoop image upload network error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        throw err;
+      }
+      await sleep(500 * (attempt + 1), params.signal);
+    }
+  }
+  throw lastErr;
 }
 
 /** IPv4-only HTTPS POST helper (avoids Node 24 Happy Eyeballs IPv6 timeouts on Linux). */
@@ -275,7 +456,7 @@ async function postFormIpv4(
 ): Promise<{ readonly status: number; readonly body: string }> {
   const payload = form.toString();
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     try {
       return await new Promise<{ readonly status: number; readonly body: string }>(
         (resolve, reject) => {
@@ -324,7 +505,7 @@ async function postFormIpv4(
       );
     } catch (err) {
       lastErr = err;
-      if (!isTransientNetworkError(err) || attempt === 2) throw err;
+      if (!isTransientNetworkError(err) || attempt === 4) throw err;
       await sleep(500 * (attempt + 1));
     }
   }
@@ -438,14 +619,18 @@ function normalizeEffort(raw: string | undefined): string | undefined {
   return undefined;
 }
 
-function trimHistory(
+export function trimHistory(
   history: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly content: string }>,
 ): Array<{ readonly role: "user" | "assistant"; readonly content: string }> {
-  const out = history.slice(-MAX_HISTORY_MESSAGES);
+  // history[0] is the opening turn carrying the tool protocol and task goal: never evict it.
+  const out =
+    history.length > MAX_HISTORY_MESSAGES
+      ? [history[0]!, ...history.slice(-(MAX_HISTORY_MESSAGES - 1))]
+      : [...history];
   let total = out.reduce((sum, item) => sum + item.content.length, 0);
-  while (out.length > 2 && total > MAX_HISTORY_CHARS) {
-    const removed = out.shift()!;
-    total -= removed.content.length;
+  while (out.length > 3 && total > MAX_HISTORY_CHARS) {
+    const [removed] = out.splice(1, 1);
+    total -= removed!.content.length;
   }
   return out;
 }
@@ -467,6 +652,7 @@ export class DirectAugLoopEngine {
   private readonly seedLaneFn:
     | ((lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>)
     | undefined;
+  private readonly uploadImageFn: NonNullable<DirectAugLoopEngineOptions["uploadImageFn"]>;
 
   private readonly undiciDispatcher: UndiciAgent;
   private readonly lanes = new Map<number, DirectLaneRuntime>();
@@ -498,7 +684,14 @@ export class DirectAugLoopEngine {
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
-    this.undiciDispatcher = new UndiciAgent({ connect: { family: 4, timeout: 30_000 } });
+    this.undiciDispatcher = new UndiciAgent({
+      connect: {
+        family: 4,
+        timeout: 30_000,
+        keepAlive: true,
+        keepAliveInitialDelay: 15_000,
+      },
+    });
     this.createWebSocket =
       options.createWebSocket ??
       ((url, headers) =>
@@ -510,6 +703,7 @@ export class DirectAugLoopEngine {
       options.refreshTokenFn ??
       ((rt) => exchangeMicrosoftRefreshToken(rt, this.resolveUserAgent()));
     this.seedLaneFn = options.seedLaneFn;
+    this.uploadImageFn = options.uploadImageFn ?? uploadAugLoopImageDirect;
     this.state = readDirectSessionState(this.profileDir) ?? {
       version: 1,
       lanes: {},
@@ -685,10 +879,11 @@ export class DirectAugLoopEngine {
       rt.history = [];
       rt.epoch = this.epochCounter += 1;
     }
-    // Only reset the shared WS if no other lane currently has an in-flight query on it.
-    if (this.shared.pendingQueries.size === 0) {
-      this.closeSharedSocket();
-    }
+    // Never tear down a shared WS that another lane is actively connecting, actively using,
+    // or has already re-established cleanly (the socket close handler already clears dead ones).
+    if (this.shared.pendingQueries.size > 0 || this.shared.connectInFlight) return;
+    if (lane !== undefined && this.shared.wsReady && this.shared.ws?.readyState === 1) return;
+    this.closeSharedSocket();
   }
 
   async resetLane(lane?: number): Promise<void> {
@@ -699,8 +894,8 @@ export class DirectAugLoopEngine {
       rt.history = [];
       rt.epoch = this.epochCounter += 1;
     }
-    // Never disrupt other lanes' active turns or discard a valid 24h seed on a transient blip.
-    if (this.shared.pendingQueries.size > 0) return;
+    // Never disrupt other lanes' active turns or in-flight reconnect, or discard a valid 24h seed.
+    if (this.shared.pendingQueries.size > 0 || this.shared.connectInFlight) return;
     const existing = this.getValidSharedSeed();
     const seededAtMs = existing?.seededAt ? Date.parse(existing.seededAt) : 0;
     if (existing && Number.isFinite(seededAtMs) && Date.now() - seededAtMs < 5 * 60_000) {
@@ -806,9 +1001,16 @@ export class DirectAugLoopEngine {
         if (!forceReseed && recheck) {
           return recheck;
         }
-        const res = this.seedLaneFn
-          ? await this.seedLaneFn(0, seedAc.signal)
-          : await this.seedLaneViaPlaywright(0, seedAc.signal);
+        let res: DirectAugLoopSeedResult;
+        try {
+          res = this.seedLaneFn
+            ? await this.seedLaneFn(0, seedAc.signal)
+            : await this.seedLaneViaPlaywright(0, seedAc.signal);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.log(`[copilot-web:direct] AugLoop session seed failed: ${msg}`);
+          throw err;
+        }
         this.persistState({
           lanes: { "0": res.laneSeed },
           ...(res.augToken ? { augToken: res.augToken } : {}),
@@ -881,6 +1083,7 @@ export class DirectAugLoopEngine {
       headless: true,
       args: [
         "--headless=new",
+        "--disable-quic",
         "--disable-blink-features=AutomationControlled",
         "--no-default-browser-check",
         "--no-first-run",
@@ -1102,9 +1305,14 @@ export class DirectAugLoopEngine {
       }
 
       // Wait for WacFrame_PowerPoint_0 and enabled "Chat with Copilot" button.
+      // On networks with intermittent TCP resets, a cold JS bundle from res.cdn.office.net can
+      // fail once and leave the shell stuck at frames=1; reloading inside the same browser context
+      // reuses already-cached bundles and recovers cleanly.
       let wacFrame: ReturnType<typeof activePage.frames>[number] | undefined;
       let authHostTicks = 0;
-      for (let i = 0; i < 45 && Date.now() < deadline; i += 1) {
+      let missingWacTicks = 0;
+      let reloadCount = 0;
+      for (let i = 0; i < 55 && Date.now() < deadline; i += 1) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
         if (isMicrosoftAuthHost(activePage.url())) {
           authHostTicks += 1;
@@ -1129,6 +1337,20 @@ export class DirectAugLoopEngine {
             .catch(() => false))
         ) {
           break;
+        }
+        if (!wacFrame) {
+          missingWacTicks += 1;
+          if (missingWacTicks >= 12 && reloadCount < 3 && Date.now() + 20_000 < deadline) {
+            reloadCount += 1;
+            missingWacTicks = 0;
+            this.log(
+              `[copilot-web:direct] PowerPoint editor frame not loaded yet; reloading page (${reloadCount}/3)...`,
+            );
+            await activePage.reload({ waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+            continue;
+          }
+        } else {
+          missingWacTicks = 0;
         }
         await sleep(1_000, signal);
       }
@@ -1597,6 +1819,10 @@ export class DirectAugLoopEngine {
         body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
         body.agentTelemetry?.agentModelTypeUsed;
       if (usedModel) pending.modelUsed = usedModel;
+      // Liveness comes only from frames for this queryId, never from other multiplexed lanes.
+      if (typeof body.responseStatus === "string" || typeof body.chunkType === "string") {
+        pending.onProgress?.();
+      }
       const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
       if (typeof effort === "string" && effort) pending.effort = effort;
       if (typeof body.finalResponse?.responseId === "string" && body.finalResponse.responseId) {
@@ -1711,7 +1937,6 @@ export class DirectAugLoopEngine {
         releaseAudienceGroup: "Production",
         runtimeVersion: "3.0.123",
         ...seed.clientMetadata,
-        flights: "",
       };
       this.sendFrame({
         protocolVersion: 2,
@@ -1780,6 +2005,8 @@ export class DirectAugLoopEngine {
         if (sh.ws === ws && ws.readyState === 1) {
           try {
             ws.send("~");
+            const pingable = ws as unknown as { ping?: () => void };
+            if (typeof pingable.ping === "function") pingable.ping();
           } catch {
             // Ignore.
           }
@@ -1866,23 +2093,82 @@ export class DirectAugLoopEngine {
         const effort = normalizeEffort(turn.effort ?? process.env.COPILOT_WEB_EFFORT);
         const isChatMode = turn.allowEditing === false;
 
-        const stallTimeoutMs =
-          (effort === "max" || effort === "xhigh") && this.turnTimeoutMs >= 60_000
-            ? Math.max(this.turnTimeoutMs, 210_000)
-            : this.turnTimeoutMs;
+        const turnImages = (turn.images ?? []).slice(-MAX_AUGLOOP_TURN_IMAGES);
+        const uploadedImages =
+          turnImages.length > 0
+            ? await Promise.all(
+                turnImages.map((image, idx) => {
+                  const ext = extForAugLoopImageMime(image.mimeType);
+                  const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
+                  const fileName = `attached-image-${idx + 1}.${ext}`;
+                  return this.uploadImageFn({
+                    sliceUrl: seed.sliceUrl,
+                    sessionKey: seed.sessionKey,
+                    origin: seed.origin,
+                    augToken,
+                    image,
+                    fileKey,
+                    fileName,
+                    ...(turn.signal ? { signal: turn.signal } : {}),
+                  });
+                }),
+              )
+            : [];
+        const promptEntities = uploadedImages.map((img) => {
+          const idx = turn.prompt.indexOf(img.fileName);
+          return {
+            range: {
+              start: idx >= 0 ? idx : Math.max(0, turn.prompt.length - 1),
+              length: idx >= 0 ? img.fileName.length : 0,
+            },
+            type: "ImageFile",
+            origin: 3,
+            file: {
+              fileType: 5,
+              fileReference: {
+                id: img.fileKey,
+                sharepointId: "",
+                url: "",
+                webUrl: "",
+                fileId: img.fileKey,
+              },
+              name: img.fileName,
+            },
+          };
+        });
+
+        const heavyEffort = effort === "max" || effort === "xhigh";
+        // Unit tests pass a short turnTimeoutMs; production uses effort-scaled deadlines.
+        const shortTestTimeout = this.turnTimeoutMs < 60_000;
+        const firstOutputTimeoutMs = shortTestTimeout
+          ? this.turnTimeoutMs
+          : heavyEffort
+            ? 240_000
+            : 150_000;
+        const idleTimeoutMs = shortTestTimeout
+          ? this.turnTimeoutMs
+          : heavyEffort
+            ? 300_000
+            : 180_000;
+        let sawOutput = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         const armStallTimeout = () => {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          timeoutTimer = setTimeout(() => {
-            const pending = this.shared.pendingQueries.get(queryId);
-            if (!pending) return;
-            this.shared.pendingQueries.delete(queryId);
-            pending.reject(
-              new CopilotTransientError(
-                `Direct AugLoop turn timed out after ${Math.round(stallTimeoutMs / 1_000)}s.`,
-              ),
-            );
-          }, stallTimeoutMs);
+          timeoutTimer = setTimeout(
+            () => {
+              const pending = this.shared.pendingQueries.get(queryId);
+              if (!pending) return;
+              this.shared.pendingQueries.delete(queryId);
+              pending.reject(
+                new CopilotTransientError(
+                  sawOutput
+                    ? `Direct AugLoop turn timed out after ${Math.round(idleTimeoutMs / 1_000)}s idle.`
+                    : `Direct AugLoop turn timed out after ${Math.round(firstOutputTimeoutMs / 1_000)}s waiting for first output.`,
+                ),
+              );
+            },
+            sawOutput ? idleTimeoutMs : firstOutputTimeoutMs,
+          );
           timeoutTimer.unref();
         };
 
@@ -1898,13 +2184,16 @@ export class DirectAugLoopEngine {
             thoughts: "",
             onDelta: (delta) => {
               emittedDelta = true;
+              sawOutput = true;
               armStallTimeout();
               turn.onDelta?.(delta);
             },
             onThought: (thought) => {
+              sawOutput = true;
               armStallTimeout();
               turn.onThought?.(thought);
             },
+            onProgress: () => armStallTimeout(),
             resolve,
             reject,
           });
@@ -1941,6 +2230,7 @@ export class DirectAugLoopEngine {
                       clientConfig: { clientName: "Aurora", clientUILocale: "en-US" },
                       queryId,
                       query: turn.prompt,
+                      ...(promptEntities.length > 0 ? { promptEntities } : {}),
                       ...(agentModelType ? { agentModelType } : {}),
                       ...(effort ? { effort } : {}),
                       allowResume: false,
@@ -2006,6 +2296,17 @@ export class DirectAugLoopEngine {
             if (timeoutTimer) clearTimeout(timeoutTimer);
           }
 
+          const resolvedEffort = normalizeEffort(result.effort);
+          if (effort && resolvedEffort && resolvedEffort !== effort) {
+            rt.conversationId = "";
+            throw new CopilotRefusedError(
+              `Microsoft PowerPoint Copilot used ${resolvedEffort} effort for ${turn.model.uiLabel} after receiving ${effort}.`,
+            );
+          }
+          if (agentModelType === "Gpt63" && result.modelUsed?.toLowerCase() !== "gpt63") {
+            rt.conversationId = "";
+            throw new CopilotModelMismatchError(result.modelUsed);
+          }
           const finalText = result.text.trim();
           if (!finalText) {
             throw new CopilotTransientError("Direct AugLoop API returned an empty response.");
@@ -2026,7 +2327,7 @@ export class DirectAugLoopEngine {
           }
 
           this.log(
-            `[copilot-web:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} effort=${result.effort ?? "?"} chatMode=${isChatMode} chars=${finalText.length}`,
+            `[copilot-web:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${result.effort ?? "?"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
           );
 
           return {

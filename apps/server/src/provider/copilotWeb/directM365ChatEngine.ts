@@ -841,6 +841,7 @@ export class DirectM365ChatEngine {
       headless: true,
       args: [
         "--headless=new",
+        "--disable-quic",
         "--disable-blink-features=AutomationControlled",
         "--no-default-browser-check",
         "--no-first-run",

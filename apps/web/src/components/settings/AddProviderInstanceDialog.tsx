@@ -50,6 +50,9 @@ import {
   ADD_PROVIDER_WIZARD_STEPS,
   ACP_REGISTRY_WIZARD_STEPS,
   LOCAL_ACP_WIZARD_STEPS,
+  MIDDLEWARE_ACCOUNT_PRESET_DRIVERS,
+  buildMiddlewareAccountPreset,
+  type MiddlewareAccountPresetKind,
   resolveAcpRegistryWizardNavigation,
   resolveWizardNavigation,
   updateProviderIdentityDraft,
@@ -75,6 +78,32 @@ const DRIVER_OPTIONS = providerClients.definitions.filter(
 const FEATURED_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured !== false);
 const MORE_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured === false);
 const EMPTY_CONFIG_DRAFT: Record<string, unknown> = {};
+// Quick presets for an extra middleware account; each gets its own home and bridge port.
+const MIDDLEWARE_PRESET_OPTIONS = [
+  {
+    kind: "copilot_claude",
+    title: "Copilot · Claude",
+    accentColor: "#7B61FF",
+    description: msg("Claude Code CLI — second Microsoft account"),
+  },
+  {
+    kind: "copilot_gpt",
+    title: "Copilot · GPT",
+    accentColor: "#0078D4",
+    description: msg("M365 & GPT — second Microsoft account"),
+  },
+  {
+    kind: "antigravity_google",
+    title: "Antigravity · Google",
+    accentColor: "#4285F4",
+    description: msg("Gemini Web — second Google account"),
+  },
+] as const satisfies ReadonlyArray<{
+  readonly kind: MiddlewareAccountPresetKind;
+  readonly title: string;
+  readonly accentColor: string;
+  readonly description: string;
+}>;
 function validateInstanceId(
   id: string,
   existing: ReadonlySet<string>,
@@ -183,6 +212,13 @@ export function AddProviderInstanceDialog({
     isManagedDriverAllowed(managedPolicy, option.driverKind),
   );
   const acpRegistryAllowed = isManagedDriverAllowed(managedPolicy, ACP_REGISTRY_DRIVER_KIND);
+  const middlewarePresetOptions = MIDDLEWARE_PRESET_OPTIONS.filter((option) => {
+    const presetDriver = ProviderDriverKind.make(MIDDLEWARE_ACCOUNT_PRESET_DRIVERS[option.kind]);
+    return (
+      providerClients.get(presetDriver) !== undefined &&
+      isManagedDriverAllowed(managedPolicy, presetDriver)
+    );
+  });
   const [driver, setDriver] = useState<ProviderDriverKind>(
     () =>
       (featuredDriverOptions[0] ?? moreDriverOptions[0])?.driverKind ??
@@ -201,6 +237,9 @@ export function AddProviderInstanceDialog({
   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
+  // Driver whose draft came from a middleware preset; its environment is saved with it.
+  const [presetEnvironmentDriver, setPresetEnvironmentDriver] =
+    useState<ProviderDriverKind | null>(null);
 
   // Reserve Codex/ChatGPT Web/Claude default ids because they run before configuration; other unconfigured
   // slots are available.
@@ -276,6 +315,7 @@ export function AddProviderInstanceDialog({
   };
   const selectDriver = (value: string) => {
     setDriver(ProviderDriverKind.make(value));
+    setPresetEnvironmentDriver(null);
     setIsManualAcpConfiguration(false);
     setHasAttemptedSubmit(false);
   };
@@ -381,6 +421,27 @@ export function AddProviderInstanceDialog({
     setHasAttemptedSubmit(false);
   };
 
+  const applyMiddlewarePreset = (kind: MiddlewareAccountPresetKind) => {
+    if (isSaving || isPreparingRegistryAgent || createdInstanceId) return;
+    const preset = buildMiddlewareAccountPreset(kind, settings.providerInstances ?? {}, existingIds);
+    const presetDriver = ProviderDriverKind.make(preset.driver);
+    setDriver(presetDriver);
+    setSelectedAcp(null);
+    setIsManualAcpConfiguration(false);
+    setIdentityByDriver((existing) =>
+      updateProviderIdentityDraft(existing, presetDriver, {
+        label: preset.label,
+        accentColor: preset.accentColor,
+        instanceIdOverride: preset.instanceId,
+      }),
+    );
+    setConfigByDriver((existing) => ({ ...existing, [presetDriver]: { ...preset.config } }));
+    setLocalEnvironment(preset.environment as ReadonlyArray<ProviderInstanceEnvironmentVariable>);
+    setPresetEnvironmentDriver(presetDriver);
+    setHasAttemptedSubmit(false);
+    setWizardStep(1);
+  };
+
   // A policy that owns this driver's launch settings also rules out ChatGPT's own runtime.
   const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
 
@@ -404,7 +465,9 @@ export function AddProviderInstanceDialog({
       ...(label.trim().length > 0 ? { displayName: label.trim() } : {}),
       ...(normalizedAccentColor ? { accentColor: normalizedAccentColor } : {}),
       ...(hasConfig ? { config } : {}),
-      ...(isLocalAcp && localEnvironment.length > 0 ? { environment: localEnvironment } : {}),
+      ...((isLocalAcp || presetEnvironmentDriver === driver) && localEnvironment.length > 0
+        ? { environment: localEnvironment }
+        : {}),
     };
     const brandedId = ProviderInstanceId.make(instanceId);
     setIsSaving(true);
@@ -524,6 +587,45 @@ export function AddProviderInstanceDialog({
                   >
                     <T>Connect a ChatGPT account instead</T>
                   </Button>
+                ) : null}
+                {middlewarePresetOptions.length > 0 ? (
+                  <div
+                    role="group"
+                    aria-labelledby="add-instance-middleware-presets-label"
+                    className="grid gap-2 pt-2"
+                  >
+                    <div
+                      id="add-instance-middleware-presets-label"
+                      className="text-sm font-medium text-foreground"
+                    >
+                      <T>Add Middleware Account</T>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {middlewarePresetOptions.map((option) => (
+                        <button
+                          key={option.kind}
+                          type="button"
+                          disabled={isSaving || isPreparingRegistryAgent || !canManageProviders}
+                          onClick={() => applyMiddlewarePreset(option.kind)}
+                          className="flex min-w-0 cursor-pointer items-start gap-2 rounded-lg bg-card px-3 py-2.5 text-left outline-none ring-1 ring-black/5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white/3 dark:ring-white/5 dark:hover:bg-white/5"
+                        >
+                          <span
+                            aria-hidden
+                            className="mt-1.5 size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: option.accentColor }}
+                          />
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm font-medium text-foreground">
+                              {option.title}
+                            </span>
+                            <span className="block text-2xs text-muted-foreground">
+                              {m(option.description)}
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 ) : null}
               </div>
 

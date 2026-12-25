@@ -3,6 +3,7 @@
 // as the upstream sent them. The session's T3 bearer stops here; the upstream's own token is
 // added here and goes nowhere else.
 import { mcpServerVariableRecord, type ThreadId } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,6 +19,7 @@ import {
 } from "effect/http";
 
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
+import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -26,6 +28,7 @@ import * as McpGateway from "./McpGateway.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
+import { resolveAgentTools } from "./resolveAgentTools.ts";
 
 /** JSON-RPC requests are small; a body past this is not one an MCP client sends. */
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
@@ -87,6 +90,51 @@ const isHandshake = (body: Uint8Array) => {
   return Option.isSome(message) && ["initialize", "server/discover"].includes(message.value.method);
 };
 
+const IDEMPOTENT_MCP_METHODS = new Set([
+  "initialize",
+  "server/discover",
+  "notifications/initialized",
+  "tools/list",
+  "resources/list",
+  "resources/templates/list",
+  "prompts/list",
+  "ping",
+]);
+
+/** Only GET/DELETE and read-only/handshake JSON-RPC methods are retried automatically. */
+const isRetryableRequest = (method: string, body: Uint8Array | undefined): boolean => {
+  if (method === "GET" || method === "DELETE") return true;
+  if (method !== "POST" || body === undefined) return false;
+  const message = decodeMethod(new TextDecoder().decode(body));
+  return Option.isSome(message) && IDEMPOTENT_MCP_METHODS.has(message.value.method);
+};
+
+const RETRY_DELAYS_MS = [200, 500] as const;
+const HANDSHAKE_ATTEMPT_TIMEOUT = "8 seconds";
+const isTransientUpstreamStatus = (status: number) =>
+  status === 502 || status === 503 || status === 504;
+
+const safeErrorCode = (cause: unknown): string => {
+  if (typeof cause !== "object" || cause === null) return "unknown";
+  const record = cause as Record<string, unknown>;
+  const inner =
+    typeof record.cause === "object" && record.cause !== null
+      ? (record.cause as Record<string, unknown>)
+      : undefined;
+  const nested =
+    inner && typeof inner.cause === "object" && inner.cause !== null
+      ? (inner.cause as Record<string, unknown>)
+      : undefined;
+  const code =
+    (typeof nested?.code === "string" && nested.code) ||
+    (typeof inner?.code === "string" && inner.code) ||
+    (typeof record.code === "string" && record.code) ||
+    (typeof record.reason === "string" && record.reason) ||
+    (typeof record._tag === "string" && record._tag) ||
+    "unknown";
+  return code;
+};
+
 const makeHandler = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -94,6 +142,7 @@ const makeHandler = Effect.gen(function* () {
   const oauth = yield* McpClientOAuth.McpClientOAuth;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const client = yield* HttpClient.HttpClient;
+  const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
 
   /**
    * Whether current settings still give the thread this server at the routed address. Routes are
@@ -190,7 +239,8 @@ const makeHandler = Effect.gen(function* () {
     );
     // Scoped to this request, so an agent that hangs up cancels the upstream call too.
     const http = HttpClient.withScope(client);
-    const send = (token: string) => {
+    const retryable = isRetryableRequest(method, body);
+    const sendOnce = (token: string) => {
       let outgoing = HttpClientRequest.make(method)(upstream.transport.url).pipe(
         HttpClientRequest.setHeaders({ ...configured, ...forwarded }),
         HttpClientRequest.bearerToken(token),
@@ -202,13 +252,47 @@ const makeHandler = Effect.gen(function* () {
           request.headers["content-type"] ?? "application/json",
         );
       }
-      return http.execute(outgoing).pipe(
+      const exec = http.execute(outgoing).pipe(
         // A redirect would carry the token to an address nobody configured.
         Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
         Effect.provideService(HttpClient.TracerPropagationEnabled, false),
         // Span attributes would record the upstream URL.
         Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
       );
+      return retryable ? exec.pipe(Effect.timeout(HANDSHAKE_ATTEMPT_TIMEOUT)) : exec;
+    };
+
+    const send = (token: string) => {
+      if (!retryable) return sendOnce(token);
+      const attempt = (
+        index: number,
+      ): ReturnType<typeof sendOnce> =>
+        sendOnce(token).pipe(
+          Effect.flatMap((res) => {
+            if (isTransientUpstreamStatus(res.status) && index < RETRY_DELAYS_MS.length) {
+              const delayMs = RETRY_DELAYS_MS[index]!;
+              return Stream.runDrain(res.stream).pipe(
+                Effect.ignore,
+                Effect.andThen(Effect.sleep(`${delayMs} millis`)),
+                Effect.andThen(attempt(index + 1)),
+              );
+            }
+            return Effect.succeed(res);
+          }),
+          Effect.catch((err) => {
+            if (index >= RETRY_DELAYS_MS.length) return Effect.fail(err);
+            const delayMs = RETRY_DELAYS_MS[index]!;
+            return Effect.logWarning("mcp-gateway.upstream-retry", {
+              server: name,
+              attempt: index + 1,
+              code: safeErrorCode(err),
+            }).pipe(
+              Effect.andThen(Effect.sleep(`${delayMs} millis`)),
+              Effect.andThen(attempt(index + 1)),
+            );
+          }),
+        );
+      return attempt(0);
     };
 
     // Startup failures live in Settings. Only a failed call mid-turn needs a chat prompt.
@@ -240,21 +324,51 @@ const makeHandler = Effect.gen(function* () {
         route.ended.pipe(Effect.as(undefined)),
       );
 
-    const token = yield* whileRouted(oauth.accessToken(upstream));
-    if (token === undefined) return revokedResponse;
-    if (token.value === undefined) return yield* signInRequired;
+    const transientAuthUnavailable = Effect.logWarning("mcp-gateway.oauth-refresh-transient", {
+      server: name,
+    }).pipe(
+      Effect.as(
+        refuse(
+          503,
+          "mcp_oauth_temporarily_unavailable",
+          `${name}'s sign-in server couldn't be reached to refresh the token. Try again shortly.`,
+        ),
+      ),
+    );
+
+    const resolveTokenStatus = (refused?: string): Effect.Effect<McpClientOAuth.McpAccessTokenStatus> =>
+      oauth.accessTokenStatus !== undefined
+        ? oauth.accessTokenStatus(upstream, refused)
+        : oauth
+            .accessToken(upstream, refused)
+            .pipe(
+              Effect.map((token) =>
+                token !== undefined
+                  ? ({ status: "token", token } as const)
+                  : ({ status: "signedOut" } as const),
+              ),
+            );
+
+    const tokenResult = yield* whileRouted(resolveTokenStatus());
+    if (tokenResult === undefined) return revokedResponse;
+    if (tokenResult.value.status === "signedOut") return yield* signInRequired;
+    if (tokenResult.value.status === "transientError") return yield* transientAuthUnavailable;
+    const tokenValue = tokenResult.value.token;
     if (!(yield* authorized)) return revokedResponse;
-    const sent = yield* whileRouted(send(token.value));
+    const sent = yield* whileRouted(send(tokenValue));
     if (sent === undefined) return revokedResponse;
     let response = sent.value;
     if (response.status === 401) {
       // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
-      const next = yield* whileRouted(oauth.accessToken(upstream, token.value));
+      const next = yield* whileRouted(resolveTokenStatus(tokenValue));
       if (next === undefined) return revokedResponse;
-      if (next.value === undefined || next.value === token.value) return yield* signInRequired;
+      if (next.value.status === "transientError") return yield* transientAuthUnavailable;
+      if (next.value.status === "signedOut" || next.value.token === tokenValue) {
+        return yield* signInRequired;
+      }
       // Anything may have changed while the refresh waited.
       if (!(yield* authorized)) return revokedResponse;
-      const retried = yield* whileRouted(send(next.value));
+      const retried = yield* whileRouted(send(next.value.token));
       if (retried === undefined) return revokedResponse;
       response = retried.value;
       if (response.status === 401) return yield* signInRequired;
@@ -269,8 +383,16 @@ const makeHandler = Effect.gen(function* () {
     }
     const issued = response.headers[SESSION_HEADER];
     if (issued !== undefined && response.status < 300) route.claimSession(issued);
-    if (response.status < 300) route.setSignInRequired(false);
-    if (method === "DELETE" && sessionId !== undefined && response.status < 300) {
+    if (response.status < 300) {
+      route.setSignInRequired(false);
+      // Clear any stale "Failed to start" banner as soon as this routed server succeeds.
+      if (Option.isSome(mcpSessions)) {
+        yield* mcpSessions.value.clearStartupFailures(
+          (failure) => failure.name === name && failure.definedBy !== "agent",
+        );
+      }
+    }
+    if (sessionId !== undefined && ((method === "DELETE" && response.status < 300) || response.status === 404)) {
       route.dropSession(sessionId);
     }
     const headers: Record<string, string> = {
@@ -294,6 +416,7 @@ const makeHandler = Effect.gen(function* () {
       Effect.logWarning("mcp-gateway.upstream-failed", {
         cause:
           typeof cause === "object" && cause !== null && "_tag" in cause ? cause._tag : "unknown",
+        code: safeErrorCode(cause),
       }).pipe(
         Effect.as(refuse(502, "mcp_upstream_unreachable", "The MCP server couldn't be reached.")),
       ),
@@ -301,15 +424,43 @@ const makeHandler = Effect.gen(function* () {
   );
 });
 
-/** Settings changes end open relays; their next request is checked against the new settings. */
+/** Settings changes end open relays; startup & wake-from-sleep pre-warm OAuth grants so tokens never expire silently. */
 const layerPolicyWatch = Layer.effectDiscard(
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
     const gateway = yield* McpGateway.McpGateway;
+    const oauth = yield* McpClientOAuth.McpClientOAuth;
+    const powerMonitor = yield* Effect.serviceOption(HostPowerMonitor.HostPowerMonitor);
+
+    const warmStoredGrants = settings.getSettings.pipe(
+      Effect.flatMap((current) =>
+        current.mcpGatewayEnabled && oauth.warmUp !== undefined
+          ? oauth.warmUp(resolveAgentTools(current, null).servers)
+          : Effect.void,
+      ),
+      Effect.ignoreCause,
+    );
+
+    // Pre-warm all stored OAuth grants in the background on server start so expired overnight
+    // tokens refresh before the first agent turn hits `/mcp/up/<name>`.
+    yield* Effect.forkScoped(warmStoredGrants);
+
     yield* settings.streamChanges.pipe(
       Stream.runForEach(() => gateway.policyChanged),
       Effect.forkScoped,
     );
+
+    if (Option.isSome(powerMonitor)) {
+      let wasSuspended = false;
+      yield* powerMonitor.value.streamChanges.pipe(
+        Stream.runForEach((snapshot) => {
+          const resumed = wasSuspended && !snapshot.suspended;
+          wasSuspended = snapshot.suspended;
+          return resumed ? Effect.forkScoped(warmStoredGrants).pipe(Effect.asVoid) : Effect.void;
+        }),
+        Effect.forkScoped,
+      );
+    }
   }),
 );
 

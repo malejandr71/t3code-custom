@@ -335,8 +335,50 @@ export function resolveHeadersForAppMcpSync(rec: T3AppMcpServerRecord): Record<s
   return headers;
 }
 
+export interface AppMcpExcludeOptions {
+  /** Names already managed by T3 settings/gateway or explicitly disabled (matched case-insensitively). */
+  readonly names?: ReadonlyArray<string> | undefined;
+  /** HTTP URLs already managed by T3 settings/gateway (matched after trimming trailing slashes). */
+  readonly urls?: ReadonlyArray<string> | undefined;
+}
+
+function normalizeComparableMcpUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  return trimmed.replace(/\/+$/, "");
+}
+
+function isExcludedAppMcp(
+  srv: T3ResolvedAppMcpServer,
+  exclude: AppMcpExcludeOptions | undefined,
+): boolean {
+  if (!exclude) return false;
+  if (exclude.names && exclude.names.length > 0) {
+    const srvNameLower = srv.safeName.toLowerCase();
+    const rawNameLower = srv.record.name.trim().toLowerCase();
+    for (const name of exclude.names) {
+      const lower = name.trim().toLowerCase();
+      const safe = sanitizeMcpServerKey(name).toLowerCase();
+      if (lower === srvNameLower || lower === rawNameLower || safe === srvNameLower) {
+        return true;
+      }
+    }
+  }
+  if (exclude.urls && exclude.urls.length > 0 && srv.url) {
+    const srvUrl = normalizeComparableMcpUrl(srv.url);
+    if (srvUrl) {
+      for (const u of exclude.urls) {
+        if (normalizeComparableMcpUrl(u) === srvUrl) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function resolveActiveAppMcpServersSync(
   baseDir?: string,
+  exclude?: AppMcpExcludeOptions,
 ): ReadonlyArray<T3ResolvedAppMcpServer> {
   if (baseDir === undefined && process.env.VITEST) {
     return [];
@@ -355,21 +397,26 @@ export function resolveActiveAppMcpServersSync(
 
     if (rec.transport === "stdio") {
       if (!rec.command) continue;
-      resolved.push({
+      // Never spawn broken unexpanded template variables or nonexistent absolute binaries.
+      if (rec.command.includes("${") || (rec.args ?? []).some((a) => a.includes("${"))) continue;
+      const absoluteCommand = resolveExecutablePathSync(rec.command);
+      if (!absoluteCommand) continue;
+      const entry: T3ResolvedAppMcpServer = {
         record: rec,
         safeName,
         transport: "stdio",
         resolvedHeaders: {},
         command: rec.command,
-        absoluteCommand: resolveExecutablePathSync(rec.command),
+        absoluteCommand,
         args: rec.args ?? [],
         ...(rec.cwd ? { cwd: rec.cwd } : {}),
         env: rec.env ?? {},
         ...(rec.timeoutMs ? { timeoutMs: rec.timeoutMs } : {}),
-      });
+      };
+      if (!isExcludedAppMcp(entry, exclude)) resolved.push(entry);
     } else {
-      if (!rec.url) continue;
-      resolved.push({
+      if (!rec.url || rec.url.includes("${")) continue;
+      const entry: T3ResolvedAppMcpServer = {
         record: rec,
         safeName,
         transport: rec.transport,
@@ -379,14 +426,18 @@ export function resolveActiveAppMcpServersSync(
         args: [],
         env: {},
         ...(rec.timeoutMs ? { timeoutMs: rec.timeoutMs } : {}),
-      });
+      };
+      if (!isExcludedAppMcp(entry, exclude)) resolved.push(entry);
     }
   }
   return resolved;
 }
 
 /** Format active T3 App MCP servers for Claude Agent SDK `mcpServers` map. */
-export function buildClaudeAppMcpServers(baseDir?: string): Record<
+export function buildClaudeAppMcpServers(
+  baseDir?: string,
+  exclude?: AppMcpExcludeOptions,
+): Record<
   string,
   | {
       type: "http" | "sse";
@@ -414,7 +465,7 @@ export function buildClaudeAppMcpServers(baseDir?: string): Record<
         env?: Record<string, string>;
       }
   > = {};
-  for (const srv of resolveActiveAppMcpServersSync(baseDir)) {
+  for (const srv of resolveActiveAppMcpServersSync(baseDir, exclude)) {
     if (srv.transport === "stdio" && srv.command) {
       out[srv.safeName] = {
         type: "stdio",
@@ -440,9 +491,10 @@ export function buildClaudeAppMcpServers(baseDir?: string): Record<
 /** Format active T3 App MCP servers as Codex `config` entries (`mcp_servers.<name>`). */
 export function buildCodexAppMcpConfigEntries(
   baseDir?: string,
+  exclude?: AppMcpExcludeOptions,
 ): Record<string, Record<string, unknown>> {
   const out: Record<string, Record<string, unknown>> = {};
-  for (const srv of resolveActiveAppMcpServersSync(baseDir)) {
+  for (const srv of resolveActiveAppMcpServersSync(baseDir, exclude)) {
     const key = `mcp_servers.${srv.safeName}`;
     if (srv.transport === "stdio" && srv.command) {
       out[key] = {
@@ -475,7 +527,10 @@ export function buildCodexAppMcpConfigEntries(
 }
 
 /** Format active T3 App MCP servers for ACP `session/new` & `session/load`. */
-export function buildAcpAppMcpServers(baseDir?: string): {
+export function buildAcpAppMcpServers(
+  baseDir?: string,
+  exclude?: AppMcpExcludeOptions,
+): {
   readonly httpServers: ReadonlyArray<{
     readonly type: "http";
     readonly name: string;
@@ -504,7 +559,7 @@ export function buildAcpAppMcpServers(baseDir?: string): {
     readonly env: ReadonlyArray<{ readonly name: string; readonly value: string }>;
   }> = [];
 
-  for (const srv of resolveActiveAppMcpServersSync(baseDir)) {
+  for (const srv of resolveActiveAppMcpServersSync(baseDir, exclude)) {
     if (srv.transport === "stdio") {
       const cmd = srv.absoluteCommand ?? srv.command;
       if (!cmd || !NodePath.isAbsolute(cmd)) continue;

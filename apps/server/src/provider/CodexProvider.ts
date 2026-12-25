@@ -275,16 +275,11 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
   return account.email;
 }
 
-export function codexDefaultReasoningEffortOverride(model: string): "medium" | undefined {
-  return codexModelFamily(model) === "gpt-6-astra" ? "medium" : undefined;
-}
-
 export function mapCodexModelCapabilities(
   model: CodexSchema.V2ModelListResponse__Model,
 ): ModelCapabilities {
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
-    reasoningEffort ===
-    (codexDefaultReasoningEffortOverride(model.model) ?? model.defaultReasoningEffort)
+    reasoningEffort === model.defaultReasoningEffort
       ? {
           id: reasoningEffort,
           label: reasoningEffortLabel(reasoningEffort),
@@ -1076,6 +1071,11 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
   });
 });
 
+function isWebWrapperCodexBinary(binaryPath: string | undefined): boolean {
+  const normalized = (binaryPath ?? "").trim().replaceAll("\\", "/");
+  return /(?:^|\/)codex-(?:copilot|chatgpt)-web(?:\.cmd|\.exe)?$/i.test(normalized);
+}
+
 export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function* (input: {
   readonly helper: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>;
   readonly codexSettings: CodexSettings;
@@ -1083,6 +1083,11 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
 }) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!input.codexSettings.enabled) return undefined;
+  if (isWebWrapperCodexBinary(input.codexSettings.binaryPath)) {
+    return {
+      usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+    };
+  }
   const resolvedEnvironment = providerProbeEnvironment(input.environment ?? process.env);
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",

@@ -14,7 +14,16 @@ import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 // oxlint-disable effecttsgo/node-builtin-import
+import * as NodeDns from "node:dns";
 import * as NodeHttp from "node:http";
+
+// Prefer IPv4 when hosts publish both A and AAAA records so VPNs or networks without
+// working IPv6 routes don't burn 10s+ connect timeouts on MCP OAuth, gateways, or usage fetches.
+try {
+  NodeDns.setDefaultResultOrder("ipv4first");
+} catch {
+  // Ignore on runtimes that disallow changing DNS result order.
+}
 
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";

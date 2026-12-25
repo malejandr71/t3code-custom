@@ -1305,22 +1305,29 @@ export function acpMcpContext(
   callLauncher: string | undefined,
   resolveCommand: (server: string, command: string) => string = (_server, command) => command,
 ): AcpMcpContext {
-  const appMcps = buildAcpAppMcpServers();
   if (session === undefined) {
+    const appMcps = buildAcpAppMcpServers();
     return {
       servers: [...appMcps.stdioServers],
       acpServers: [],
       httpServers: mcpOverHttp === true ? [...appMcps.httpServers] : [],
     };
   }
+  const sourceServers = session.tools?.servers ?? [];
+  const appMcps = buildAcpAppMcpServers(undefined, {
+    names: [
+      ...sourceServers.map((s) => s.name),
+      ...(session.tools?.disabledAgentMcpServers ?? []),
+    ],
+    urls: sourceServers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
+  });
   const exposure = mcpToolExposureMode(deferMcpTools);
   const bridgeToolExposure = exposure === "deferred-proxy" ? exposure : undefined;
   // Both lists carry them: an agent that takes T3's server over ACP or HTTP
   // gets only that list, so the user's servers would otherwise be lost.
-  const userServers = acpUserMcpServers(session.tools?.servers ?? [], resolveCommand);
+  const userServers = acpUserMcpServers(sourceServers, resolveCommand);
   // The MCP gateway serves servers T3 signed in to at `<endpoint>/up/<name>`, with the session's
   // own bearer. Agents without HTTP MCP drop those, so they reach them through the stdio bridge.
-  const sourceServers = session.tools?.servers ?? [];
   const isRouted = (server: ResolvedMcpServer) =>
     isGatewayRoutedHttpMcpServer(server, session.endpoint);
   const bridgedUserServers: ReadonlyArray<EffectAcpSchema.McpServer> = [

@@ -3039,16 +3039,25 @@ export function claudeMcpQueryOverrides(input: {
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
   readonly sdkSettings?: ClaudeSdkSettings;
 } {
-  const appMcpServers = buildClaudeAppMcpServers();
-  const hasAppMcps = Object.keys(appMcpServers).length > 0;
   const session = input.mcpSession;
   if (session === undefined) {
+    const appMcpServers = buildClaudeAppMcpServers();
+    const hasAppMcps = Object.keys(appMcpServers).length > 0;
     return {
       ...(input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools }),
       ...(hasAppMcps ? { mcpServers: appMcpServers } : {}),
     };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+  // Never inject an unauthenticated app-mcp-servers.json duplicate when settings/gateway already
+  // manages a server with the same name (case-insensitively) or URL, or when disabled.
+  const appMcpServers = buildClaudeAppMcpServers(undefined, {
+    names: [
+      ...tools.servers.map((s) => s.name),
+      ...(tools.disabledAgentMcpServers ?? []),
+    ],
+    urls: tools.servers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
+  });
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
@@ -10243,13 +10252,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const reportMcpStartupFailures = Effect.fn("ClaudeAdapter.reportMcpStartupFailures")(
           function* (liveQuery: ClaudeLiveQueryContext, context: ActiveClaudeTurnContext) {
             if (!liveQuery.checkMcpStartup) return;
-            const statuses = yield* liveQuery.query.mcpServerStatus.pipe(
+            const statusResult = yield* liveQuery.query.mcpServerStatus.pipe(
+              Effect.asSome,
               Effect.timeoutOrElse({
-                duration: "2 seconds",
-                orElse: () => Effect.succeed<ReadonlyArray<ClaudeMcpServerStatus>>([]),
+                duration: "8 seconds",
+                orElse: () => Effect.succeed(Option.none<ReadonlyArray<ClaudeMcpServerStatus>>()),
               }),
-              Effect.orElseSucceed((): ReadonlyArray<ClaudeMcpServerStatus> => []),
+              Effect.orElseSucceed(() => Option.none<ReadonlyArray<ClaudeMcpServerStatus>>()),
             );
+            // Keep checking on later turns if the status query timed out during slow MCP startup.
+            if (Option.isNone(statusResult)) return;
+            const statuses = statusResult.value;
             liveQuery.checkMcpStartup = statuses.some((status) => status.status === "pending");
             for (const status of statuses) {
               if (status.scope === "claudeai" || status.name === CLAUDE_T3_MCP_SERVER) continue;

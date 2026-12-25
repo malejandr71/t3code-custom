@@ -865,10 +865,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       }: { readonly fresh?: boolean } = {}) {
         if (!settings.enabled || !options.probeUsage || usesCredentials) return;
         if (!(yield* usageAccess)) return yield* denyUsage;
-        if (!fresh) return yield* managed.refreshUsage?.() ?? Effect.void;
-        // The managed refresh skips unsupported or missing limits, including after CLI logout.
+        // Avoid running a full ACP health check on every Usage tab open; probe usage directly
+        // while keeping the throttle interval on automatic (!fresh) refreshes.
         const { draft } = yield* SubscriptionRef.get(metadata);
-        if (draft.installed && draft.auth.status !== "unauthenticated") yield* refreshUsage();
+        if (!draft.installed || draft.auth.status === "unauthenticated") return;
+        if (!fresh && draft.usageLimits?.unavailable?.reason === "unsupported") return;
+        yield* refreshUsage(!fresh);
       }),
     } satisfies ManagedServerProvider,
     onSessionStarted,

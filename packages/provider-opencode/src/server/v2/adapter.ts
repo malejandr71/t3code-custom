@@ -4974,8 +4974,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }
       }
       yield* prepareUserMcp(state, turnInput.threadId, directory, mcpSession);
-      // Register T3 Code App-Level MCP servers so they work universally in OpenCode & OpenCode 2.
-      for (const appSrv of resolveActiveAppMcpServersSync()) {
+      // Register T3 Code App-Level MCP servers so they work universally in OpenCode & OpenCode 2,
+      // excluding any server already managed by settings/gateway to prevent unauthenticated duplicates.
+      const userMcpServers = mcpSession?.tools?.servers ?? [];
+      for (const appSrv of resolveActiveAppMcpServersSync(undefined, {
+        names: [
+          ...userMcpServers.map((s) => s.name),
+          ...(mcpSession?.tools?.disabledAgentMcpServers ?? []),
+        ],
+        urls: userMcpServers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
+      })) {
         const mcpConfig =
           appSrv.transport === "stdio" && appSrv.command
             ? new Mcp.LocalConfig({

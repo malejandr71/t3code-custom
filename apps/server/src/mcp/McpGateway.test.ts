@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -60,6 +61,10 @@ const mockUpstream = Effect.acquireRelease(
         readonly hits: Array<UpstreamHit>;
         /** Access tokens /mcp refuses as if the upstream revoked them. */
         readonly refused: Set<string>;
+        /** Number of next /mcp calls that return 503 before succeeding. */
+        transient503: number;
+        /** Number of next /mcp calls whose socket is destroyed before answering (ECONNRESET). */
+        dropSocket: number;
         /** Resolves when a held stream's caller disconnects. */
         readonly heldClosed: Promise<void>;
         /** Resolves when a stalled call reached the upstream. */
@@ -109,6 +114,15 @@ const mockUpstream = Effect.acquireRelease(
               return response.end();
             }
             if (path !== "/mcp") return json(404, {});
+            if (handle.dropSocket > 0) {
+              handle.dropSocket -= 1;
+              request.socket.destroy();
+              return;
+            }
+            if (handle.transient503 > 0) {
+              handle.transient503 -= 1;
+              return json(503, { error: "temporarily_unavailable" });
+            }
             const token = (request.headers.authorization ?? "").replace(/^Bearer /, "");
             if (refused.has(token)) {
               return json(
@@ -189,20 +203,24 @@ const mockUpstream = Effect.acquireRelease(
             );
           });
         });
-        server.listen(0, "127.0.0.1", () =>
-          resolve({
-            base: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
-            hits,
-            refused,
-            heldClosed,
-            stallArrived,
-            releaseHeld: () => held?.end(),
-            close: () => {
-              held?.destroy();
-              server.close();
-            },
-          }),
-        );
+        const handle = {
+          base: "",
+          hits,
+          refused,
+          transient503: 0,
+          dropSocket: 0,
+          heldClosed,
+          stallArrived,
+          releaseHeld: () => held?.end(),
+          close: () => {
+            held?.destroy();
+            server.close();
+          },
+        };
+        server.listen(0, "127.0.0.1", () => {
+          handle.base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+          resolve(handle);
+        });
       }),
   ),
   (server) => Effect.sync(server.close),
@@ -806,4 +824,83 @@ it.live("asks for a sign-in when a routed grant is lost, and recovers without a 
     assert.strictEqual(recovered.status, 200);
     assert.isFalse(yield* gateway.signInRequired(threadA, "logs"));
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "retries transient socket drops and 503s on MCP handshakes without retrying mutating tools/call, and clears stale startup failures on success",
+  () =>
+    Effect.gen(function* () {
+      const { route, services, upstream, servers } = yield* setup;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions.pipe(
+        Effect.provide(McpProviderSessions.layer),
+      );
+      yield* mcpSessions.set({
+        threadId: threadA,
+        providerSessionId: "credential-a",
+        tools: agentTools(servers, []),
+      });
+      yield* mcpSessions.reportStartup(threadA, claude, "logs", { canDisable: true });
+      assert.strictEqual((yield* mcpSessions.startupFailures).length, 1);
+
+      yield* route();
+      const withSessions = Context.add(
+        services,
+        McpProviderSessions.McpProviderSessions,
+        mcpSessions,
+      );
+      const { handler } = yield* handlerFor(withSessions, { enabled: true, servers });
+
+      // Simulate an ISP TLS/TCP reset followed by a cold-start 503 on initialize.
+      upstream.dropSocket = 1;
+      upstream.transient503 = 1;
+      const initialized = yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
+      assert.strictEqual(initialized.status, 200);
+      assert.strictEqual(upstream.hits.length, 3);
+      // Stale startup failure cleared automatically once the routed server succeeded.
+      assert.deepStrictEqual(yield* mcpSessions.startupFailures, []);
+
+      // Mutating tools/call must NOT be retried on 503 (avoid duplicate side effects).
+      upstream.hits.length = 0;
+      upstream.transient503 = 1;
+      const toolCall = yield* call(handler, "/mcp/up/logs", {
+        bearer: "session-a",
+        body: rpc("tools/call", 9, { name: "echo" }),
+        headers: { "mcp-session-id": "upstream-session" },
+      });
+      assert.strictEqual(toolCall.status, 503);
+      assert.strictEqual(upstream.hits.length, 1);
+    }).pipe(Effect.scoped),
+);
+
+it.live(
+  "returns 503 instead of 401 sign-in required when OAuth token refresh fails transiently",
+  () =>
+    Effect.gen(function* () {
+      const { route, services, upstream, servers, gateway } = yield* setup;
+      yield* route();
+      const { handler } = yield* handlerFor(services, { enabled: true, servers });
+      // First call succeeds with token "first" and establishes upstream session.
+      const ok = yield* call(handler, "/mcp/up/logs", { bearer: "session-a" });
+      assert.strictEqual(ok.status, 200);
+
+      // Force upstream to reject "first" AND make OAuth token refresh transiently fail by
+      // overriding McpClientOAuth.accessTokenStatus in services.
+      const realOAuth = Context.get(services, McpClientOAuth.McpClientOAuth);
+      const flakyServices = Context.add(
+        services,
+        McpClientOAuth.McpClientOAuth,
+        McpClientOAuth.McpClientOAuth.of({
+          ...realOAuth,
+          accessTokenStatus: () => Effect.succeed({ status: "transientError" as const }),
+        }),
+      );
+      const { handler: flakyHandler } = yield* handlerFor(flakyServices, {
+        enabled: true,
+        servers,
+      });
+      const res = yield* call(flakyHandler, "/mcp/up/logs", { bearer: "session-a" });
+      assert.strictEqual(res.status, 503);
+      assert.isFalse(yield* gateway.signInRequired(threadA, "logs"));
+      void upstream;
+    }).pipe(Effect.scoped),
 );

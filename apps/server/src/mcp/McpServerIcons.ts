@@ -18,7 +18,8 @@ import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 /** Kept small: every icon travels with each listing. */
 const MAX_ICON_BYTES = 24 * 1024;
 const MAX_REDIRECTS = 2;
-const LOOKUP_TIMEOUT = "4 seconds";
+const LOOKUP_TIMEOUT = "1800 millis";
+const ADVERTISED_TIMEOUT = "1200 millis";
 const FOUND_TTL_MS = 6 * 60 * 60_000;
 const MISSING_TTL_MS = 10 * 60_000;
 
@@ -149,6 +150,7 @@ const make = Effect.gen(function* () {
     // The address and token are the user's; neither goes into traces.
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
     Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+    Effect.timeout(ADVERTISED_TIMEOUT),
     Effect.orElseSucceed(() => undefined),
   );
 

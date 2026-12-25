@@ -36,7 +36,6 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
-  codexDefaultReasoningEffortOverride,
   resolveCodexAppServerArgs,
 } from "../../provider/CodexProvider.ts";
 import {
@@ -943,8 +942,7 @@ function codexReasoningEffort(
     ?.capabilities?.optionDescriptors?.find((candidate) => candidate.id === "reasoningEffort");
   return (
     getModelSelectionStringOptionValue(modelSelection, "reasoningEffort") ??
-    (descriptor?.type === "select" ? descriptor.currentValue : undefined) ??
-    codexDefaultReasoningEffortOverride(modelSelection.model)
+    (descriptor?.type === "select" ? descriptor.currentValue : undefined)
   );
 }
 
@@ -1884,7 +1882,13 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
-      ...buildCodexAppMcpConfigEntries(),
+      ...buildCodexAppMcpConfigEntries(undefined, {
+        names: [
+          ...tools.servers.map((s) => s.name),
+          ...(tools.disabledAgentMcpServers ?? []),
+        ],
+        urls: tools.servers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
+      }),
       ...(!input.backgroundCompaction
         ? {}
         : input.lateBackgroundCompaction && input.mcpServerNames?.defaultCompactLimit === true
@@ -6291,7 +6295,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               return;
             }
             const notificationCode = codexErrorInfoCode(payload.error.codexErrorInfo);
-            if (!payload.willRetry) {
+            // ChatGPT sharing caps never clear within Codex's retry window: fail fast (0 retries)
+            // instead of letting Codex burn its 5 reconnect attempts.
+            const sharingLimitHit =
+              payload.willRetry === true &&
+              classifyCodexManagedError(payload.error)?.code ===
+                "subscription_sharing_usage_limit_exceeded";
+            if (!payload.willRetry || sharingLimitHit) {
               context.latestProviderFailure = {
                 nativeMessage: payload.error.message,
                 nativeCode: notificationCode,
@@ -6310,6 +6320,21 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   payload.error,
                 ),
               };
+              if (sharingLimitHit) {
+                yield* client
+                  .request("turn/interrupt", {
+                    threadId: payload.threadId,
+                    turnId: payload.turnId,
+                  })
+                  .pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("orchestration-v2.codex-sharing-limit-interrupt-failed", {
+                        cause,
+                      }),
+                    ),
+                    Effect.forkIn(scope),
+                  );
+              }
               return;
             }
             const streamingFinalAnswers = (yield* Ref.get(finalAnswerItemIdsByTurn)).get(

@@ -1,12 +1,17 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, McpGatewayServer } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
   ChevronRightIcon,
   CopyIcon,
   KeyRoundIcon,
   LayersIcon,
   Loader2Icon,
+  LogInIcon,
+  LogOutIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -16,7 +21,7 @@ import {
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useGlobalMcpServers,
   useGlobalSkills,
@@ -25,6 +30,10 @@ import {
   type T3GlobalSkillSource,
 } from "../../hooks/usePlugins";
 import { cn } from "../../lib/utils";
+import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { useMcpSignInDialog } from "../chat/McpSignInDialog";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -411,6 +420,7 @@ export function GlobalMcpsTab({
 }: {
   readonly environmentId: EnvironmentId | null;
 }) {
+  const m = useMessages();
   const {
     data,
     mcps,
@@ -424,13 +434,146 @@ export function GlobalMcpsTab({
     removeMcp,
   } = useGlobalMcpServers(environmentId, true);
 
+  const settings = useAtomValue(
+    environmentId ? serverEnvironment.settingsValueAtom(environmentId) : serverEnvironment.settingsValueAtom("" as EnvironmentId),
+  );
+  const gatewayQuery = useEnvironmentQuery(
+    environmentId ? serverEnvironment.mcpGatewayServers({ environmentId, input: {} }) : null,
+    m,
+  );
+  const gatewaySignInStart = useAtomCommand(serverEnvironment.mcpGatewaySignInStart, {
+    reportFailure: false,
+  });
+  const gatewaySignInComplete = useAtomCommand(serverEnvironment.mcpGatewaySignInComplete, {
+    reportFailure: false,
+  });
+  const gatewaySignOut = useAtomCommand(serverEnvironment.mcpGatewaySignOut, {
+    reportFailure: false,
+  });
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
+
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [signingOutName, setSigningOutName] = useState<string | null>(null);
+  const [signInTarget, setSignInTarget] = useState<{
+    readonly serverName: string;
+    readonly url: string;
+    readonly appMcpId?: string;
+    readonly nonce: number;
+  } | null>(null);
+  const startedSignInNonce = useRef(0);
   const [isMigrating, setIsMigrating] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingMcp, setEditingMcp] = useState<T3GlobalMcpRecord | null>(null);
+
+  const gatewayByKey = useMemo(() => {
+    const byName = new Map<string, McpGatewayServer>();
+    const byUrl = new Map<string, McpGatewayServer>();
+    for (const srv of gatewayQuery.data?.servers ?? []) {
+      byName.set(srv.name.toLowerCase(), srv);
+      const cfg = settings?.mcpServers?.[srv.name];
+      if (cfg?.transport.type === "http") {
+        byUrl.set(cfg.transport.url.trim().toLowerCase().replace(/\/+$/, ""), srv);
+      }
+    }
+    return { byName, byUrl };
+  }, [gatewayQuery.data?.servers, settings?.mcpServers]);
+
+  const signInFlow = useMcpSignInDialog(
+    environmentId && signInTarget
+      ? {
+          server: signInTarget.serverName,
+          start: async () => {
+            // Ensure gateway is enabled & this HTTP server is registered in settings.json so T3's
+            // local callback OAuth flow owns the token and injects it across all providers.
+            const patch: Record<string, unknown> = {};
+            if (settings?.mcpGatewayEnabled !== true) {
+              patch.mcpGatewayEnabled = true;
+            }
+            if (!settings?.mcpServers?.[signInTarget.serverName]) {
+              patch.mcpServers = {
+                [signInTarget.serverName]: {
+                  enabled: true,
+                  transport: { type: "http", url: signInTarget.url, headers: [] },
+                },
+              };
+            }
+            if (Object.keys(patch).length > 0) {
+              const saved = await updateSettings({
+                environmentId,
+                input: { patch: patch as never },
+              });
+              if (saved._tag === "Failure") {
+                return { ok: false, message: formatEnvironmentQueryError(saved.cause, m) };
+              }
+            }
+            // Prevent raw unauthenticated duplicate from app-mcp-servers.json
+            if (signInTarget.appMcpId) {
+              await toggleMcp(signInTarget.appMcpId, false).catch(() => {});
+            }
+            const result = await gatewaySignInStart({
+              environmentId,
+              input: { server: signInTarget.serverName },
+            });
+            return result._tag === "Failure"
+              ? { ok: false, message: formatEnvironmentQueryError(result.cause, m) }
+              : { ok: true, value: result.value.authorizationUrl };
+          },
+          complete: async (callbackUrl) => {
+            const result = await gatewaySignInComplete({
+              environmentId,
+              input: { server: signInTarget.serverName, callbackUrl },
+            });
+            if (result._tag === "Success") {
+              gatewayQuery.refresh();
+              void refresh();
+            }
+            return result._tag === "Failure"
+              ? { ok: false, message: formatEnvironmentQueryError(result.cause, m) }
+              : { ok: true, value: result.value };
+          },
+        }
+      : null,
+  );
+
+  useEffect(() => {
+    if (!signInTarget || signInTarget.nonce === startedSignInNonce.current) return;
+    startedSignInNonce.current = signInTarget.nonce;
+    void signInFlow.begin();
+  }, [signInTarget, signInFlow]);
+
+  const handleStartOAuth = (mcp: T3GlobalMcpRecord, matchedGateway: McpGatewayServer | undefined) => {
+    if (!environmentId || !mcp.url) return;
+    const serverName = matchedGateway?.name ?? mcp.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+    setSignInTarget({
+      serverName,
+      url: mcp.url,
+      ...(mcp.appLevel && mcp.enabled ? { appMcpId: mcp.id } : {}),
+      nonce: startedSignInNonce.current + 1,
+    });
+  };
+
+  const handleSignOutOAuth = async (serverName: string) => {
+    if (!environmentId) return;
+    setSigningOutName(serverName);
+    try {
+      const res = await gatewaySignOut({ environmentId, input: { server: serverName } });
+      if (res._tag === "Failure") {
+        toastManager.add({
+          type: "error",
+          title: `Couldn't sign out of ${serverName}`,
+          description: formatEnvironmentQueryError(res.cause, m),
+        });
+      } else {
+        toastManager.add({ type: "success", title: `Signed out of ${serverName}` });
+        gatewayQuery.refresh();
+      }
+    } finally {
+      setSigningOutName(null);
+    }
+  };
 
   const sources = useMemo(
     () => Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]),
@@ -606,12 +749,24 @@ export function GlobalMcpsTab({
             const target =
               mcp.url ?? `${mcp.command ?? ""} ${(mcp.args ?? []).join(" ")}`.trim();
             const authLabel = mcpAuthBadgeLabel(mcp);
+            const normalizedUrl = mcp.url?.trim().toLowerCase().replace(/\/+$/, "");
+            const matchedGateway =
+              gatewayByKey.byName.get(mcp.name.toLowerCase()) ??
+              (normalizedUrl ? gatewayByKey.byUrl.get(normalizedUrl) : undefined);
+            const isGatewaySignedIn = matchedGateway?.signIn === "signed-in";
+            const isRemoteHttp =
+              mcp.type !== "stdio" &&
+              typeof mcp.url === "string" &&
+              /^https?:\/\//i.test(mcp.url) &&
+              !mcp.url.includes("${") &&
+              !mcp.url.includes("mcp.example.com");
+            const effectiveEnabled = mcp.enabled || isGatewaySignedIn;
             return (
               <div
                 key={mcp.id}
                 className={cn(
                   "flex flex-col justify-between gap-2.5 rounded-xl bg-card p-3.5 ring-1 ring-black/6 dark:bg-white/3 dark:ring-white/8",
-                  !mcp.enabled && "opacity-70",
+                  !effectiveEnabled && "opacity-70",
                 )}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -625,7 +780,12 @@ export function GlobalMcpsTab({
                         <Badge variant="outline" size="sm">
                           {mcp.type.toUpperCase()}
                         </Badge>
-                        {authLabel ? (
+                        {isGatewaySignedIn ? (
+                          <Badge variant="default" size="sm" className="gap-1 bg-emerald-600/90 text-white">
+                            <CheckCircle2Icon className="size-2.5" />
+                            <span>Signed in</span>
+                          </Badge>
+                        ) : authLabel ? (
                           <Badge variant="secondary" size="sm" className="gap-1">
                             <KeyRoundIcon className="size-2.5" />
                             <span>{authLabel}</span>
@@ -647,6 +807,30 @@ export function GlobalMcpsTab({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    {environmentId && isRemoteHttp ? (
+                      isGatewaySignedIn && matchedGateway ? (
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={signingOutName === matchedGateway.name}
+                          onClick={() => void handleSignOutOAuth(matchedGateway.name)}
+                        >
+                          <LogOutIcon className="size-3" />
+                          <span>
+                            {signingOutName === matchedGateway.name ? "Signing out…" : "Sign out"}
+                          </span>
+                        </Button>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="default"
+                          onClick={() => handleStartOAuth(mcp, matchedGateway)}
+                        >
+                          <LogInIcon className="size-3" />
+                          <span>Sign in</span>
+                        </Button>
+                      )
+                    ) : null}
                     <Button
                       size="icon-xs"
                       variant="ghost"
@@ -688,12 +872,29 @@ export function GlobalMcpsTab({
                     ) : null}
                     <Switch
                       size="sm"
-                      checked={mcp.enabled}
+                      checked={effectiveEnabled}
                       disabled={busyId === mcp.id}
                       onCheckedChange={async (checked) => {
                         setBusyId(mcp.id);
                         try {
-                          await toggleMcp(mcp.id, checked);
+                          if (matchedGateway && environmentId && settings?.mcpServers?.[matchedGateway.name]) {
+                            await updateSettings({
+                              environmentId,
+                              input: {
+                                patch: {
+                                  mcpServers: {
+                                    [matchedGateway.name]: {
+                                      ...settings.mcpServers[matchedGateway.name]!,
+                                      enabled: checked,
+                                    },
+                                  },
+                                },
+                              },
+                            });
+                            gatewayQuery.refresh();
+                          } else {
+                            await toggleMcp(mcp.id, checked);
+                          }
                         } finally {
                           setBusyId(null);
                         }
@@ -745,6 +946,7 @@ export function GlobalMcpsTab({
         onSave={upsertMcp}
         onTest={testMcp}
       />
+      {signInFlow.dialog}
     </div>
   );
 }

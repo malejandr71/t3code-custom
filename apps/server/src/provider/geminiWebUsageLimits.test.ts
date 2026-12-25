@@ -63,6 +63,22 @@ describe("geminiWebUsageToLimits", () => {
       checkedAt,
     );
     expect(limits.windows).toEqual([]);
+    expect(limits.unavailable?.reason).toBe("probeFailed");
     expect(limits.unavailable?.message).toContain("TimeoutError");
+  });
+
+  it("classifies signed-out replies as unsupported so retries do not loop", () => {
+    const limits = geminiWebUsageToLimits(
+      {
+        windows: [],
+        buckets: [],
+        error:
+          "WebApiError: Gemini Web is signed out for this account: Google no longer accepts its saved session.",
+      },
+      checkedAt,
+    );
+    expect(limits.windows).toEqual([]);
+    expect(limits.unavailable?.reason).toBe("unsupported");
+    expect(limits.unavailable?.message).toContain("signed out");
   });
 });

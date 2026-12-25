@@ -34,9 +34,9 @@ import {
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
 
 /** The first release with `agy usage`. */
-// Serialize `agy usage` subprocess probes across accounts so concurrent ~1GB CLI unpacks
-// do not spike CPU/RAM or starve each other into timeout failures.
-const antigravityUsageProbeSemaphore = Semaphore.makeUnsafe(1);
+// Cap concurrent `agy usage` subprocess probes across accounts so parallel refreshes stay fast
+// without spiking CPU/RAM across too many simultaneous CLI unpacks.
+const antigravityUsageProbeSemaphore = Semaphore.makeUnsafe(3);
 const ANTIGRAVITY_USAGE_MIN_VERSION = "1.5.22";
 
 const PROBE_TIMEOUT_MS = 30_000;

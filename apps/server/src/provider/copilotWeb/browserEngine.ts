@@ -12,6 +12,8 @@ import { clearDirectM365State, DirectM365ChatEngine } from "./directM365ChatEngi
 import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
+  POWERPOINT_ASTRA_63_MODEL,
+  isPowerPointAstra63Request,
   M365_COPILOT_CHAT_MODELS,
   type CopilotWebBackend,
   type CopilotWebModelSpec,
@@ -71,6 +73,15 @@ export class CopilotRefusedError extends Error {
   }
 }
 
+export class CopilotModelMismatchError extends CopilotRefusedError {
+  constructor(modelUsed: string | undefined) {
+    super(
+      `Microsoft PowerPoint Copilot reported ${modelUsed || "no model identity"} for a GPT-6.3 Astra (Gpt63) request.`,
+    );
+    this.name = "CopilotModelMismatchError";
+  }
+}
+
 export interface CopilotSessionState {
   readonly logged_in: boolean;
   readonly email?: string | null;
@@ -108,7 +119,7 @@ export interface CopilotTurnImage {
 export interface CopilotSendTurnOptions {
   readonly prompt: string;
   readonly model: CopilotWebModelSpec;
-  /** Images to upload with this turn. Only the M365 Copilot Chat backend can attach them. */
+  /** Images to upload with this turn (supported by both M365 Copilot Chat and Direct AugLoop). */
   readonly images?: ReadonlyArray<CopilotTurnImage> | undefined;
   readonly newConversation?: boolean;
   readonly allowEditing?: boolean;
@@ -220,6 +231,7 @@ function buildBrowserLaunchEnv(): Record<string, string> | undefined {
 
 function browserLaunchArgs(headless: boolean): string[] {
   const args = [
+    "--disable-quic",
     "--disable-blink-features=AutomationControlled",
     "--no-default-browser-check",
     "--no-first-run",
@@ -1528,7 +1540,8 @@ export class CopilotWebBrowserEngine {
         throw new CopilotTransientError("Copilot Web returned an empty response or timed out.");
       }
 
-      const resolvedModelUsed = wsTurn.modelUsed ?? turn.model.id;
+      const resolvedModelUsed =
+        wsTurn.modelUsed ?? (turn.model.xavierModelId === "Gpt63" ? "" : turn.model.id);
       if (wsTurn.modelUsed && wsTurn.effort) {
         this.rememberModelEffort(wsTurn.modelUsed, wsTurn.effort);
       }
@@ -1561,6 +1574,14 @@ export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<Co
     return effort ? { ...spec, effort } : spec;
   };
   const merged = [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS.map(withEffort)];
+  if (
+    saved?.discoveredModels?.some(
+      (item) =>
+        item.id?.toLowerCase() === "gpt63" || (!item.id && isPowerPointAstra63Request(item.label)),
+    )
+  ) {
+    merged.push(withEffort(POWERPOINT_ASTRA_63_MODEL));
+  }
   if (!saved?.discoveredModels || saved.discoveredModels.length === 0) {
     return merged;
   }

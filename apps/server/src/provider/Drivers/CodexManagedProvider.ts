@@ -13,6 +13,7 @@ import {
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderMaintenanceManagedAction } from "@t3tools/provider-core/server/maintenance";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -399,6 +400,46 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),
   );
+  const checkUsageLimits = Effect.gen(function* () {
+    if (!enabled) return undefined;
+    const executable = yield* runtime.installation.resolve().pipe(Effect.option);
+    if (Option.isNone(executable)) return undefined;
+    const saved = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
+    if (Option.isNone(saved) || !saved.value.scopes.includes("chatgpt.tokens.use.direct")) {
+      return undefined;
+    }
+    const checkedAt = DateTime.formatIso(yield* DateTime.now);
+    const liveLimits = yield* runtime.auth.controller.withAccess!(runtime.resolve).pipe(
+      Effect.flatMap((effective) =>
+        probeCodexRateLimitsForHome({
+          binaryPath: effective.config.binaryPath ?? executable.value.executablePath,
+          homePath: runtime.homeLayout.sharedHomePath,
+          expectedEmail: saved.value.email?.trim() || undefined,
+          cwd: process.cwd(),
+          environment: effective.environment,
+          checkedAt,
+        }),
+      ),
+      Effect.scoped,
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    return (
+      liveLimits ?? {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "unsupported" as const,
+          message:
+            "T3 Code cannot show limits for ChatGPT connections. View your usage in ChatGPT, or use a Codex CLI subscription login to see limits here.",
+        },
+        externalUsage: { label: "ChatGPT usage", url: "https://chatgpt.com/#settings/Usage" },
+      }
+    );
+  }).pipe(
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    Effect.provideService(FileSystem.FileSystem, fileSystem),
+    Effect.provideService(Path.Path, path),
+  );
   const snapshot = yield* makeManagedServerProvider({
     resolveMaintenance: () => installation.state.pipe(Effect.map(managedMaintenance)),
     getSettings: host.settings.get,
@@ -406,6 +447,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     haveSettingsChanged: () => false,
     initialSnapshot: () => pending,
     checkProvider: check,
+    checkUsageLimits,
   }).pipe(
     Effect.mapError(
       (cause) =>

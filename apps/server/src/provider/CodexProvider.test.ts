@@ -396,3 +396,38 @@ it("offers only the modes whose sandbox Codex's managed requirements allow", () 
   assert.strictEqual(codexSupportedRuntimeModes({ requirements: {} }), undefined);
   assert.strictEqual(codexSupportedRuntimeModes(undefined), undefined);
 });
+
+it("preserves catalog default reasoning effort (low) and extended efforts for gpt-6.3-astra", () => {
+  const capabilities = mapCodexModelCapabilities({
+    id: "gpt-6.3-astra",
+    model: "gpt-6.3-astra",
+    displayName: "GPT-6.3 Astra",
+    description: "Astra",
+    hidden: false,
+    isDefault: false,
+    defaultReasoningEffort: "low",
+    supportedReasoningEfforts: [
+      { reasoningEffort: "low", description: "Low" },
+      { reasoningEffort: "medium", description: "Medium" },
+      { reasoningEffort: "high", description: "High" },
+      { reasoningEffort: "xhigh", description: "Extra high" },
+      { reasoningEffort: "max", description: "Max" },
+      { reasoningEffort: "ultra", description: "Ultra" },
+      { reasoningEffort: "persistent", description: "Persistent" },
+    ],
+    upgrade: null,
+    upgradeInfo: null,
+    inputModalities: ["text"],
+    supportsPersonality: false,
+    availabilityNux: null,
+  } as Parameters<typeof mapCodexModelCapabilities>[0]);
+
+  const reasoning = capabilities.optionDescriptors?.find((d) => d.id === "reasoningEffort");
+  assert.ok(reasoning && reasoning.type === "select");
+  assert.strictEqual(reasoning.currentValue, "low");
+  assert.deepStrictEqual(
+    reasoning.options.map((o) => o.id),
+    ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+  );
+  assert.strictEqual(reasoning.options.find((o) => o.isDefault)?.id, "low");
+});

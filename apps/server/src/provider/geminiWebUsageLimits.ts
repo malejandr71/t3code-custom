@@ -15,7 +15,8 @@ import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 const FAILED_MESSAGE = "Could not read Gemini Web usage. Refresh provider status to retry.";
-const PROBE_TIMEOUT = "60 seconds";
+const PROBE_TIMEOUT = "10 seconds";
+const SIGNED_OUT_ERROR_RE = /signed out|sign in with google|unauthenticated/i;
 
 const UsageEntry = Schema.Struct({
   id: Schema.String,
@@ -98,10 +99,12 @@ export function geminiWebUsageToLimits(
       windows: sortUsageWindows(ProviderDriverKind.make("antigravity"), windows),
     };
   }
+  const errorMessage = decoded.value.error?.trim();
+  const signedOut = errorMessage !== undefined && SIGNED_OUT_ERROR_RE.test(errorMessage);
   return makeUnavailableUsageLimits({
     checkedAt,
-    reason: "probeFailed",
-    message: decoded.value.error ? `Gemini Web usage: ${decoded.value.error}` : FAILED_MESSAGE,
+    reason: signedOut ? "unsupported" : "probeFailed",
+    message: errorMessage ? `Gemini Web usage: ${errorMessage}` : FAILED_MESSAGE,
   });
 }
 

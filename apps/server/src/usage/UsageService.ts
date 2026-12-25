@@ -583,7 +583,7 @@ export const make = Effect.gen(function* () {
         const parsed = parseRateTable(document);
         return parsed.size > 0 ? { document, parsed } : null;
       }),
-      Effect.timeout(10_000),
+      Effect.timeout(4_500),
       Effect.catchCause(() => Effect.succeed(null)),
     );
 
@@ -637,16 +637,20 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const ensureRates = Effect.fn("UsageService.ensureRates")(function* (force: boolean) {
+  const ensureRates = Effect.fn("UsageService.ensureRates")(function* (
+    force: boolean,
+    options?: { readonly background?: boolean; readonly onRefreshed?: () => void },
+  ) {
     yield* loadSavedRates;
     const now = yield* Clock.currentTimeMillis;
     const maxAgeMs = force ? RATES_REFRESH_FLOOR_MS : RATES_TTL_MS;
     if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < maxAgeMs) return;
     if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) return;
 
-    // When cached rates are already available, refresh stale tables in the background so a slow
-    // GitHub fetch never stalls Usage tab loads; forced refreshes and cold starts still await.
-    if (!force && rates.size > 0) {
+    // When cached rates are already available, refresh stale tables (and unlisted-model lookups) in
+    // the background so a slow GitHub fetch never stalls Usage tab loads; explicit forced refreshes
+    // and cold starts still await.
+    if ((!force || options?.background === true) && rates.size > 0) {
       ratesStatus = "cached";
       yield* Effect.uninterruptible(
         Effect.suspend(() => {
@@ -656,7 +660,8 @@ export const make = Effect.gen(function* () {
             .withPermit(
               Effect.gen(function* () {
                 const insideNow = yield* Clock.currentTimeMillis;
-                if (ratesFetchedAtMs !== null && insideNow - ratesFetchedAtMs < RATES_TTL_MS) {
+                if (ratesFetchedAtMs !== null && insideNow - ratesFetchedAtMs < maxAgeMs) {
+                  options?.onRefreshed?.();
                   return;
                 }
                 if (
@@ -666,6 +671,9 @@ export const make = Effect.gen(function* () {
                   return;
                 }
                 yield* fetchAndSaveRates();
+                if (ratesLastFailedAtMs === null) {
+                  options?.onRefreshed?.();
+                }
               }),
             )
             .pipe(
@@ -708,6 +716,24 @@ export const make = Effect.gen(function* () {
       (model) => !checkedUnlistedModels.has(model) && isUnlistedModel(rates, model),
     );
     if (unlisted.length === 0) return;
+    // Never stall Usage opening for 10-20s on unlisted/custom models when cached rates already exist.
+    if (rates.size > 0) {
+      const now = yield* Clock.currentTimeMillis;
+      if (ratesFetchedAtMs !== null && now - ratesFetchedAtMs < RATES_REFRESH_FLOOR_MS) {
+        for (const model of unlisted) checkedUnlistedModels.add(model);
+        return;
+      }
+      if (ratesLastFailedAtMs !== null && now - ratesLastFailedAtMs < RATES_REFRESH_FLOOR_MS) {
+        return;
+      }
+      yield* ensureRates(true, {
+        background: true,
+        onRefreshed: () => {
+          for (const model of unlisted) checkedUnlistedModels.add(model);
+        },
+      });
+      return;
+    }
     yield* ensureRates(true);
     const now = yield* Clock.currentTimeMillis;
     // A failed fetch leaves the models unchecked, so a later scan tries again.

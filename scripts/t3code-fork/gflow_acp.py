@@ -31,6 +31,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import urllib.parse
+import http.client
 import uuid
 from pathlib import Path
 from typing import Any
@@ -421,7 +424,7 @@ def list_profiles(gflow_bin: str) -> list[dict[str, Any]]:
     return []
 
 
-def profile_has_saved_session(gflow_bin: str, profile: str) -> tuple[bool, str | None]:
+def _cli_profile_has_saved_session(gflow_bin: str, profile: str) -> tuple[bool, str | None]:
     for item in list_profiles(gflow_bin):
         name = str(item.get("name") or item.get("profile") or "").strip()
         if name == profile:
@@ -454,8 +457,8 @@ def load_flow_catalog(
     refresh: bool = False,
 ) -> dict[str, Any]:
     """Load the live/cached model + aspect catalog from `gflow models --json`."""
-    raw: dict[str, Any] | None = None
-    if gflow_bin:
+    raw: dict[str, Any] | None = _daemon_models(profile, refresh)
+    if gflow_bin and not raw:
         cmd = [gflow_bin, "models", "list", "--json"]
         if profile:
             cmd.extend(["--profile", profile])
@@ -840,6 +843,451 @@ def extract_error_summary(stdout: str, stderr: str) -> str:
     return raw[-1200:]
 
 
+# ---------------------------------------------------------------------------
+# Streamable HTTP MCP daemon client (`gflow serve`, default http://127.0.0.1:18099/mcp).
+# Every gflow invocation is routed through the daemon first. The CLI is used only when
+# the daemon is unreachable before submission, or for commands/flags it cannot express.
+# Credit-spending calls never fall back to the CLI once a request may have reached it.
+# ---------------------------------------------------------------------------
+
+def _d_env_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ.get(key) or default)
+    except ValueError:
+        return default
+
+DAEMON_URL = (os.environ.get('GFLOW_DAEMON_URL') or 'http://127.0.0.1:18099/mcp').strip()
+DAEMON_CONNECT_TIMEOUT = _d_env_float('GFLOW_DAEMON_CONNECT_TIMEOUT_SEC', 2.0)
+DAEMON_CACHE_TTL = _d_env_float('GFLOW_DAEMON_CACHE_TTL_SEC', 300.0)
+DAEMON_LONG_DEADLINE = _d_env_float('GFLOW_DAEMON_VIDEO_DEADLINE_SEC', 900.0)
+DAEMON_READ_TIMEOUT = _d_env_float('GFLOW_DAEMON_READ_TIMEOUT_SEC', 600.0)
+DAEMON_PROTOCOL_VERSION = '2025-06-18'
+DAEMON_TASKS_EXTENSION = 'io.modelcontextprotocol/tasks'
+
+def _d_is_spending(tool: str) -> bool:
+    return tool.startswith(('gflow_generate_', 'gflow_edit_', 'gflow_extend_', 'gflow_upscale_', 'gflow_movie_run', 'gflow_decompose_'))
+
+def _d_is_long(tool: str) -> bool:
+    return tool.startswith(('gflow_generate_video', 'gflow_edit_video', 'gflow_extend_video', 'gflow_upscale_', 'gflow_movie_run'))
+
+def _d_json(text: str) -> Any:
+    s = (text or '').strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        return None
+
+class _DUnavailable(Exception):
+    '''Daemon unreachable before anything was submitted (CLI fallback is safe).'''
+
+class _DInFlight(Exception):
+    '''Request may have reached the daemon; outcome unknown (never retry via CLI).'''
+
+    def __init__(self, message: str, task_id: str | None = None, partial: Any = None) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.partial = partial
+
+class _DRpcError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+class _AcpDaemonClient:
+    def __init__(self, url: str) -> None:
+        parts = urllib.parse.urlsplit(url)
+        self.url = url
+        self.https = parts.scheme == 'https'
+        self.host = parts.hostname or '127.0.0.1'
+        self.port = parts.port or (443 if self.https else 80)
+        self.path = (parts.path or '/mcp') + (('?' + parts.query) if parts.query else '')
+        self.token = (os.environ.get('GFLOW_DAEMON_TOKEN') or os.environ.get('GFLOW_CLI_DAEMON_TOKEN') or '').strip()
+        self.session_id: str | None = None
+        self.protocol_version = DAEMON_PROTOCOL_VERSION
+        self.initialized = False
+        self.supports_tasks = False
+        self.lock = threading.RLock()
+        self._next_id = 0
+
+    def _new_id(self) -> int:
+        with self.lock:
+            self._next_id += 1
+            return self._next_id
+
+    def _headers(self) -> dict[str, str]:
+        h = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream'}
+        if self.token:
+            h['Authorization'] = 'Bearer ' + self.token
+        if self.session_id:
+            h['Mcp-Session-Id'] = self.session_id
+        if self.initialized:
+            h['MCP-Protocol-Version'] = self.protocol_version
+        return h
+
+    @staticmethod
+    def _read_sse(resp: Any, want_id: Any) -> Any:
+        data_lines: list[str] = []
+        last: Any = None
+        while True:
+            raw = resp.readline()
+            if not raw:
+                break
+            line = raw.decode('utf-8', 'replace').rstrip(chr(13) + chr(10))
+            if line.startswith('data:'):
+                data_lines.append(line[5:].lstrip())
+                continue
+            if line == '' and data_lines:
+                msg = _d_json(chr(10).join(data_lines))
+                data_lines = []
+                if isinstance(msg, dict) and msg.get('id') == want_id and ('result' in msg or 'error' in msg):
+                    return msg
+                if isinstance(msg, dict):
+                    last = msg
+        if data_lines:
+            msg = _d_json(chr(10).join(data_lines))
+            if isinstance(msg, dict) and msg.get('id') == want_id:
+                return msg
+        return last
+
+    def _post(self, payload: dict[str, Any], read_timeout: float) -> tuple[int, Any]:
+        cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
+        conn = cls(self.host, self.port, timeout=DAEMON_CONNECT_TIMEOUT)
+        try:
+            try:
+                conn.connect()
+            except OSError as exc:
+                raise _DUnavailable(f'connect to {self.url} failed: {exc}') from exc
+            try:
+                if conn.sock is not None:
+                    conn.sock.settimeout(read_timeout)
+                conn.request('POST', self.path, body=json.dumps(payload).encode('utf-8'), headers=self._headers())
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException) as exc:
+                raise _DInFlight(f'daemon request failed after submission: {exc}') from exc
+            sid = resp.getheader('Mcp-Session-Id')
+            if sid:
+                self.session_id = sid
+            status = int(resp.status)
+            ctype = (resp.getheader('Content-Type') or '').lower()
+            want_id = payload.get('id')
+            try:
+                if status == 202 or want_id is None:
+                    resp.read()
+                    return status, None
+                if status >= 400:
+                    return status, _d_json(resp.read().decode('utf-8', 'replace'))
+                if 'text/event-stream' in ctype:
+                    return status, self._read_sse(resp, want_id)
+                return status, _d_json(resp.read().decode('utf-8', 'replace'))
+            except (OSError, http.client.HTTPException) as exc:
+                raise _DInFlight(f'daemon response interrupted: {exc}') from exc
+        finally:
+            conn.close()
+
+    def _initialize(self) -> None:
+        self.session_id = None
+        self.initialized = False
+        req = {
+            'jsonrpc': '2.0',
+            'id': self._new_id(),
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': DAEMON_PROTOCOL_VERSION,
+                'capabilities': {},
+                'clientInfo': {'name': 't3-google-flow-acp', 'version': AGENT_VERSION},
+            },
+        }
+        try:
+            status, msg = self._post(req, DAEMON_CONNECT_TIMEOUT)
+        except _DInFlight as exc:
+            raise _DUnavailable(f'daemon initialize failed: {exc}') from exc
+        if status >= 400 or not isinstance(msg, dict) or not isinstance(msg.get('result'), dict):
+            raise _DUnavailable(f'daemon initialize rejected (HTTP {status})')
+        result = msg['result']
+        self.protocol_version = str(result.get('protocolVersion') or DAEMON_PROTOCOL_VERSION)
+        caps = result.get('capabilities') or {}
+        self.supports_tasks = DAEMON_TASKS_EXTENSION in (caps.get('extensions') or {}) or 'tasks' in caps
+        self.initialized = True
+        try:
+            self._post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, DAEMON_CONNECT_TIMEOUT)
+        except (_DUnavailable, _DInFlight):
+            pass
+
+    def ensure(self) -> None:
+        with self.lock:
+            if not self.initialized:
+                self._initialize()
+
+    def request(self, method: str, params: dict[str, Any], read_timeout: float = DAEMON_READ_TIMEOUT) -> dict[str, Any]:
+        self.ensure()
+        for attempt in (0, 1):
+            status, msg = self._post({'jsonrpc': '2.0', 'id': self._new_id(), 'method': method, 'params': params}, read_timeout)
+            if status in (400, 404) and attempt == 0:
+                with self.lock:
+                    self._initialize()
+                continue
+            if status in (401, 403):
+                raise _DUnavailable(f'daemon rejected credentials (HTTP {status}); set GFLOW_DAEMON_TOKEN')
+            if status >= 400:
+                raise _DRpcError(-32000, f'daemon HTTP {status}', msg)
+            if not isinstance(msg, dict):
+                raise _DInFlight(f'daemon returned no response for {method}')
+            if 'error' in msg:
+                err = msg.get('error') or {}
+                raise _DRpcError(int(err.get('code') or -32603), str(err.get('message') or 'daemon error'), err.get('data'))
+            res = msg.get('result')
+            return res if isinstance(res, dict) else {}
+        raise _DUnavailable('daemon session could not be re-established')
+
+    def call_tool(self, name: str, arguments: dict[str, Any], *, long_running: bool = False) -> dict[str, Any]:
+        self.ensure()
+        deadline = time.monotonic() + DAEMON_LONG_DEADLINE
+        params: dict[str, Any] = {'name': name, 'arguments': arguments}
+        if long_running and self.supports_tasks:
+            params['task'] = {'ttl': int(DAEMON_LONG_DEADLINE * 1000)}
+        result = self.request('tools/call', params, read_timeout=DAEMON_LONG_DEADLINE if long_running else DAEMON_READ_TIMEOUT)
+        task = result.get('task')
+        if isinstance(task, dict) and task.get('taskId') and 'content' not in result:
+            return self._await_task(task, deadline)
+        return result
+
+    def _await_task(self, task: dict[str, Any], deadline: float) -> dict[str, Any]:
+        task_id = str(task.get('taskId'))
+        while True:
+            status = str(task.get('status') or 'working')
+            if status in ('completed', 'failed', 'cancelled'):
+                break
+            if status == 'input_required':
+                raise _DInFlight(f'daemon task {task_id} requires input', task_id=task_id, partial=task)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DInFlight(f'daemon task {task_id} did not finish within {int(DAEMON_LONG_DEADLINE)}s', task_id=task_id, partial=task)
+            interval = task.get('pollInterval')
+            wait = float(interval) / 1000.0 if isinstance(interval, (int, float)) and interval > 0 else 2.0
+            time.sleep(max(0.05, min(wait, remaining)))
+            try:
+                got = self.request('tasks/get', {'taskId': task_id}, read_timeout=30)
+            except (_DUnavailable, _DRpcError) as exc:
+                raise _DInFlight(f'lost daemon while polling task {task_id}: {exc}', task_id=task_id, partial=task) from exc
+            task = got.get('task') if isinstance(got.get('task'), dict) else got
+        try:
+            return self.request('tasks/result', {'taskId': task_id}, read_timeout=max(5.0, deadline - time.monotonic()))
+        except (_DUnavailable, _DRpcError) as exc:
+            raise _DInFlight(f'could not fetch result of task {task_id}: {exc}', task_id=task_id, partial=task) from exc
+
+_ACP_DAEMON = _AcpDaemonClient(DAEMON_URL)
+_D_CACHE: dict[tuple[str, ...], tuple[float, Any]] = {}
+_D_CACHE_LOCK = threading.Lock()
+
+def _daemon_cache_invalidate(*kinds: str) -> None:
+    with _D_CACHE_LOCK:
+        for key in list(_D_CACHE):
+            if not kinds or key[0] in kinds:
+                _D_CACHE.pop(key, None)
+
+def _daemon_payload(result: Any) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {'ok': False, 'error': 'empty daemon result'}
+    data = result.get('structuredContent')
+    if data is None:
+        texts = [str(c.get('text') or '') for c in (result.get('content') or []) if isinstance(c, dict) and c.get('type') == 'text']
+        joined = chr(10).join(texts).strip()
+        data = _d_json(joined)
+        if data is None:
+            data = joined
+    ok = not bool(result.get('isError'))
+    out: dict[str, Any] = {'ok': ok, 'result': data}
+    if not ok:
+        out['error'] = (data.get('error') if isinstance(data, dict) else None) or (data if isinstance(data, str) else 'Google Flow daemon reported an error.')
+    return out
+
+def _daemon_cached_call(kind: str, tool: str, arguments: dict[str, Any], refresh: bool) -> dict[str, Any]:
+    key = (kind, tool, json.dumps({k: v for k, v in arguments.items() if k != 'refresh'}, sort_keys=True, default=str))
+    if refresh:
+        _daemon_cache_invalidate(kind)
+    else:
+        with _D_CACHE_LOCK:
+            hit = _D_CACHE.get(key)
+            if hit is not None and time.monotonic() - hit[0] < DAEMON_CACHE_TTL:
+                return hit[1]
+    out = _daemon_payload(_ACP_DAEMON.call_tool(tool, arguments))
+    if out.get('ok'):
+        with _D_CACHE_LOCK:
+            _D_CACHE[key] = (time.monotonic(), out)
+    return out
+
+def _d_collect_ids(obj: Any) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    keys = ('task_id', 'taskId', 'media_id', 'media_ids', 'project_id', 'job_id', 'run_id')
+
+    def walk(o: Any, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k in keys and v not in (None, '', []):
+                    found.setdefault('task_id' if k == 'taskId' else k, v)
+                else:
+                    walk(v, depth + 1)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, depth + 1)
+
+    walk(obj, 0)
+    return found
+
+_D_VALUE_FLAGS = {
+    '--profile': 'profile', '--model': 'model', '--aspect': 'aspect', '--count': 'count', '-n': 'count',
+    '--duration': 'duration', '--resolution': 'resolution', '--out-file': 'out_file', '--out-dir': 'out_dir',
+    '--out': 'out_dir', '--initial-frame': 'initial_frame', '--end-frame': 'end_frame', '--project': 'project',
+    '--project-name': 'project_name', '--thinking-level': 'thinking_level', '--ui-mode': 'ui_mode',
+    '--max-credits': 'max_credits', '--scale': 'scale', '--prompt': 'prompt', '--image': 'image',
+}
+_D_LIST_FLAGS = {'--ref': 'reference_images', '--reference-entity': 'reference_entities'}
+_D_BOOL_FLAGS = {'--json': None, '--refresh': 'refresh', '--embed': 'embed'}
+_D_INT_KEYS = {'count', 'duration', 'max_credits'}
+_D_PATH_KEYS = {'out_file', 'out_dir', 'initial_frame', 'end_frame', 'image', 'source'}
+_D_COMMON = {'profile', 'project', 'project_name', 'prompt', 'reference_images', 'out_file', 'aspect', 'max_credits'}
+# (argv[0], argv[1]) -> (daemon tool, positional arg names, cache kind or None, read_only, allowed arg keys)
+_D_ROUTES: dict[tuple[str, str], tuple[str, tuple[str, ...], str | None, bool, set[str]]] = {
+    ('image', 'gen'): ('gflow_generate_image', ('prompt',), None, False, {'aspect', 'count', 'model', 'out_file', 'profile', 'project', 'project_name', 'prompt', 'reference_entities', 'reference_images', 'resolution', 'thinking_level', 'ui_mode'}),
+    ('video', 'gen'): ('gflow_generate_video', ('prompt',), None, False, {'aspect', 'count', 'duration', 'end_frame', 'initial_frame', 'max_credits', 'model', 'out_file', 'profile', 'project', 'project_name', 'prompt', 'reference_entities', 'reference_images', 'resolution', 'ui_mode'}),
+    ('image', 'upscale'): ('gflow_upscale_image', ('media_id',), None, False, {'media_id', 'out_dir', 'profile', 'project', 'scale'}),
+    ('video', 'upscale'): ('gflow_upscale_video', ('media_id',), None, False, {'media_id', 'out_dir', 'profile', 'project', 'scale'}),
+    ('video', 'edit'): ('gflow_edit_video', ('source', 'prompt'), None, False, {'aspect', 'count', 'max_credits', 'model', 'out_file', 'profile', 'project', 'project_name', 'prompt', 'reference_images', 'resolution', 'source'}),
+    ('video', 'extend'): ('gflow_extend_video', ('source', 'prompt'), None, False, {'aspect', 'duration', 'max_credits', 'out_file', 'profile', 'project', 'project_name', 'prompt', 'reference_images', 'source'}),
+    ('image', 'svg'): ('gflow_generate_svg_layers', ('prompt',), None, False, {'aspect', 'embed', 'image', 'out_dir', 'profile', 'project', 'prompt', 'reference_images'}),
+    ('image', 'layers'): ('gflow_decompose_image_layers', ('source',), None, False, {'out_dir', 'profile', 'project', 'prompt', 'source'}),
+    ('credits', 'user'): ('gflow_get_credits', (), 'credits', True, {'profile', 'refresh'}),
+    ('credits', 'list'): ('gflow_get_credits', (), 'credits', True, {'all_profiles', 'profile', 'refresh'}),
+    ('auth', 'status'): ('gflow_auth_status', (), 'auth', True, {'profile'}),
+    ('models', 'list'): ('gflow_list_models', (), 'models', True, {'profile', 'refresh'}),
+    ('project', 'list'): ('gflow_list_projects', (), None, True, {'profile'}),
+}
+
+def _parse_gflow_argv(argv: list[str]) -> tuple[str, dict[str, Any], str | None, bool] | None:
+    '''Translate a gflow CLI argv (without the binary) into a daemon tool call, or None for CLI.'''
+    if len(argv) < 2:
+        return None
+    route = _D_ROUTES.get((argv[0], argv[1]))
+    if route is None:
+        return None
+    tool, pos_names, cache_kind, read_only, allowed = route
+    args: dict[str, Any] = {}
+    positionals: list[str] = []
+    i = 2
+    while i < len(argv):
+        a = argv[i]
+        if a in _D_VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                return None
+            key, val = _D_VALUE_FLAGS[a], argv[i + 1]
+            i += 2
+            if key in _D_INT_KEYS:
+                try:
+                    args[key] = int(val)
+                except ValueError:
+                    return None
+            else:
+                args[key] = val
+            continue
+        if a in _D_LIST_FLAGS:
+            if i + 1 >= len(argv):
+                return None
+            args.setdefault(_D_LIST_FLAGS[a], []).append(argv[i + 1])
+            i += 2
+            continue
+        if a in _D_BOOL_FLAGS:
+            if _D_BOOL_FLAGS[a]:
+                args[_D_BOOL_FLAGS[a]] = True
+            i += 1
+            continue
+        if a.startswith('-') and len(a) > 1:
+            return None  # unknown flag: let the CLI handle it (nothing submitted)
+        positionals.append(a)
+        i += 1
+    if len(positionals) != len(pos_names):
+        return None
+    args.update(zip(pos_names, positionals))
+    if (argv[0], argv[1]) == ('credits', 'list'):
+        args['all_profiles'] = True
+    if 'out_dir' in args and 'out_dir' not in allowed:
+        args.pop('out_dir')  # daemon picks its own output dir; files are reported in the payload
+    if any(k not in allowed for k in args):
+        return None
+    for k in list(args):
+        if k in _D_PATH_KEYS and isinstance(args[k], str) and os.path.exists(os.path.expanduser(args[k])):
+            args[k] = str(Path(os.path.expanduser(args[k])).resolve())
+    if 'reference_images' in args:
+        args['reference_images'] = [
+            str(Path(os.path.expanduser(r)).resolve()) if os.path.exists(os.path.expanduser(r)) else r for r in args['reference_images']
+        ]
+    return tool, args, cache_kind, read_only
+
+def _daemon_route_cmd(cmd: list[str]) -> tuple[int, str, str] | None:
+    '''Run a gflow argv through the daemon. Returns (rc, stdout, stderr), or None to use the CLI.'''
+    if not cmd or os.environ.get('GFLOW_ACP_DISABLE_DAEMON'):
+        return None
+    spec = _parse_gflow_argv([str(c) for c in cmd[1:]])
+    if spec is None:
+        return None
+    tool, args, cache_kind, read_only = spec
+    try:
+        if cache_kind:
+            out = _daemon_cached_call(cache_kind, tool, args, bool(args.get('refresh')))
+        else:
+            out = _daemon_payload(_ACP_DAEMON.call_tool(tool, args, long_running=_d_is_long(tool)))
+    except _DUnavailable:
+        return None
+    except _DInFlight as exc:
+        if read_only:
+            return None
+        _daemon_cache_invalidate('credits')
+        ids = _d_collect_ids(exc.partial)
+        if exc.task_id:
+            ids.setdefault('task_id', exc.task_id)
+        msg = (
+            f'{tool} was submitted to the Google Flow daemon but did not complete: {exc}. '
+            f'It was NOT retried via the gflow CLI to avoid spending credits twice. IDs: {json.dumps(ids)}'
+        )
+        return 75, json.dumps({'status': 'fail', 'in_flight': True, 'error': msg, **ids}), msg
+    except _DRpcError as exc:
+        if read_only:
+            return None
+        _daemon_cache_invalidate('credits')
+        return 1, '', f'Google Flow daemon error ({exc.code}): {exc}'
+    if _d_is_spending(tool):
+        _daemon_cache_invalidate('credits')
+    data = out.get('result')
+    stdout = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    if out.get('ok'):
+        return 0, stdout, ''
+    return 1, stdout, str(out.get('error'))
+
+def _daemon_models(profile: str, refresh: bool) -> dict[str, Any] | None:
+    a: dict[str, Any] = {'profile': profile} if profile else {}
+    if refresh:
+        a['refresh'] = True
+    try:
+        out = _daemon_cached_call('models', 'gflow_list_models', a, refresh)
+    except (_DUnavailable, _DInFlight, _DRpcError):
+        return None
+    data = out.get('result') if out.get('ok') else None
+    return data if isinstance(data, dict) and ('image' in data or 'video' in data) else None
+
+def profile_has_saved_session(gflow_bin: str, profile: str) -> tuple[bool, str | None]:
+    try:
+        out = _daemon_cached_call('auth', 'gflow_auth_status', {'profile': profile}, False)
+    except (_DUnavailable, _DInFlight, _DRpcError):
+        return _cli_profile_has_saved_session(gflow_bin, profile)
+    data = out.get('result') if isinstance(out.get('result'), dict) else {}
+    if out.get('ok') and str(data.get('status') or '').lower() in ('authenticated', 'ok', 'signed_in', 'logged_in'):
+        return True, data.get('user_email') or data.get('email')
+    return _cli_profile_has_saved_session(gflow_bin, profile)
+
 class ActiveTurn:
     def __init__(self) -> None:
         self.cancelled = threading.Event()
@@ -1205,6 +1653,8 @@ class GoogleFlowAgent:
                 ],
             }
 
+        if method in ("authenticate", "auth/login", "logout", "auth/logout"):
+            _daemon_cache_invalidate()
         if method in ("authenticate", "auth/login"):
             method_id = str(params.get("methodId") or AUTH_METHOD_CHROME)
             if method_id == AUTH_METHOD_CHROME:
@@ -1385,6 +1835,9 @@ class GoogleFlowAgent:
         *,
         cwd: str | None = None,
     ) -> tuple[int, str, str]:
+        routed = _daemon_route_cmd(cmd)
+        if routed is not None:
+            return routed
         run_cmd, run_env = wrap_invisible_display(cmd, gflow_env())
         proc = subprocess.Popen(
             run_cmd,

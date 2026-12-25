@@ -528,3 +528,72 @@ it.effect("authenticates a confidential client with Basic when the server lists 
     ]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
+
+it.live(
+  "captures the browser redirect on its local loopback callback listener and auto-completes without pasting",
+  () =>
+    Effect.gen(function* () {
+      const mock = yield* oauthServer();
+      const oauth = yield* McpClientOAuth.McpClientOAuth;
+      const server: ResolvedMcpServer = {
+        name: "auto-login",
+        transport: { type: "http", url: mock.url, headers: [] },
+      };
+      const autoCompletedServers: Array<string> = [];
+      const unsubscribe = yield* oauth.onAutoCompleted!((completedServer) =>
+        Effect.sync(() => {
+          autoCompletedServers.push(completedServer.name);
+        }),
+      );
+      try {
+        const { authorizationUrl } = yield* oauth.start(server);
+        const callback = approve(authorizationUrl);
+
+        // Before browser approval, empty-string polling reports pending rather than succeeding.
+        const waiting = yield* Effect.flip(oauth.complete(server, ""));
+        assert.isTrue(waiting.pending);
+
+        // Simulate the browser following the provider's redirect to T3's local callback server.
+        const browserResponse = yield* Effect.promise(async () => {
+          const res = await fetch(callback.toString());
+          return { status: res.status, html: await res.text() };
+        });
+        assert.strictEqual(browserResponse.status, 200);
+        assert.include(browserResponse.html, "Connected to auto-login");
+
+        // Token is already saved and onAutoCompleted fired before any manual paste!
+        assert.isTrue(yield* oauth.holdsToken(server));
+        assert.deepStrictEqual(autoCompletedServers, ["auto-login"]);
+        // The UI's empty-string poll now succeeds cleanly.
+        yield* oauth.complete(server, "");
+        assert.strictEqual(yield* oauth.accessToken(server), "second");
+      } finally {
+        unsubscribe();
+      }
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("distinguishes transient refresh outages from revoked sign-ins in accessTokenStatus", () =>
+  Effect.gen(function* () {
+    const mock = yield* oauthServer();
+    const server: ResolvedMcpServer = {
+      name: "transient-check",
+      transport: { type: "http", url: mock.url, headers: [] },
+    };
+    const oauth = yield* signedIn(server);
+
+    // Token endpoint returns 503 while current token was refused -> transientError, NOT signedOut!
+    mock.refresh = { status: 503, body: {} };
+    assert.deepStrictEqual(yield* oauth.accessTokenStatus!(server, "first"), {
+      status: "transientError",
+    });
+    assert.isTrue(yield* oauth.holdsToken(server));
+
+    // Token endpoint returns invalid_grant -> grant forgotten, now signedOut.
+    mock.refresh = { status: 400, body: { error: "invalid_grant" } };
+    assert.deepStrictEqual(yield* oauth.accessTokenStatus!(server, "first"), {
+      status: "signedOut",
+    });
+    assert.isFalse(yield* oauth.holdsToken(server));
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);

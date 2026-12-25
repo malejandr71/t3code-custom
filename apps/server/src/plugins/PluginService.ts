@@ -526,7 +526,9 @@ async function findMcpJsonFiles(rootDir: string, maxDepth = 3): Promise<string[]
 }
 
 function expandPluginVars(value: string, pluginRoot: string): string {
-  return value.replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginRoot);
+  return value
+    .replace(/\$\{CLAUDE_PLUGIN_ROOT\}/g, pluginRoot)
+    .replace(/\$\{PLUGIN_ROOT\}/g, pluginRoot);
 }
 
 async function parseMcpServers(

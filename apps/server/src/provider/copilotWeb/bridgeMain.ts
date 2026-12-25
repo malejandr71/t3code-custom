@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Standalone CLI for the Copilot Web multi-protocol API bridge.
 /** Commands: serve (start the bridge), catalog (print Codex `model_catalog_json`), signin, logout, status. */
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
 import { expandHome } from "../chatgptWeb/browserEngine.ts";
 import {
@@ -28,7 +29,10 @@ function hasFlag(args: ReadonlyArray<string>, name: string): boolean {
 
 function defaultProfileDir(): string {
   const configured = process.env.COPILOT_WEB_PROFILE_DIR?.trim();
-  return configured ? expandHome(configured) : DEFAULT_COPILOT_PROFILE_DIR;
+  if (configured) return expandHome(configured);
+  const homeDir = process.env.COPILOT_WEB_HOME?.trim();
+  if (homeDir) return NodePath.join(expandHome(homeDir), "default");
+  return DEFAULT_COPILOT_PROFILE_DIR;
 }
 
 export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promise<void> {

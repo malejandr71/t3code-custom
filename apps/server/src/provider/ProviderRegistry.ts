@@ -1660,9 +1660,27 @@ export const layer = Layer.effect(
     ) {
       if (!instance.enabled || !instance.snapshot.refreshUsage) return;
       const providerSource = buildSnapshotSource(instance);
+      if (!fresh) {
+        const current = yield* providerSource.getSnapshot.pipe(Effect.orElseSucceed(() => null));
+        const limits = current?.usageLimits;
+        if (limits && limits.windows.length > 0 && !limits.unavailable) {
+          const checkedAt = DateTime.make(limits.checkedAt);
+          if (Option.isSome(checkedAt)) {
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const checkedMs = DateTime.toEpochMillis(checkedAt.value);
+            if (nowMs >= checkedMs && nowMs - checkedMs < 60_000) {
+              return;
+            }
+          }
+        }
+      }
       const result = yield* instance.snapshot
         .refreshUsage({ fresh })
-        .pipe(Effect.andThen(providerSource.getSnapshot), Effect.exit);
+        .pipe(
+          Effect.andThen(providerSource.getSnapshot),
+          Effect.timeoutOption(fresh ? "20 seconds" : "12 seconds"),
+          Effect.exit,
+        );
       if (!(yield* isCurrentInstance(instance))) return;
       if (Exit.isFailure(result)) {
         if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
@@ -1674,7 +1692,16 @@ export const layer = Layer.effect(
         );
         return;
       }
-      yield* correlateSnapshotWithSource(providerSource, result.value).pipe(
+      if (Option.isNone(result.value)) {
+        yield* Effect.logWarning("provider usage limits refresh timed out").pipe(
+          Effect.annotateLogs({
+            instanceId: instance.instanceId,
+            fresh,
+          }),
+        );
+        return;
+      }
+      yield* correlateSnapshotWithSource(providerSource, result.value.value).pipe(
         Effect.flatMap(syncProvider),
       );
     });

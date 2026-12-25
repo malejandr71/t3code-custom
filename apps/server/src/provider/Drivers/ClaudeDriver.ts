@@ -36,6 +36,7 @@ import * as ClaudeResetCredits from "../claudeResetCredits.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import {
   checkClaudeProviderStatus,
+  isCopilotWebClaudeBinary,
   makePendingClaudeProvider,
   probeClaudeCapabilities,
   probeClaudeWorkspaceSnapshot,
@@ -342,6 +343,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     let readCurrentSnapshot: Effect.Effect<ServerProvider | undefined> = Effect.undefined;
     const checkUsageLimits = Effect.gen(function* () {
       if (!effectiveConfig.enabled) return undefined;
+      if (isCopilotWebClaudeBinary(effectiveConfig.binaryPath)) {
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        return {
+          usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+        };
+      }
       const current = yield* readCurrentSnapshot;
       const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);

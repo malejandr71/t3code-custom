@@ -26,7 +26,11 @@ import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
-import { seedBuiltInCopilotProviders } from "./copilotWeb/builtInCopilotProviders.ts";
+import {
+  hydrateCopilotClaudeInstanceConfig,
+  seedBuiltInCopilotProviders,
+} from "./copilotWeb/builtInCopilotProviders.ts";
+import { seedBuiltInGoogleProviders } from "./google/builtInGoogleProviders.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -81,6 +85,13 @@ export const deriveProviderInstanceConfigMap = (
           ? { config: { ...(existing.config as Record<string, unknown>), enabled: true } }
           : {}),
       };
+    }
+  }
+
+  for (const [id, instance] of Object.entries(merged)) {
+    const hydrated = hydrateCopilotClaudeInstanceConfig(instance);
+    if (hydrated !== instance) {
+      merged[id] = hydrated;
     }
   }
 
@@ -186,6 +197,11 @@ export const layer: Layer.Layer<
     yield* seedBuiltInCopilotProviders().pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("Built-in Copilot providers setup skipped", cause),
+      ),
+    );
+    yield* seedBuiltInGoogleProviders().pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Built-in Google provider setup skipped", cause),
       ),
     );
     // Subscribe before the seed read so saves during registry construction are queued.

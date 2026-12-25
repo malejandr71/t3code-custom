@@ -60,6 +60,32 @@ export const M365_COPILOT_CHAT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
   },
 ];
 
+export const POWERPOINT_ASTRA_63_MODEL: CopilotWebModelSpec = {
+  id: "gpt-6.3-astra",
+  slug: "copilot-gpt-6.3-astra",
+  xavierModelId: "Gpt63",
+  displayName: "GPT-6.3 Astra (PowerPoint)",
+  uiGroup: "GPT",
+  uiLabel: "GPT-6.3 Astra",
+  description: "OpenAI GPT-6.3 Astra via Microsoft PowerPoint Copilot.",
+  effort: "high",
+  supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+  contextWindow: 200_000,
+  supportsTools: true,
+  supportsVision: true,
+  aliases: ["gpt-6.3", "gpt63", "astra-6.3", "gpt-6-3-astra", "copilot-gpt-6.3-astra"],
+};
+
+export function isPowerPointAstra63Request(requested: string): boolean {
+  const key = normalizeKey(requested);
+  return [
+    POWERPOINT_ASTRA_63_MODEL.id,
+    POWERPOINT_ASTRA_63_MODEL.slug,
+    POWERPOINT_ASTRA_63_MODEL.uiLabel,
+    ...POWERPOINT_ASTRA_63_MODEL.aliases,
+  ].some((name) => normalizeKey(name) === key);
+}
+
 export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
   {
     id: "claude-opus-5.5",
@@ -107,22 +133,6 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     ],
   },
   {
-    id: "gpt-6.3-astra",
-    slug: "copilot-gpt-6.3-astra",
-    xavierModelId: "Gpt63",
-    displayName: "GPT-6.3 Astra (PowerPoint)",
-    uiGroup: "GPT",
-    uiLabel: "GPT-6.3 Astra",
-    description:
-      "OpenAI GPT-6.3 Astra via Microsoft PowerPoint Copilot (direct AugLoop API; Microsoft currently routes Gpt63 to Gpt62Sol).",
-    effort: "high",
-    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
-    contextWindow: 200_000,
-    supportsTools: true,
-    supportsVision: true,
-    aliases: ["gpt-6.3", "gpt63", "astra-6.3", "gpt-6-3-astra", "copilot-gpt-6.3-astra"],
-  },
-  {
     id: "gpt-6.2-sol",
     slug: "copilot-gpt-6.2-sol",
     xavierModelId: "Gpt62Sol",
@@ -146,7 +156,7 @@ export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     uiLabel: "GPT-6.2 Astra",
     description: "OpenAI GPT-6.2 Astra via Microsoft PowerPoint Copilot (direct AugLoop API).",
     effort: "medium",
-    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
+    supportedEfforts: ["low", "medium", "high"],
     contextWindow: 200_000,
     supportsTools: true,
     supportsVision: true,
@@ -259,9 +269,6 @@ export function resolveCopilotWebModel(
   }
   if (key.includes("sonnet") || key.includes("haiku")) {
     return catalog.find((m) => m.id === "claude-sonnet-5.5") ?? catalog[0]!;
-  }
-  if (key.includes("6.3") || key.includes("6-3")) {
-    return catalog.find((m) => m.id === "gpt-6.3-astra") ?? catalog[0]!;
   }
   if (key.includes("astra")) {
     return catalog.find((m) => m.id === "gpt-6.2-astra") ?? catalog[0]!;

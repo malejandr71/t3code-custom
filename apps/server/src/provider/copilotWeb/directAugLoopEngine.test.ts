@@ -14,6 +14,7 @@ import {
 import {
   DirectAugLoopEngine,
   readDirectSessionState,
+  trimHistory,
   writeDirectSessionState,
   type DirectAugLoopLaneSeed,
   type DirectAugLoopSocketLike,
@@ -772,6 +773,216 @@ NodeTest.describe("DirectAugLoopEngine", () => {
             NodeAssert.rejects(p1, /editor frame did not load/),
           ]);
           NodeAssert.equal(seedCalls, 1, "concurrent lanes must share ONE seed attempt");
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "uploads turn images directly to AugLoop, preserves clientMetadata flights, and attaches promptEntities with fileKey",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-img-test-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          augToken: "aug-img-tok",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: {
+            "0": makeSeed({
+              clientMetadata: { flights: "EnablePptAgentGroundingAgent,TestFlight" },
+            }),
+          },
+          updatedAt: FIXED_ISO,
+        });
+        const uploaded: Array<{ fileKey: string; fileName: string; mimeType: string }> = [];
+        let initFlights: unknown;
+        let sentSignal: Record<string, unknown> | undefined;
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          uploadImageFn: async (p) => {
+            uploaded.push({
+              fileKey: p.fileKey,
+              fileName: p.fileName,
+              mimeType: p.image.mimeType,
+            });
+            return {
+              fileId: "server-container-uuid",
+              fileKey: p.fileKey,
+              fileName: p.fileName,
+            };
+          },
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                initFlights = (frame.clientMetadata as { flights?: unknown })?.flights;
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                sentSignal = body;
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: String(body.queryId),
+                            responseStatus: "complete",
+                            finalResponse: {
+                              assistantResponse: "Left half red, right half green.",
+                              agentTelemetry: { agentModelTypeUsed: "Opus55Med" },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          const prompt =
+            "What colors are in this image?\n\n### ATTACHED IMAGES\n1 image(s) (attached-image-1.png).";
+          const res = await engine.sendTurn({
+            prompt,
+            model: resolveCopilotWebModel("claude-opus-5.5"),
+            images: [{ mimeType: "image/png", data: Buffer.from("89504e470d0a1a0a", "hex") }],
+            newConversation: true,
+          });
+          NodeAssert.equal(res.text, "Left half red, right half green.");
+          NodeAssert.equal(initFlights, "EnablePptAgentGroundingAgent,TestFlight");
+          NodeAssert.equal(uploaded.length, 1);
+          NodeAssert.equal(uploaded[0]!.fileName, "attached-image-1.png");
+          NodeAssert.ok(uploaded[0]!.fileKey.endsWith(".png"));
+
+          const entities = sentSignal?.promptEntities as Array<{
+            type: string;
+            origin: number;
+            range: { start: number; length: number };
+            file: { fileType: number; name: string; fileReference: { id: string; fileId: string } };
+          }>;
+          NodeAssert.equal(entities.length, 1);
+          NodeAssert.equal(entities[0]!.type, "ImageFile");
+          NodeAssert.equal(entities[0]!.origin, 3);
+          NodeAssert.equal(entities[0]!.file.fileType, 5);
+          NodeAssert.equal(entities[0]!.file.name, "attached-image-1.png");
+          NodeAssert.equal(entities[0]!.file.fileReference.fileId, uploaded[0]!.fileKey);
+          NodeAssert.equal(entities[0]!.range.start, prompt.indexOf("attached-image-1.png"));
+          NodeAssert.equal(entities[0]!.range.length, "attached-image-1.png".length);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it("trimHistory always preserves index 0 (opening tool protocol and goal) when over char/message caps", () => {
+    const opening = { role: "user" as const, content: "OPENING_PROTOCOL_AND_GOAL" };
+    const middle = Array.from({ length: 24 }, (_, i) => ({
+      role: (i % 2 === 0 ? "assistant" : "user") as "user" | "assistant",
+      content: `MIDDLE_${i}_${"x".repeat(4_000)}`,
+    }));
+    const latest = { role: "user" as const, content: "LATEST_STEP" };
+    const trimmed = trimHistory([opening, ...middle, latest]);
+    NodeAssert.equal(trimmed[0]?.content, "OPENING_PROTOCOL_AND_GOAL");
+    NodeAssert.equal(trimmed.at(-1)?.content, "LATEST_STEP");
+    NodeAssert.ok(trimmed.length <= 20);
+  });
+
+  NodeTest.it(
+    "recoverLane(lane) clears only that lane's conversation and never tears down a healthy shared WS",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-recover-lane-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          augToken: "aug-recover",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        let socketCount = 0;
+        let closedCount = 0;
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          maxLanes: 2,
+          log: () => {},
+          createWebSocket: () => {
+            socketCount += 1;
+            const sock = new MockAugLoopSocket(true);
+            const origClose = sock.close.bind(sock);
+            sock.close = () => {
+              closedCount += 1;
+              origClose();
+            };
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>)[0]!
+                  .items[0]!.body;
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: String(body.queryId),
+                            responseStatus: "complete",
+                            finalResponse: {
+                              assistantResponse: "ok",
+                              agentTelemetry: { agentModelTypeUsed: "Opus55Med" },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+        });
+        const model = resolveCopilotWebModel("claude-opus-5.5");
+        try {
+          await engine.sendTurn({ model, lane: 0, prompt: "first on lane 0" });
+          const epoch0Before = engine.laneEpoch(0);
+          const epoch1Before = engine.laneEpoch(1);
+          await engine.recoverLane(1);
+          NodeAssert.equal(engine.laneEpoch(0), epoch0Before, "lane 0 epoch must be untouched");
+          NodeAssert.notEqual(engine.laneEpoch(1), epoch1Before, "lane 1 epoch must advance");
+          NodeAssert.equal(closedCount, 0, "recoverLane(1) must not close a healthy shared WS");
+          await engine.sendTurn({ model, lane: 0, prompt: "second on lane 0" });
+          NodeAssert.equal(socketCount, 1, "shared WS must be reused without reconnect");
         } finally {
           await engine.close();
         }
