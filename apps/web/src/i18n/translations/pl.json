@@ -336,6 +336,7 @@
   "b6bcd5a674924f68": "Pull requesty",
   "b1b6544a2908aef6": "Zgłoszenia",
   "883cb1fd1467ce6f": "Użycie",
+  "c9e779ecbfc14c01": "ChatGPT Web",
   "a4656c0da1840e7b": [
     "Używanie ",
     ["names"],
@@ -6624,6 +6625,11 @@
   "e7de4d2221b810ec": "Mobilne",
   "c147bd28217fd690": "Serwer",
   "b45f9c97ff41e89b": "Web",
+  "c79f73ca72cc94d9": "Nvidia Build",
+  "326c921c9a8d632d": "Nvidia Build API key",
+  "7e44430b770cd78a": "Optional if set in Config above. API key (nvapi-...) from build.nvidia.com.",
+  "43f1e517b0d8f644": "API base URL",
+  "46c93ba329082fe7": "Optional override for OpenAI-compatible Nvidia Build / NIM API base URL.",
   "754ba940c1d26125": "Wątek jest już niedostępny",
   "fa3ff3772d3cb1ba": "Wątek na innym komputerze",
   "2a69e5a7c987613a": "Sterowanie komputerem",
@@ -9300,7 +9306,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesty", "mr": "merge requesty", "other": "pull requesty" }
+            {
+              "cr": "change requesty",
+              "mr": "merge requesty",
+              "other": "pull requesty"
+            }
           ]
         ],
         "many": [
@@ -9309,7 +9319,11 @@
           [
             "term",
             "select",
-            { "cr": "change requestów", "mr": "merge requestów", "other": "pull requestów" }
+            {
+              "cr": "change requestów",
+              "mr": "merge requestów",
+              "other": "pull requestów"
+            }
           ]
         ],
         "one": [
@@ -9318,7 +9332,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -9327,7 +9345,11 @@
           [
             "term",
             "select",
-            { "cr": "change requesta", "mr": "merge requesta", "other": "pull requesta" }
+            {
+              "cr": "change requesta",
+              "mr": "merge requesta",
+              "other": "pull requesta"
+            }
           ]
         ]
       }
@@ -11102,11 +11124,14 @@
   "03266c0790a8be16": ["Zalogowano do ", ["server"]],
   "f52e87345a345e4a": [["server"], " wymaga zalogowania w T3 Code"],
   "40444c5493b45927": "Agent potrzebuje tego logowania, aby korzystać z serwera. Dokończysz je w przeglądarce.",
-  "8aecbd38f1facf71": "Zatwierdź dostęp w przeglądarce. Następnie otworzy się strona, która może się nie wczytać: skopiuj adres tej strony i wklej go tutaj.",
+  "19038305876ec7f1": "Approve access in your browser. T3 Code captures the callback automatically and connects right away.",
   "2281dc87b05d4a4c": "Rozpoczynanie logowania…",
+  "004b31ea80c1d044": "Finishing sign-in…",
+  "f54dab55f6ceceb6": "Waiting for approval in your browser…",
   "f91296e641fed934": "Otwórz stronę logowania",
   "2d951e0612bc14d6": "Kopiuj link",
-  "880d3e6e7ff86899": "Adres strony, którą otworzyła przeglądarka",
+  "155f49c0ee91f0f2": "Using another machine? Paste callback address manually",
+  "d114dbafde857faf": "Callback address",
   "e52585cdfcf317cf": "Dokończ logowanie",
   "64e950d19d0040cd": "Nie udało się wyrenderować diagramu.",
   "d10c9348f818220f": "Nie udało się wczytać modułu renderowania diagramów.",
@@ -14773,7 +14798,17 @@
   "ec4bf0bce12d6b9c": "Podlinkowywanie...",
   "3e42814d5a07cf27": "Podlinkuj",
   "2fa87a620c5db1e0": "Podlinkuj pull requesta",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " chce scalić do ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " chce scalić do ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Nie udało się zapisać dostępu opiekuna",
   "0132728080519974": [
     "Nie udało się skopiować linku do ",
@@ -16626,7 +16661,14 @@
   "90084d8fffa782d8": "Powiązane przez Ciebie",
   "d7ed527e069220cf": "Utworzone z tego wątku",
   "8f6d43742110dd63": "Powiązane przez agenta",
-  "a3d03da7c8b9912e": ["powiązano", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "powiązano",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Znalezione w stacku",
   "edd5611a96a67013": "Odrzucone",
   "3d6039f3e56f6448": "Oczekiwanie na stan hosta",
@@ -17143,6 +17185,16 @@
   "f52bb55b43d2db0c": "Tożsamość",
   "13b83d289879b6f2": "Konfiguracja",
   "9a31e29d56f5ffe8": "Zaloguj się",
+  "854607eaea4f13cf": "Copilot · Claude",
+  "685bb3e4c314698b": "Claude Code CLI (second Microsoft account)",
+  "3570ba18a786b862": "Copilot · GPT",
+  "50f263b1d6d32291": "M365 & GPT (second Microsoft account)",
+  "5e919bcf7bfd16ba": "Word Copilot · Claude",
+  "2cd40252d24c1613": "Word Claude Code CLI (second Microsoft account)",
+  "b0a17a18063eab9c": "Word Copilot · GPT",
+  "8cdfedbba7aae7e6": "Word GPT-6.2/6.1 Sol (second Microsoft account)",
+  "dfa561d54a8f8681": "Antigravity · Google",
+  "361c8aedfd31137a": "Gemini Web (second Google account)",
   "0e8544b32529eff2": "Identyfikator instancji jest wymagany.",
   "2769938afa6ea521": "Identyfikator instancji musi mieć nie więcej niż 64 znaki.",
   "26be4b5c77d7d068": "Identyfikator instancji musi zaczynać się od litery i używać tylko liter, cyfr, \\\"-\\\" lub \\\"_\\\".",
@@ -17182,6 +17234,7 @@
     "."
   ],
   "ad7e13b5449c0e58": "Połącz zamiast tego konto ChatGPT",
+  "115dffe108755418": "Add Middleware Account",
   "87885e38700e366f": "Albo wybierz z rejestru ACP",
   "2b69552f9e747c4e": "Szukaj w rejestrze",
   "9588289bb956e0d6": "Dokumentacja",
@@ -17405,7 +17458,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -22745,6 +22803,7 @@
   "009cca2f3dd7fb4d": "Czat",
   "057b5e3a90013be0": "Diffy i pull requesty",
   "6cc80e231e32f6d3": "Skróty klawiszowe",
+  "60b330d6c0b5f65c": "Plugins",
   "c1d65ff684515b18": "Zaplanowane zadania",
   "6d094f19f872ffda": "Narzędzia",
   "d539069ef50b4453": "Kontrola wersji i zgłoszenia",
@@ -23867,6 +23926,9 @@
   "a8a79aa2f38c0d46": "Segment",
   "6bbf019322d4310a": "Limit $0",
   "809a44f7d19a7a67": "Zarządzaj użyciem",
+  "8926cd2b89fd6a50": "Check status",
+  "9b0af7e7051bb974": "Sign in to this provider to check subscription limits.",
+  "e65e6605f4e212db": "Connected — this provider does not report live percentage quota windows.",
   "a00e74aaa421c524": "zostało",
   "79dc57b3b1a40f91": [
     {
@@ -25430,8 +25492,21 @@
   "a0a40e4f3b7652dd": [["label"], ": wpisy"],
   "6bfbb7478e35f0f6": "słownik",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" przez ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " przez ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Nie udało się wstawić instrukcji umiejętności. Wybierz kompletny, czytelny lokalny plik umiejętności.",
   "c626556267b04869": "Nie wysłano podyktowanej wiadomości. Zabezpiecz lub usuń klucze w pierwotnej wersji roboczej i wyślij ponownie.",
@@ -25455,11 +25530,21 @@
     " w ustawieniach Kontroli wersji."
   ],
   "a21254b9f28477f8": ["Konto ", ["label"], " dla ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Domyślne (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Domyślne (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Domyślne",
   "9074ac3bf0bf490a": [
     "Ten login nie jest już zalogowany, więc ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " używa konta domyślnego."
   ],
   "4e1b110c75783939": "Usuń nadpisanie",

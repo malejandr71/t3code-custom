@@ -303,6 +303,7 @@
   "b6bcd5a674924f68": "Pull requests",
   "b1b6544a2908aef6": "Issues",
   "883cb1fd1467ce6f": "Usage",
+  "c9e779ecbfc14c01": "ChatGPT Web",
   "a4656c0da1840e7b": [
     "Using ",
     ["names"],
@@ -5812,6 +5813,11 @@
   "e7de4d2221b810ec": "Mobile",
   "c147bd28217fd690": "Server",
   "b45f9c97ff41e89b": "Web",
+  "c79f73ca72cc94d9": "Nvidia Build",
+  "326c921c9a8d632d": "Nvidia Build API key",
+  "7e44430b770cd78a": "Optional if set in Config above. API key (nvapi-...) from build.nvidia.com.",
+  "43f1e517b0d8f644": "API base URL",
+  "46c93ba329082fe7": "Optional override for OpenAI-compatible Nvidia Build / NIM API base URL.",
   "754ba940c1d26125": "Thread no longer available",
   "fa3ff3772d3cb1ba": "Thread on another machine",
   "2a69e5a7c987613a": "Computer use",
@@ -8263,7 +8269,11 @@
           [
             "term",
             "select",
-            { "cr": "change request", "mr": "merge request", "other": "pull request" }
+            {
+              "cr": "change request",
+              "mr": "merge request",
+              "other": "pull request"
+            }
           ]
         ],
         "other": [
@@ -8272,7 +8282,11 @@
           [
             "term",
             "select",
-            { "cr": "change requests", "mr": "merge requests", "other": "pull requests" }
+            {
+              "cr": "change requests",
+              "mr": "merge requests",
+              "other": "pull requests"
+            }
           ]
         ]
       }
@@ -9945,11 +9959,14 @@
   "03266c0790a8be16": ["Signed in to ", ["server"]],
   "f52e87345a345e4a": [["server"], " needs a sign-in in T3 Code"],
   "40444c5493b45927": "The agent needs this sign-in to use the server. You'll finish it in your browser.",
-  "8aecbd38f1facf71": "Approve access in your browser. It then opens a page that may not load: copy that page's address and paste it here.",
+  "19038305876ec7f1": "Approve access in your browser. T3 Code captures the callback automatically and connects right away.",
   "2281dc87b05d4a4c": "Starting the sign-in…",
+  "004b31ea80c1d044": "Finishing sign-in…",
+  "f54dab55f6ceceb6": "Waiting for approval in your browser…",
   "f91296e641fed934": "Open sign-in page",
   "2d951e0612bc14d6": "Copy link",
-  "880d3e6e7ff86899": "Address of the page your browser opened",
+  "155f49c0ee91f0f2": "Using another machine? Paste callback address manually",
+  "d114dbafde857faf": "Callback address",
   "e52585cdfcf317cf": "Finish sign-in",
   "64e950d19d0040cd": "The diagram could not be rendered.",
   "d10c9348f818220f": "The diagram renderer failed to load.",
@@ -13418,7 +13435,17 @@
   "ec4bf0bce12d6b9c": "Linking...",
   "3e42814d5a07cf27": "Link",
   "2fa87a620c5db1e0": "Link pull request",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " wants to merge into ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " wants to merge into ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Could not save maintainer access",
   "0132728080519974": [
     "Failed to copy ",
@@ -15098,7 +15125,14 @@
   "90084d8fffa782d8": "Linked by you",
   "d7ed527e069220cf": "Created from this thread",
   "8f6d43742110dd63": "Linked by the agent",
-  "a3d03da7c8b9912e": ["linked", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "linked",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Found in the stack",
   "edd5611a96a67013": "Dismissed",
   "3d6039f3e56f6448": "Waiting for host state",
@@ -15130,10 +15164,24 @@
   "5f029a6440de2840": "Linked items unavailable",
   "f4c3f09d10b451b3": "The thread's environment is not available.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " linked"], "other": [["count"], " linked"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " linked"],
+        "other": [["count"], " linked"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " open"], "other": [["count"], " open"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " open"],
+        "other": [["count"], " open"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "15a560968264b0ed": "Open",
@@ -15567,6 +15615,16 @@
   "f52bb55b43d2db0c": "Identity",
   "13b83d289879b6f2": "Config",
   "9a31e29d56f5ffe8": "Sign in",
+  "854607eaea4f13cf": "Copilot · Claude",
+  "685bb3e4c314698b": "Claude Code CLI (second Microsoft account)",
+  "3570ba18a786b862": "Copilot · GPT",
+  "50f263b1d6d32291": "M365 & GPT (second Microsoft account)",
+  "5e919bcf7bfd16ba": "Word Copilot · Claude",
+  "2cd40252d24c1613": "Word Claude Code CLI (second Microsoft account)",
+  "b0a17a18063eab9c": "Word Copilot · GPT",
+  "8cdfedbba7aae7e6": "Word GPT-6.2/6.1 Sol (second Microsoft account)",
+  "dfa561d54a8f8681": "Antigravity · Google",
+  "361c8aedfd31137a": "Gemini Web (second Google account)",
   "0e8544b32529eff2": "Instance ID is required.",
   "2769938afa6ea521": "Instance ID must be 64 characters or fewer.",
   "26be4b5c77d7d068": "Instance ID must start with a letter and use only letters, digits, '-', or '_'.",
@@ -15606,6 +15664,7 @@
     "."
   ],
   "ad7e13b5449c0e58": "Connect a ChatGPT account instead",
+  "115dffe108755418": "Add Middleware Account",
   "87885e38700e366f": "Or choose from ACP Registry",
   "2b69552f9e747c4e": "Search registry",
   "9588289bb956e0d6": "Docs",
@@ -15824,7 +15883,16 @@
   "e05df18a60c4310e": "Shared policy",
   "1a242d5421628927": "Controls whether background work may run after a subscribed interval fires.",
   "77fdf9a4e5c0285d": "Refresh remote branch status in the background.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "second", "other": "seconds" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "second",
+        "other": "seconds"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Provider health interval",
   "bae66b38e31db722": "Refresh provider availability, versions, and auth state. Model catalog updates follow Provider update checks.",
   "4105164e21ea3baf": "Host power monitor",
@@ -20933,6 +21001,7 @@
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & pull requests",
   "6cc80e231e32f6d3": "Keybindings",
+  "60b330d6c0b5f65c": "Plugins",
   "c1d65ff684515b18": "Scheduled tasks",
   "6d094f19f872ffda": "Tools",
   "d539069ef50b4453": "Source control & issues",
@@ -21903,6 +21972,9 @@
   "a8a79aa2f38c0d46": "Segment",
   "6bbf019322d4310a": "$0 cap",
   "809a44f7d19a7a67": "Manage usage",
+  "8926cd2b89fd6a50": "Check status",
+  "9b0af7e7051bb974": "Sign in to this provider to check subscription limits.",
+  "e65e6605f4e212db": "Connected — this provider does not report live percentage quota windows.",
   "a00e74aaa421c524": "left",
   "79dc57b3b1a40f91": [
     {
@@ -23419,8 +23491,23 @@
   "a0a40e4f3b7652dd": [["label"], " entries"],
   "6bfbb7478e35f0f6": "dictionary",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" ", "via", " ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " ",
+        "via",
+        " ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Couldn't insert skill instructions. Choose a complete, readable local skill file.",
   "c626556267b04869": "Dictation wasn’t sent. Secure or remove the keys in the original draft, then send again.",
@@ -23444,11 +23531,21 @@
     " owner in Source control settings."
   ],
   "a21254b9f28477f8": [["label"], " account for ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Default (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Default (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Default",
   "9074ac3bf0bf490a": [
     "This login is no longer signed in, so ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " uses the default account."
   ],
   "4e1b110c75783939": "Clear override",

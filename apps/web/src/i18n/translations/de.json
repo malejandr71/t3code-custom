@@ -331,6 +331,7 @@
   "b6bcd5a674924f68": "Pull Requests",
   "b1b6544a2908aef6": "Issues",
   "883cb1fd1467ce6f": "Nutzung",
+  "c9e779ecbfc14c01": "ChatGPT Web",
   "a4656c0da1840e7b": [
     ["names"],
     " erfordert ",
@@ -5975,6 +5976,11 @@
   "e7de4d2221b810ec": "Mobil",
   "c147bd28217fd690": "Server",
   "b45f9c97ff41e89b": "Web",
+  "c79f73ca72cc94d9": "Nvidia Build",
+  "326c921c9a8d632d": "Nvidia Build API key",
+  "7e44430b770cd78a": "Optional if set in Config above. API key (nvapi-...) from build.nvidia.com.",
+  "43f1e517b0d8f644": "API base URL",
+  "46c93ba329082fe7": "Optional override for OpenAI-compatible Nvidia Build / NIM API base URL.",
   "754ba940c1d26125": "Thread nicht mehr verfügbar",
   "fa3ff3772d3cb1ba": "Thread auf einem anderen Rechner",
   "2a69e5a7c987613a": "Computersteuerung",
@@ -10199,11 +10205,14 @@
   "03266c0790a8be16": ["Bei ", ["server"], " angemeldet"],
   "f52e87345a345e4a": [["server"], " braucht eine Anmeldung in T3 Code"],
   "40444c5493b45927": "Der Agent braucht diese Anmeldung, um den Server zu nutzen. Du schließt sie in deinem Browser ab.",
-  "8aecbd38f1facf71": "Erlaube den Zugriff in deinem Browser. Danach öffnet er eine Seite, die vielleicht nicht lädt: Kopiere die Adresse dieser Seite und füge sie hier ein.",
+  "19038305876ec7f1": "Approve access in your browser. T3 Code captures the callback automatically and connects right away.",
   "2281dc87b05d4a4c": "Anmeldung wird gestartet…",
+  "004b31ea80c1d044": "Finishing sign-in…",
+  "f54dab55f6ceceb6": "Waiting for approval in your browser…",
   "f91296e641fed934": "Anmeldeseite öffnen",
   "2d951e0612bc14d6": "Link kopieren",
-  "880d3e6e7ff86899": "Adresse der Seite, die dein Browser geöffnet hat",
+  "155f49c0ee91f0f2": "Using another machine? Paste callback address manually",
+  "d114dbafde857faf": "Callback address",
   "e52585cdfcf317cf": "Anmeldung abschließen",
   "64e950d19d0040cd": "Das Diagramm konnte nicht gerendert werden.",
   "d10c9348f818220f": "Der Diagramm-Renderer konnte nicht geladen werden.",
@@ -13778,7 +13787,17 @@
   "ec4bf0bce12d6b9c": "Wird verknüpft...",
   "3e42814d5a07cf27": "Verknüpfen",
   "2fa87a620c5db1e0": "Pull Request verknüpfen",
-  "d623762e04508b76": [{ "i": 1, "v": "v" }, " möchte mergen in ", { "i": 2, "v": "v" }],
+  "d623762e04508b76": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " möchte mergen in ",
+    {
+      "i": 2,
+      "v": "v"
+    }
+  ],
   "0c29d9cc83d6b7a4": "Maintainer-Zugriff konnte nicht gespeichert werden",
   "0132728080519974": [
     [
@@ -15357,7 +15376,14 @@
   "90084d8fffa782d8": "Von dir verknüpft",
   "d7ed527e069220cf": "Aus diesem Thread erstellt",
   "8f6d43742110dd63": "Vom Agenten verknüpft",
-  "a3d03da7c8b9912e": ["verknüpft", " ", { "i": 1, "v": "v" }],
+  "a3d03da7c8b9912e": [
+    "verknüpft",
+    " ",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
   "3b86a20ad2f01d95": "Im Stack gefunden",
   "edd5611a96a67013": "Verworfen",
   "3d6039f3e56f6448": "Warte auf Status des Hosts",
@@ -15386,10 +15412,24 @@
   "5f029a6440de2840": "Verknüpfte Elemente nicht verfügbar",
   "f4c3f09d10b451b3": "Die Umgebung des Threads ist nicht verfügbar.",
   "d2645d42c8609ac7": [
-    ["count", "plural", { "one": [["count"], " verknüpft"], "other": [["count"], " verknüpft"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " verknüpft"],
+        "other": [["count"], " verknüpft"]
+      }
+    ]
   ],
   "5b244ccb8a5d771e": [
-    ["count", "plural", { "one": [["count"], " offen"], "other": [["count"], " offen"] }]
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " offen"],
+        "other": [["count"], " offen"]
+      }
+    ]
   ],
   "106c1bf3308a8c33": "Beobachtet: Der Agent wird geweckt, wenn Checks fertig sind, jemand kommentiert oder der Branch Konflikte hat",
   "15a560968264b0ed": "Öffnen",
@@ -15828,6 +15868,16 @@
   "f52bb55b43d2db0c": "Identität",
   "13b83d289879b6f2": "Konfiguration",
   "9a31e29d56f5ffe8": "Anmelden",
+  "854607eaea4f13cf": "Copilot · Claude",
+  "685bb3e4c314698b": "Claude Code CLI (second Microsoft account)",
+  "3570ba18a786b862": "Copilot · GPT",
+  "50f263b1d6d32291": "M365 & GPT (second Microsoft account)",
+  "5e919bcf7bfd16ba": "Word Copilot · Claude",
+  "2cd40252d24c1613": "Word Claude Code CLI (second Microsoft account)",
+  "b0a17a18063eab9c": "Word Copilot · GPT",
+  "8cdfedbba7aae7e6": "Word GPT-6.2/6.1 Sol (second Microsoft account)",
+  "dfa561d54a8f8681": "Antigravity · Google",
+  "361c8aedfd31137a": "Gemini Web (second Google account)",
   "0e8544b32529eff2": "Instanz-ID ist erforderlich.",
   "2769938afa6ea521": "Die Instanz-ID darf höchstens 64 Zeichen lang sein.",
   "26be4b5c77d7d068": "Die Instanz-ID muss mit einem Buchstaben beginnen und darf nur Buchstaben, Ziffern, '-' oder '_' enthalten.",
@@ -15867,6 +15917,7 @@
     "."
   ],
   "ad7e13b5449c0e58": "Stattdessen ein ChatGPT-Konto verbinden",
+  "115dffe108755418": "Add Middleware Account",
   "87885e38700e366f": "Oder aus der ACP Registry wählen",
   "2b69552f9e747c4e": "Registry durchsuchen",
   "9588289bb956e0d6": "Doku",
@@ -16089,7 +16140,16 @@
   "e05df18a60c4310e": "Gemeinsame Richtlinie",
   "1a242d5421628927": "Steuert, ob Hintergrundarbeit laufen darf, nachdem ein abonniertes Intervall ausgelöst wurde.",
   "77fdf9a4e5c0285d": "Status der Remote-Branches im Hintergrund aktualisieren.",
-  "f611fca39aa67e8f": [["count", "plural", { "one": "Sekunde", "other": "Sekunden" }]],
+  "f611fca39aa67e8f": [
+    [
+      "count",
+      "plural",
+      {
+        "one": "Sekunde",
+        "other": "Sekunden"
+      }
+    ]
+  ],
   "ec045fc4902f8611": "Intervall für Anbieterzustand",
   "bae66b38e31db722": "Verfügbarkeit, Versionen und Anmeldestatus der Anbieter aktualisieren. Aktualisierungen des Modellkatalogs folgen den Update-Prüfungen der Anbieter.",
   "4105164e21ea3baf": "Energiemonitor des Hosts",
@@ -21275,6 +21335,7 @@
   "009cca2f3dd7fb4d": "Chat",
   "057b5e3a90013be0": "Diffs & Pull Requests",
   "6cc80e231e32f6d3": "Tastenkürzel",
+  "60b330d6c0b5f65c": "Plugins",
   "c1d65ff684515b18": "Geplante Aufgaben",
   "6d094f19f872ffda": "Tools",
   "d539069ef50b4453": "Versionskontrolle & Issues",
@@ -22272,6 +22333,9 @@
   "a8a79aa2f38c0d46": "Segment",
   "6bbf019322d4310a": "0-$-Limit",
   "809a44f7d19a7a67": "Nutzung verwalten",
+  "8926cd2b89fd6a50": "Check status",
+  "9b0af7e7051bb974": "Sign in to this provider to check subscription limits.",
+  "e65e6605f4e212db": "Connected — this provider does not report live percentage quota windows.",
   "a00e74aaa421c524": "übrig",
   "79dc57b3b1a40f91": [
     {
@@ -23798,8 +23862,21 @@
   "a0a40e4f3b7652dd": [["label"], ": Einträge"],
   "6bfbb7478e35f0f6": "Wörterbuch",
   "08af79b31299d04c": [
-    { "i": 1, "v": "v" },
-    { "t": "span", "i": 2, "c": [" über ", { "i": 3, "v": "v" }] }
+    {
+      "i": 1,
+      "v": "v"
+    },
+    {
+      "t": "span",
+      "i": 2,
+      "c": [
+        " über ",
+        {
+          "i": 3,
+          "v": "v"
+        }
+      ]
+    }
   ],
   "1d39176684bf17b3": "Die Skill-Anweisungen konnten nicht eingefügt werden. Wähle eine vollständige, lesbare lokale Skill-Datei.",
   "c626556267b04869": "Das Diktat wurde nicht gesendet. Sichere oder entferne die Schlüssel im ursprünglichen Entwurf und sende ihn erneut.",
@@ -23823,11 +23900,21 @@
     " in den Versionskontrolle-Einstellungen."
   ],
   "a21254b9f28477f8": [["label"], " Konto für ", ["repository"]],
-  "ee6b90e6f14ca6b5": ["Standard (", { "t": "RedactedLogin", "i": 1 }, ")"],
+  "ee6b90e6f14ca6b5": [
+    "Standard (",
+    {
+      "t": "RedactedLogin",
+      "i": 1
+    },
+    ")"
+  ],
   "affaa9baf4210546": "Standard",
   "9074ac3bf0bf490a": [
     "Diese Anmeldung ist nicht mehr angemeldet, daher verwendet ",
-    { "i": 1, "v": "v" },
+    {
+      "i": 1,
+      "v": "v"
+    },
     " das Standardkonto."
   ],
   "4e1b110c75783939": "Überschreibung entfernen",
