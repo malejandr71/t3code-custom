@@ -1,0 +1,16 @@
+[Unit]
+Description=Google Flow Persistent Headless MCP Daemon (gflow serve)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=GFLOW_CLI_BROWSER_VISIBILITY=headless
+Environment=GFLOW_CLI_TELEMETRY=0
+Environment=TMPDIR=/tmp
+Environment=PATH=/home/okaab/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/okaab/.local/bin/gflow serve --host 127.0.0.1 --port 18099 --transport http
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

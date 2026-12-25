@@ -12,6 +12,9 @@ FORK_BRANCH="custom"
 MODE="release"
 TARGET_TAG=""
 DO_PUSH=1
+DO_RELEASE=1
+FORK_REPO="${T3CODE_FORK_REPO:-malejandr71/t3code-custom}"
+KEEP_RELEASES="${T3CODE_KEEP_RELEASES:-5}"
 FORCE_INSTALL_DEPS=0
 IF_NEEDED=0
 
@@ -30,6 +33,7 @@ Options:
   --continue       Resume after resolving a git rebase conflict, then build & install
   --install-deps   Force running dependency install before building
   --no-push        Do not push updated custom branch to origin remote
+  --no-release     Do not publish the build as a GitHub release on the fork
   -h, --help       Show this help
 EOF
 }
@@ -44,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --continue) MODE="continue"; shift ;;
     --install-deps) FORCE_INSTALL_DEPS=1; shift ;;
     --no-push) DO_PUSH=0; shift ;;
+    --no-release) DO_RELEASE=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -246,6 +251,10 @@ if [[ -n "$BASE_APPIMAGE" ]]; then
 fi
 node "$REPO_DIR/scripts/t3code-fork/repack-appimage.mjs" "${REPACK_ARGS[@]}"
 
+# Keep the build being replaced as a one-step rollback (hard link: no extra disk space).
+if [[ -f "$APPIMAGE_LIVE" ]]; then
+  ln -f "$APPIMAGE_LIVE" "$OPT_DIR/T3-Code-x86_64.AppImage.prev"
+fi
 mv -f "${APPIMAGE_LIVE}.new" "$APPIMAGE_LIVE"
 echo "==> Installed updated custom T3 Code AppImage: $APPIMAGE_LIVE"
 
@@ -253,6 +262,64 @@ if [[ "$DO_PUSH" == "1" ]] && "$GIT" remote get-url origin >/dev/null 2>&1; then
   echo "==> Pushing updated '$FORK_BRANCH' branch and base-upstream tag to origin..."
   "$GIT" -c http.version=HTTP/1.1 push origin "$FORK_BRANCH" --force-with-lease || echo "Warning: push to origin failed (check 'gh auth status')."
   "$GIT" -c http.version=HTTP/1.1 push origin refs/tags/base-upstream --force || true
+fi
+
+FORK_TOOLS="$REPO_DIR/scripts/t3code-fork"
+
+echo "==> Installing t3code-doctor and syncing t3code-update."
+for pair in "doctor.sh:t3code-doctor" "update.sh:t3code-update"; do
+  src="$FORK_TOOLS/${pair%%:*}"; dst="$HOME/.local/bin/${pair##*:}"
+  if [[ -f "$src" ]] && ! cmp -s "$src" "$dst"; then
+    # Copy then rename: this script may be the file being replaced, and bash reads it lazily.
+    cp "$src" "$dst.tmp.$$" && chmod 0755 "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"
+  fi
+done
+
+echo "==> Checking provider runtimes outside the AppImage (t3code-doctor --fix)."
+bash "$FORK_TOOLS/doctor.sh" --fix || echo "Warning: some provider runtimes still need attention (see above)."
+
+publish_release() {
+  local ver sha tag tmp bundle notes remote_sha
+  ver="$(node -p 'require("./apps/desktop/package.json").version')"
+  sha="$("$GIT" rev-parse --short=10 HEAD)"
+  tag="custom-v${ver}-${sha}"
+  remote_sha="$("$GIT" -c http.version=HTTP/1.1 ls-remote origin "refs/heads/$FORK_BRANCH" 2>/dev/null | cut -f1)"
+  if [[ "$remote_sha" != "$("$GIT" rev-parse HEAD)" ]]; then
+    echo "Warning: origin/$FORK_BRANCH is not at HEAD; not publishing a release for unpushed code."
+    return 0
+  fi
+  if [[ -n "$("$GIT" status --porcelain --untracked-files=no)" ]]; then
+    echo "Warning: uncommitted changes are built into this AppImage but not into the release source; commit them first."
+    return 0
+  fi
+  if gh release view "$tag" -R "$FORK_REPO" >/dev/null 2>&1; then
+    echo "==> Release $tag already published."
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  bundle="$tmp/t3code-providers-${ver}-${sha}.tar.gz"
+  "$GIT" archive --format=tar.gz --prefix=t3code-providers/ -o "$bundle" HEAD scripts/t3code-fork
+  (cd "$tmp" && sha256sum "$APPIMAGE_LIVE" "$bundle" | sed "s#  .*/#  #" > SHA256SUMS)
+  notes="Custom T3 Code ${ver} built from \`${sha}\` on branch \`${FORK_BRANCH}\` (upstream base: $(current_base_tag || true)).
+
+Restore on a new or wiped machine:
+1. \`mkdir -p ~/.local/opt/t3code && curl -fL -o ~/.local/opt/t3code/T3-Code-x86_64.AppImage https://github.com/${FORK_REPO}/releases/download/${tag}/T3-Code-x86_64.AppImage && chmod +x ~/.local/opt/t3code/T3-Code-x86_64.AppImage\`
+2. \`git clone -b ${FORK_BRANCH} https://github.com/${FORK_REPO} ~/.local/opt/t3code-src\`
+3. \`~/.local/opt/t3code-src/scripts/t3code-fork/doctor.sh --fix\` restores AGX, gemini_webapi PR387, botguard, Playwright Chrome, provider launchers and systemd units.
+
+Accounts, cookies and tokens are not included: sign in again in each provider."
+  echo "==> Publishing release $tag to $FORK_REPO."
+  gh release create "$tag" -R "$FORK_REPO" --target "$("$GIT" rev-parse HEAD)" \
+    --title "T3 Code custom ${ver} (${sha})" --notes "$notes" --latest \
+    "$APPIMAGE_LIVE" "$bundle" "$tmp/SHA256SUMS" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  gh release list -R "$FORK_REPO" -L 100 --json tagName -q '.[].tagName' 2>/dev/null \
+    | grep '^custom-v' | tail -n +"$((KEEP_RELEASES + 1))" \
+    | while read -r old; do gh release delete "$old" -R "$FORK_REPO" --cleanup-tag -y >/dev/null && echo "    pruned old release $old"; done
+}
+
+if [[ "$DO_RELEASE" == "1" && "$DO_PUSH" == "1" ]] && command -v gh >/dev/null 2>&1; then
+  publish_release || echo "Warning: publishing the release failed (check 'gh auth status')."
 fi
 
 echo ""

@@ -3,7 +3,7 @@ Description=Gemini Web multimodal API gateway (account-based, no API key)
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/opt/gflow-vision/.venv/bin/python -I %h/.local/opt/gflow-vision/vision_gateway.py
+ExecStart=/home/okaab/.local/opt/gflow-vision/.venv/bin/python -I /home/okaab/.local/opt/gflow-vision/vision_gateway.py
 Restart=on-failure
 RestartSec=3
 Environment=VISION_GW_PORT=18190

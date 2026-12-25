@@ -62,6 +62,14 @@ bridge_healthy() {
   curl -fsS -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1
 }
 
+systemd_user_available() {
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  local state
+  state="$(systemctl --user is-system-running 2>/dev/null || true)"
+  [ "$state" = "running" ] || [ "$state" = "degraded" ]
+}
+
 start_bridge() {
   local node
   node="$(find_node)"
@@ -74,16 +82,50 @@ start_bridge() {
     flock -x 9
     bridge_healthy && exit 0
     cd "$STATE_DIR"
-    setsid "$node" "$BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
-    pid=$!
+    local unit="copilot-web-bridge-${PORT}.service"
+    local using_systemd=0
+    local pid=""
+    if systemd_user_available; then
+      systemctl --user reset-failed "$unit" 2>/dev/null || true
+      local -a sd_args=(
+        --user
+        --unit="$unit"
+        --collect
+        --property=KillMode=process
+        --working-directory="$STATE_DIR"
+        --property="StandardOutput=append:$LOG_FILE"
+        --property="StandardError=append:$LOG_FILE"
+        --setenv="COPILOT_WEB_BRIDGE_TOKEN=$COPILOT_WEB_BRIDGE_TOKEN"
+      )
+      if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+        sd_args+=(--setenv="PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH")
+      fi
+      if systemd-run "${sd_args[@]}" \
+        "$node" "$BRIDGE" serve --port "$PORT" >/dev/null 2>&1; then
+        using_systemd=1
+        pid="$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || true)"
+      fi
+    fi
+    if [ "$using_systemd" -eq 0 ]; then
+      setsid "$node" "$BRIDGE" serve --port "$PORT" >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
+      pid=$!
+    fi
     for _ in $(seq 1 60); do
       if bridge_healthy; then
-        if kill -0 "$pid" 2>/dev/null; then
+        if [ "$using_systemd" -eq 1 ]; then
+          pid="$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || echo "$pid")"
+        fi
+        if [ -n "$pid" ] && [ "$pid" != "0" ] && kill -0 "$pid" 2>/dev/null; then
           echo "$pid" > "$PID_FILE"
         fi
         exit 0
       fi
-      kill -0 "$pid" 2>/dev/null || break
+      if [ "$using_systemd" -eq 1 ]; then
+        unit_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+        [ "$unit_state" = "active" ] || [ "$unit_state" = "activating" ] || break
+      else
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || break
+      fi
       sleep 0.25
     done
     echo "codex-copilot-web: the bridge did not start; see $LOG_FILE" >&2
@@ -116,6 +158,10 @@ case "${1:-}" in
     exit 0
     ;;
   --bridge-stop)
+    if systemd_user_available; then
+      systemctl --user stop "copilot-web-bridge-${PORT}.service" 2>/dev/null || true
+      systemctl --user reset-failed "copilot-web-bridge-${PORT}.service" 2>/dev/null || true
+    fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
       kill "$(cat "$PID_FILE")" 2>/dev/null || true
     else

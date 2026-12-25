@@ -1,0 +1,12 @@
+[Unit]
+Description=AGX Gemini Web Local Gateways (8 isolated Google accounts on ports 18080-18087)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/okaab/.local/opt/agx/google-provider/agx-google.sh gateway-start
+ExecStop=/home/okaab/.local/opt/agx/google-provider/agx-google.sh gateway-stop
+
+[Install]
+WantedBy=default.target

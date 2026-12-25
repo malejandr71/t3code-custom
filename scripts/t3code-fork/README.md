@@ -60,3 +60,11 @@ Portable Markdown and TOML prompt commands are imported with their resources int
   ```bash
   ./scripts/t3code-fork/install-google-flow.sh
   ```
+
+## Recovery: t3code-doctor and releases
+
+Several providers depend on files outside the AppImage (AGX gateways, the vendored `gemini_webapi` PR387 snapshot, botguard and its Playwright Chrome, the Copilot/ChatGPT Web launchers, systemd units).
+
+- `t3code-doctor` (this folder's `doctor.sh`) checks all of them; `t3code-doctor --fix` restores anything missing from this repo, the `custom` branch of `malejandr71/agx`, and the vendored snapshots. It never touches accounts, cookies, tokens or browser profiles.
+- Every `t3code-update` build keeps the replaced AppImage as `T3-Code-x86_64.AppImage.prev`, runs `t3code-doctor --fix`, and publishes a `custom-v<version>-<sha>` release on this fork with the AppImage, a providers bundle and `SHA256SUMS` (the last 5 are kept; `--no-release` skips it).
+- Fresh machine: download the AppImage from the latest release, `git clone -b custom https://github.com/malejandr71/t3code-custom ~/.local/opt/t3code-src`, then run `scripts/t3code-fork/doctor.sh --fix` and sign in to each provider again.

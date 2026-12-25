@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/opt/agx/google-provider/run_gateway_slot.py %i
+ExecStart=/home/okaab/.local/opt/agx/webapi-venv/bin/python /home/okaab/.local/opt/agx/google-provider/run_gateway_slot.py %i
 Restart=always
 RestartSec=3
 StandardOutput=journal

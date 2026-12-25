@@ -1,0 +1,13 @@
+[Unit]
+Description=T3 Browser Use Local Bridge Daemon (127.0.0.1:17373)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/home/okaab/.t3/plugins/local/t3-browser-use/scripts/launch-browser-bridge
+Restart=on-failure
+RestartSec=2
+Environment=T3_BROWSER_BRIDGE_PORT=17373
+
+[Install]
+WantedBy=default.target
