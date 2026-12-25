@@ -31,6 +31,8 @@ const bridgeInstance = (port: string, home = "~/.t3/copilot-web/accounts/other")
 const ALL_KINDS: ReadonlyArray<MiddlewareAccountPresetKind> = [
   "copilot_claude",
   "copilot_gpt",
+  "word_copilot_claude",
+  "word_copilot_gpt",
   "antigravity_google",
 ];
 
@@ -114,6 +116,49 @@ describe("buildMiddlewareAccountPreset", () => {
     });
   });
 
+  it("builds isolated Word Copilot · Claude and Word Copilot · GPT accounts", () => {
+    expect(buildMiddlewareAccountPreset("word_copilot_claude", {}, [])).toEqual({
+      kind: "word_copilot_claude",
+      driver: "claudeAgent",
+      instanceId: "copilot_web_word_claude_2",
+      label: "Word Copilot · Claude (Account 2)",
+      accountNumber: 2,
+      accentColor: "#2B579A",
+      config: {
+        binaryPath: "~/.t3/copilot-web/bin/claude-word-copilot-web",
+        homePath: "~/.t3/copilot-web/accounts/copilot_web_word_claude_2/word-claude-home",
+      },
+      environment: [
+        {
+          name: "COPILOT_WEB_HOME",
+          value: "~/.t3/copilot-web/accounts/copilot_web_word_claude_2",
+          sensitive: false,
+        },
+        { name: "COPILOT_WEB_BRIDGE_PORT", value: "18792", sensitive: false },
+      ],
+    });
+    expect(buildMiddlewareAccountPreset("word_copilot_gpt", {}, [])).toEqual({
+      kind: "word_copilot_gpt",
+      driver: "codex",
+      instanceId: "copilot_web_word_codex_2",
+      label: "Word Copilot · GPT (Account 2)",
+      accountNumber: 2,
+      accentColor: "#185ABD",
+      config: {
+        setupMode: "existing",
+        binaryPath: "~/.t3/copilot-web/bin/codex-word-copilot-web",
+      },
+      environment: [
+        {
+          name: "COPILOT_WEB_HOME",
+          value: "~/.t3/copilot-web/accounts/copilot_web_word_codex_2",
+          sensitive: false,
+        },
+        { name: "COPILOT_WEB_BRIDGE_PORT", value: "18792", sensitive: false },
+      ],
+    });
+  });
+
   it("builds an isolated Antigravity · Google account without a bridge port", () => {
     expect(buildMiddlewareAccountPreset("antigravity_google", {}, [])).toEqual({
       kind: "antigravity_google",
@@ -156,8 +201,10 @@ describe("buildMiddlewareAccountPreset", () => {
 
   it("respects ids reserved outside the configured instances", () => {
     expect(
-      buildMiddlewareAccountPreset("copilot_gpt", {}, ["copilot_web_codex_2", "copilot_web_codex_3"])
-        .instanceId,
+      buildMiddlewareAccountPreset("copilot_gpt", {}, [
+        "copilot_web_codex_2",
+        "copilot_web_codex_3",
+      ]).instanceId,
     ).toBe("copilot_web_codex_4");
   });
 

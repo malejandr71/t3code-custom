@@ -85,7 +85,7 @@ const DEFAULT_CLAUDE_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabili
 
 export function isCopilotWebClaudeBinary(binaryPath: string | undefined): boolean {
   const normalized = (binaryPath ?? "").trim().replaceAll("\\", "/");
-  return /(?:^|\/)claude-copilot-web(?:\.cmd|\.exe)?$/i.test(normalized);
+  return /(?:^|\/)claude-(?:word-)?copilot-web(?:\.cmd|\.exe)?$/i.test(normalized);
 }
 
 function claudeProviderModels(

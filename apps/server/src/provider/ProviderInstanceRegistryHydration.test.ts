@@ -26,7 +26,6 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
 import * as NodeFS from "node:fs";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
 import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- temp home for the seeder skip test.
 import * as NodePath from "node:path";
@@ -96,6 +95,31 @@ describe("deriveProviderInstanceConfigMap", () => {
       ?.customModels;
 
     expect(customModels?.map((m) => m.slug)).toEqual(["claude-opus-5.5", "claude-sonnet-5.5"]);
+  });
+
+  it("hydrates Word Opus 5.5 and Sonnet 5.5 customModels on additional Word Copilot · Claude instances", () => {
+    const secondId = ProviderInstanceId.make("copilot_web_word_claude_2");
+    const settings = settingsWith({
+      providerInstances: {
+        [secondId]: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          config: {
+            binaryPath: "~/.t3/copilot-web/bin/claude-word-copilot-web",
+            homePath: "~/.t3/copilot-web/accounts/copilot_web_word_claude_2/word-claude-home",
+          },
+        },
+      },
+    });
+
+    const merged = deriveProviderInstanceConfigMap(settings);
+    const customModels = (
+      merged[secondId]?.config as { customModels?: Array<{ slug: string; name: string }> }
+    )?.customModels;
+
+    expect(customModels?.map((m) => [m.slug, m.name])).toEqual([
+      ["claude-opus-5.5", "Opus 5.5 (Word)"],
+      ["claude-sonnet-5.5", "Sonnet 5.5 (Word)"],
+    ]);
   });
 });
 

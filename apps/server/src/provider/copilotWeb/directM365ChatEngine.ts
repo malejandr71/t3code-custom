@@ -5,6 +5,7 @@ import * as NodeHttps from "node:https";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
+import type { BrowserContext } from "playwright-core";
 import { Agent as UndiciAgent, WebSocket as UndiciWebSocket } from "undici";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
@@ -18,7 +19,12 @@ import {
   type CopilotSendTurnResult,
   type CopilotTurnImage,
 } from "./browserEngine.ts";
-import { decodeJwtExpiryMs, type DirectAugLoopSocketLike } from "./directAugLoopEngine.ts";
+import {
+  attachResilientMicrosoftBootstrapRoute,
+  decodeJwtExpiryMs,
+  navigatePageWithRetries,
+  type DirectAugLoopSocketLike,
+} from "./directAugLoopEngine.ts";
 import { M365_COPILOT_CHAT_URL } from "./m365ChatEngine.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
 
@@ -860,12 +866,19 @@ export class DirectM365ChatEngine {
     let variants: string | undefined;
     let scenario: string | undefined;
 
+    let bootstrapContext: BrowserContext | undefined;
+    let bootstrapRoute:
+      | Awaited<ReturnType<typeof attachResilientMicrosoftBootstrapRoute>>
+      | undefined;
+
     try {
       const context = await browser.newContext({
         storageState: this.storageStatePath,
         viewport: { width: 1440, height: 900 },
         userAgent,
       });
+      bootstrapContext = context;
+      bootstrapRoute = await attachResilientMicrosoftBootstrapRoute(context, { signal });
       const page = await context.newPage();
 
       page.on("websocket", (ws) => {
@@ -924,7 +937,13 @@ export class DirectM365ChatEngine {
         }
       });
 
-      await page.goto(M365_COPILOT_CHAT_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      await navigatePageWithRetries(page, M365_COPILOT_CHAT_URL, {
+        maxAttempts: 6,
+        timeoutMs: 30_000,
+        signal,
+        label: "M365 Copilot bootstrap navigation failed",
+        log: this.log,
+      });
       let authHostTicks = 0;
       let signedOutTicks = 0;
       for (let i = 0; i < 45; i += 1) {
@@ -1047,6 +1066,8 @@ export class DirectM365ChatEngine {
         ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
       };
     } finally {
+      bootstrapRoute?.cleanup();
+      await bootstrapContext?.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
       await browser.close().catch(() => {});
     }
   }

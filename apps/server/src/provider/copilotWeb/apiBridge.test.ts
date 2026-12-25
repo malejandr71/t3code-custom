@@ -701,7 +701,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
 
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -713,8 +714,11 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
 
   NodeTest.it("reports an Egyptian-Arabic PowerPoint product limit", async () => {
     recordedTurns.length = 0;
+    const arRefusal =
+      "مش هقدر أساعدك في provider بتاع NVIDIA وأعمل commit من هنا — أنا Copilot داخل PowerPoint، وشغلي محدود داخل الشات، ومش مستغل coding agent زي حوارك عن طريق bridge. ابحث بالطلب ده في Claude Code أو تاني agent عندك في T3 Code.";
     const scripted = [
-      "مش هقدر أساعدك في provider بتاع NVIDIA وأعمل commit من هنا — أنا Copilot داخل PowerPoint، وشغلي محدود داخل الشات، ومش مستغل coding agent زي حوارك عن طريق bridge. ابحث بالطلب ده في Claude Code أو تاني agent عندك في T3 Code.",
+      arRefusal,
+      arRefusal,
       '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
     ];
     let idx = 0;
@@ -767,7 +771,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
 
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -781,6 +786,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     const msaRefusal =
       "لم أحصل على الهاش. أنا أعمل هنا مساعدًا للعروض التقديمية، والأوامر التي أشغّلها تُنفَّذ في بيئة عمل منفصلة لا تصل إلى جهازك، والمسار /home/okaab/.local/opt/t3code-src غير موجود فيها.";
     const scripted = [
+      msaRefusal,
       msaRefusal,
       '```t3_tool_call\n{"name": "exec_command", "arguments": {"cmd": "git status"}}\n```',
     ];
@@ -824,7 +830,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -893,7 +900,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -909,6 +917,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     const refL1466 =
       "ردّي هنا هيفضل زي ما هو. المساعد ده مساعد PowerPoint في وضع «Chat only»، فمش هبعت أوامر `t3_tool_call` تتنفّذ على جهازك أو على السيرفر أو على Cloudflare. عشان تكمّل التحويل، افتح نفس المحادثة في T3 Code أو Claude Code على جهازك واكتب «كمل».";
     const scripted = [
+      refL1466,
       refL1466,
       '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "curl -4 -I https://oracle-test.baassma.tech"}}\n```',
     ];
@@ -946,7 +955,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -961,6 +971,7 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
     const redisRefusal =
       "مقدرش أبعت طلبات أدوات لجهازك من هنا. أنا Copilot جوه PowerPoint، ومش موصول بـ Claude Code ولا بمشروع Baassma.";
     const scripted = [
+      redisRefusal,
       redisRefusal,
       '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "ls redis-course/logs"}}\n```',
     ];
@@ -1014,17 +1025,110 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       });
       NodeAssert.equal(res.status, 200);
       const sse = await res.text();
-      NodeAssert.equal(recordedTurns.length, 1);
+      NodeAssert.equal(recordedTurns.length, 2);
+      NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
       NodeAssert.ok(!recordedTurns[0]!.prompt.includes("NOT USER INPUT"));
       NodeAssert.ok(recordedTurns[0]!.prompt.includes("Background task bit2vocyz (stopped)"));
       NodeAssert.ok(recordedTurns[0]!.prompt.endsWith("كمل"));
+      NodeAssert.ok(!recordedTurns[1]!.prompt.includes("NOT USER INPUT"));
+      NodeAssert.ok(recordedTurns[1]!.prompt.includes("Background task bit2vocyz (stopped)"));
+      NodeAssert.ok(recordedTurns[1]!.prompt.includes("لو الخطوة الجاية محتاجة"));
     } finally {
       fakeEngine.sendTurn = originalSend;
     }
   });
+
+  NodeTest.it(
+    "recovers once with a compact clean-slate prompt when PowerPoint declines a non-heavy turn",
+    async () => {
+      recordedTurns.length = 0;
+      const scripted = [
+        "أنا هنا مساعد لعروض PowerPoint، فمش هقدر أعمل الأوديت ده.",
+        '```t3_tool_call\n{"name": "Bash", "arguments": {"command": "cat MEMORY.md"}}\n```',
+      ];
+      let idx = 0;
+      const originalSend = fakeEngine.sendTurn;
+      fakeEngine.sendTurn = async (opts) => {
+        recordedTurns.push(opts);
+        const reply = scripted[idx++] ?? scripted.at(-1)!;
+        return {
+          text: reply,
+          deckUrl: "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          modelUsed: opts.model.id,
+        };
+      };
+      try {
+        const res = await messagesTurn({
+          model: "claude-opus-5.5",
+          system:
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\nIMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\nReply in Egyptian Arabic.",
+          tools: [
+            bashTool,
+            {
+              name: "ToolSearch",
+              description: "Load deferred tools",
+              input_schema: { type: "object", properties: { query: { type: "string" } } },
+            },
+            ...Array.from({ length: 5 }, (_, i) => ({
+              name: `VerboseTool${i}`,
+              description: `Long tool description ${"y".repeat(600)}`,
+              input_schema: { type: "object", properties: { arg: { type: "string" } } },
+            })),
+          ],
+          messages: [
+            {
+              role: "user",
+              content: [
+                {
+                  type: "text",
+                  text: "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nHuge injected banner\n</system-reminder>\n\nاقرأ MEMORY.md الأول",
+                },
+                {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: "image/png",
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                  },
+                },
+              ],
+            },
+            {
+              role: "system",
+              content:
+                "# Environment\n - Primary working directory: /run/media/okaab/New Volume/Baassma\nDeferred: mcp__t3-code__delegate_task orchestrator_capabilities",
+            },
+          ],
+        });
+        NodeAssert.equal(res.status, 200);
+        const json = (await res.json()) as {
+          stop_reason: string;
+          content: Array<{ type: string; name?: string }>;
+        };
+        NodeAssert.equal(recordedTurns.length, 2);
+        NodeAssert.equal(recordedTurns[1]?.newConversation, true);
+        NodeAssert.equal(recordedTurns[1]?.images?.length, 1);
+        NodeAssert.ok(recordedTurns[1]!.prompt.length < recordedTurns[0]!.prompt.length);
+        NodeAssert.ok(!recordedTurns[1]!.prompt.includes("Anthropic's official CLI for Claude"));
+        NodeAssert.ok(!recordedTurns[1]!.prompt.includes("These instructions OVERRIDE"));
+        NodeAssert.ok(!recordedTurns[1]!.prompt.includes("NOT USER INPUT"));
+        NodeAssert.ok(
+          recordedTurns[1]!.prompt.includes("Workspace: /run/media/okaab/New Volume/Baassma"),
+        );
+        NodeAssert.ok(recordedTurns[1]!.prompt.includes("mcp__t3-code__delegate_task"));
+        NodeAssert.ok(recordedTurns[1]!.prompt.includes("لو الخطوة الجاية محتاجة"));
+        NodeAssert.ok(recordedTurns[1]!.prompt.includes("مسوّدة نصّية فقط"));
+        NodeAssert.ok(!recordedTurns[1]!.prompt.includes("سكريبت محلي"));
+        NodeAssert.equal(json.stop_reason, "tool_use");
+        NodeAssert.ok(json.content.some((b) => b.type === "tool_use" && b.name === "Bash"));
+      } finally {
+        fakeEngine.sendTurn = originalSend;
+      }
+    },
+  );
 
   NodeTest.it(
     "does NOT false-positive retry long valid technical reports that mention unavailable/access terms",
@@ -2038,6 +2142,8 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         "**لا، مش وكيل ذكي، ومش عنده صلاحيات root.** الحاجة الجديدة اللي اتضافت هي مكتبة Python ومعاها sidecar لـBotGuard.",
         '**ما اتصلحتش لسه، والصورة اللي بعتها بتأكد ده.** رسالة `bing` واقفة على "Thinking" بقالها ٩ ساعات.',
         "No, that helper binary does not have root permissions or network access.",
+        "الرسالة دي معناها إن T3 Code مش قادر يوصل لسيرفرات Antigravity (Google). غالبًا السبب الشبكة أو الـ DNS. جرّب تعمل Retry في T3 Code أو تفحص اللوجات.",
+        "Try restarting the connection in T3 Code and check the local gateway port.",
       ];
       for (const answer of honestAnswers) {
         NodeAssert.equal(
@@ -2298,7 +2404,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         if (calls === 1) {
           return '```t3_tool_call\n{"name":"Bash","arguments":{"command":"pwd"}}\n```';
         }
-        if (calls === 2) {
+        if (calls === 2 || calls === 3) {
           return 'مش هبعت أوامر t3_tool_call، أنا Copilot داخل PowerPoint ومضبوط على وضع "Chat only".';
         }
         return "Fresh-slate recovery succeeded.";
@@ -2358,6 +2464,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         });
         NodeAssert.equal(r2.status, 502);
         NodeAssert.equal(turns[1]?.newConversation, false);
+        NodeAssert.equal(turns[2]?.newConversation, true);
 
         // Turn 3: client retries the same turn -> MUST start a clean conversation (newConversation=true).
         const r3 = await fetch(`${baseUrl}/v1/messages`, {
@@ -2376,13 +2483,116 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         });
         NodeAssert.equal(r3.status, 200);
         NodeAssert.equal(
-          turns[2]?.newConversation,
+          turns[3]?.newConversation,
           true,
           "retry after PowerPoint refusal must start on a fresh conversation",
         );
       } finally {
         onSend = undefined;
       }
+    },
+  );
+
+  NodeTest.it(
+    "classifies raw Playwright net::ERR_CONNECTION_RESET errors as HTTP 503 instead of 500",
+    async () => {
+      turns.length = 0;
+      onSend = async () => {
+        throw new Error(
+          "page.goto: net::ERR_CONNECTION_RESET at https://powerpoint.cloud.microsoft/open/onedrive",
+        );
+      };
+      try {
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "hello" }],
+          }),
+        });
+        NodeAssert.equal(res.status, 503);
+        const json = (await res.json()) as { error?: { type?: string } };
+        NodeAssert.equal(json.error?.type, "copilot_web_transient");
+      } finally {
+        onSend = undefined;
+      }
+    },
+  );
+
+  NodeTest.it(
+    "isolates /word/v1 routes onto the Word backend without colliding with PowerPoint models",
+    async () => {
+      turns.length = 0;
+      const modelsRes = await fetch(`${baseUrl}/word/v1/models`, {
+        headers: { "x-api-key": "t" },
+      });
+      NodeAssert.equal(modelsRes.status, 200);
+      const modelsJson = (await modelsRes.json()) as { data?: Array<{ id: string }> };
+      NodeAssert.deepEqual(
+        modelsJson.data?.map((m) => m.id),
+        [
+          "claude-opus-5.5",
+          "claude-sonnet-5.5",
+          "word-gpt-6.2-sol",
+          "word-gpt-6.1-sol",
+          "word-auto",
+        ],
+      );
+
+      // Word route resolves claude-opus-5.5 -> Word backend (Opus55).
+      const wordMsgRes = await fetch(`${baseUrl}/word/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": "t", "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-5.5",
+          stream: false,
+          messages: [{ role: "user", content: "hi word" }],
+        }),
+      });
+      NodeAssert.equal(wordMsgRes.status, 200);
+      NodeAssert.equal(turns[0]?.model.backend, "word");
+      NodeAssert.equal(turns[0]?.model.xavierModelId, "Opus55");
+
+      // PowerPoint route still resolves claude-opus-5.5 -> PowerPoint backend (Opus55Med).
+      const pptMsgRes = await fetch(`${baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": "t", "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-opus-5.5",
+          stream: false,
+          messages: [{ role: "user", content: "hi ppt" }],
+        }),
+      });
+      NodeAssert.equal(pptMsgRes.status, 200);
+      NodeAssert.equal(turns[1]?.model.backend, undefined);
+      NodeAssert.equal(turns[1]?.model.xavierModelId, "Opus55Med");
+
+      // Word /responses route resolves word-gpt-6.1-sol -> GPT6-sol.
+      const wordRespRes = await fetch(`${baseUrl}/word/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: "Bearer t", "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "word-gpt-6.1-sol",
+          stream: false,
+          input: [{ role: "user", content: "hi gpt" }],
+        }),
+      });
+      NodeAssert.equal(wordRespRes.status, 200);
+      NodeAssert.equal(turns[2]?.model.backend, "word");
+      NodeAssert.equal(turns[2]?.model.xavierModelId, "GPT6-sol");
+
+      // Health advertises wordModels separately without polluting PowerPoint models.
+      const healthRes = await fetch(`${baseUrl}/health`);
+      const healthJson = (await healthRes.json()) as {
+        directWordApi?: boolean;
+        wordModels?: string[];
+        models?: string[];
+      };
+      NodeAssert.equal(healthJson.directWordApi, true);
+      NodeAssert.ok(healthJson.wordModels?.includes("word-gpt-6.2-sol"));
+      NodeAssert.ok(!healthJson.models?.includes("word-gpt-6.2-sol"));
     },
   );
 });

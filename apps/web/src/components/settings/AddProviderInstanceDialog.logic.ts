@@ -189,11 +189,18 @@ export function allocateNextBridgePort(
   return port;
 }
 
-export type MiddlewareAccountPresetKind = "copilot_claude" | "copilot_gpt" | "antigravity_google";
+export type MiddlewareAccountPresetKind =
+  | "copilot_claude"
+  | "copilot_gpt"
+  | "word_copilot_claude"
+  | "word_copilot_gpt"
+  | "antigravity_google";
 
 export const MIDDLEWARE_ACCOUNT_PRESET_KINDS: ReadonlyArray<MiddlewareAccountPresetKind> = [
   "copilot_claude",
   "copilot_gpt",
+  "word_copilot_claude",
+  "word_copilot_gpt",
   "antigravity_google",
 ];
 
@@ -219,6 +226,18 @@ const MIDDLEWARE_ACCOUNT_PRESET_SPECS: Readonly<
     labelPrefix: "Copilot · GPT",
     accentColor: "#0078D4",
   },
+  word_copilot_claude: {
+    driver: "claudeAgent",
+    idPrefix: "copilot_web_word_claude",
+    labelPrefix: "Word Copilot · Claude",
+    accentColor: "#2B579A",
+  },
+  word_copilot_gpt: {
+    driver: "codex",
+    idPrefix: "copilot_web_word_codex",
+    labelPrefix: "Word Copilot · GPT",
+    accentColor: "#185ABD",
+  },
   antigravity_google: {
     driver: "antigravity",
     idPrefix: "antigravity_google",
@@ -232,6 +251,8 @@ export const MIDDLEWARE_ACCOUNT_PRESET_DRIVERS: Readonly<
 > = {
   copilot_claude: MIDDLEWARE_ACCOUNT_PRESET_SPECS.copilot_claude.driver,
   copilot_gpt: MIDDLEWARE_ACCOUNT_PRESET_SPECS.copilot_gpt.driver,
+  word_copilot_claude: MIDDLEWARE_ACCOUNT_PRESET_SPECS.word_copilot_claude.driver,
+  word_copilot_gpt: MIDDLEWARE_ACCOUNT_PRESET_SPECS.word_copilot_gpt.driver,
   antigravity_google: MIDDLEWARE_ACCOUNT_PRESET_SPECS.antigravity_google.driver,
 };
 
@@ -277,6 +298,7 @@ export function buildMiddlewareAccountPreset(
     kind,
     driver: spec.driver,
     instanceId,
+    // oxlint-disable-next-line t3code/no-untranslated-copy -- default instance name saved to provider settings
     label: `${spec.labelPrefix} (Account ${accountNumber})`,
     accountNumber,
     accentColor: spec.accentColor,
@@ -307,6 +329,13 @@ export function buildMiddlewareAccountPreset(
           binaryPath: "~/.t3/copilot-web/bin/claude-copilot-web",
           homePath: `${accountHome}/claude-home`,
         }
-      : { setupMode: "existing", binaryPath: "~/.t3/copilot-web/bin/codex-copilot-web" };
+      : kind === "word_copilot_claude"
+        ? {
+            binaryPath: "~/.t3/copilot-web/bin/claude-word-copilot-web",
+            homePath: `${accountHome}/word-claude-home`,
+          }
+        : kind === "word_copilot_gpt"
+          ? { setupMode: "existing", binaryPath: "~/.t3/copilot-web/bin/codex-word-copilot-web" }
+          : { setupMode: "existing", binaryPath: "~/.t3/copilot-web/bin/codex-copilot-web" };
   return { ...base, config, environment };
 }

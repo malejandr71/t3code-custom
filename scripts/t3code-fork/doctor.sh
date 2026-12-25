@@ -135,7 +135,7 @@ unit agx-session-refresh.service "$FORK/agx/systemd/agx-session-refresh.service"
 unit agx-session-refresh.timer "$FORK/agx/systemd/agx-session-refresh.timer"
 
 section "Copilot Web / ChatGPT Web launchers"
-for f in claude-copilot-web codex-copilot-web; do
+for f in claude-copilot-web codex-copilot-web claude-word-copilot-web codex-word-copilot-web; do
   check "copilot-web/bin/$f" "[[ -x '$HOME/.t3/copilot-web/bin/$f' ]]" "install -D -m 0755 '$FORK/copilot-web/$f' '$HOME/.t3/copilot-web/bin/$f'"
   drift "$HOME/.t3/copilot-web/bin/$f" "$FORK/copilot-web/$f"
 done

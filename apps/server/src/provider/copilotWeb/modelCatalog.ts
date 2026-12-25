@@ -1,4 +1,4 @@
-export type CopilotWebBackend = "powerpoint" | "m365-chat";
+export type CopilotWebBackend = "powerpoint" | "m365-chat" | "word";
 
 export interface CopilotWebModelSpec {
   readonly id: string;

@@ -5,6 +5,7 @@ import * as NodeHttps from "node:https";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
+import type { BrowserContext, Page } from "playwright-core";
 import { Agent as UndiciAgent, WebSocket as UndiciWebSocket, ping as undiciPing } from "undici";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
@@ -40,7 +41,7 @@ const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
 const WS_KEEPALIVE_MS = 15_000;
 const TURN_TIMEOUT_MS = 120_000;
-const SEED_DEADLINE_MS = 95_000;
+const SEED_DEADLINE_MS = 125_000;
 const MAX_HISTORY_MESSAGES = 20;
 const MAX_HISTORY_CHARS = 120_000;
 const MAX_AUGLOOP_TURN_IMAGES = 4;
@@ -305,6 +306,273 @@ function isTransientNetworkError(err: unknown): boolean {
   return /ETIMEDOUT|ECONNRESET|ENETUNREACH|EAI_AGAIN|socket hang up|EPIPE|ECONNREFUSED|socket disconnected|before secure TLS|EPROTO|ERR_SSL|UND_ERR_SOCKET/i.test(
     parts.join(" "),
   );
+}
+
+const PLAYWRIGHT_TRANSIENT_NAV_ERROR_RE =
+  /net::ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_ABORTED|CONNECTION_REFUSED|TIMED_OUT|HTTP2_PROTOCOL_ERROR|SSL_PROTOCOL_ERROR|SOCKET_NOT_CONNECTED|NETWORK_CHANGED|ADDRESS_UNREACHABLE|NAME_NOT_RESOLVED)|Timeout \d+ms exceeded/i;
+
+export function isPlaywrightTransientNavError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return PLAYWRIGHT_TRANSIENT_NAV_ERROR_RE.test(msg);
+}
+
+/**
+ * Retries transient Chromium navigation resets (e.g. `net::ERR_CONNECTION_RESET`) inside the
+ * current browser instance before surfacing a clean `CopilotTransientError` (HTTP 503).
+ */
+export async function navigatePageWithRetries(
+  page: Pick<Page, "goto">,
+  url: string,
+  opts?: {
+    readonly maxAttempts?: number;
+    readonly timeoutMs?: number;
+    readonly deadlineMs?: number;
+    readonly signal?: AbortSignal | undefined;
+    readonly baseBackoffMs?: number;
+    readonly label?: string;
+    readonly log?: (line: string) => void;
+  },
+): Promise<void> {
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 6);
+  const timeoutMs = Math.max(5_000, opts?.timeoutMs ?? 30_000);
+  const baseBackoffMs = Math.max(0, opts?.baseBackoffMs ?? 500);
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (opts?.signal?.aborted) throw new CopilotTurnCancelledError();
+    const remaining = opts?.deadlineMs ? opts.deadlineMs - Date.now() : timeoutMs;
+    if (opts?.deadlineMs && remaining <= 2_000) break;
+    const perAttemptTimeout = opts?.deadlineMs
+      ? Math.max(5_000, Math.min(timeoutMs, remaining))
+      : timeoutMs;
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: perAttemptTimeout });
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (opts?.signal?.aborted) throw new CopilotTurnCancelledError();
+      if (!isPlaywrightTransientNavError(err)) throw err;
+      const firstLine = (err instanceof Error ? err.message : String(err)).split("\n", 1)[0] ?? "";
+      if (attempt < maxAttempts) {
+        const delayMs = Math.min(2_500, baseBackoffMs * attempt);
+        if (opts?.deadlineMs && Date.now() + delayMs + 3_000 >= opts.deadlineMs) break;
+        opts?.log?.(
+          `[copilot-web:direct] Navigation retry ${attempt}/${maxAttempts - 1} after transient error: ${firstLine.slice(0, 140)}`,
+        );
+        if (delayMs > 0) await sleep(delayMs, opts?.signal);
+      }
+    }
+  }
+
+  const rawMsg =
+    lastErr instanceof Error
+      ? (lastErr.message.split("\n", 1)[0] ?? lastErr.message)
+      : String(lastErr ?? "Navigation failed");
+  throw new CopilotTransientError(opts?.label ? `${opts.label}: ${rawMsg}` : rawMsg);
+}
+
+const MICROSOFT_STATIC_CDN_RE =
+  /^https:\/\/([^/]+\.(?:static\.microsoft|cdn\.office\.net|resources\.office\.net|s-microsoft\.com|sharepointonline\.com|msocdn\.com|msftauth\.net)|fa000000129\.officeapps\.live\.com|appsforoffice\.microsoft\.com|common\.online\.office\.com|content\.lifecycle\.office\.net|js\.live\.net)\//i;
+const MICROSOFT_CRITICAL_POST_RE =
+  /^https:\/\/(login\.microsoftonline\.com\/[^/]+\/oauth2\/v2\.0\/token|powerpoint\.officeapps\.live\.com\/pods\/PodHandler\.ashx\?.*UploadRichContent)/i;
+
+/**
+ * Routes static Microsoft CDN GET/HEAD bundles and critical OAuth2 / `UploadRichContent` POSTs
+ * through a small keep-alive IPv4 pool with automatic retry + in-memory cache so intermittent TCP
+ * resets on cold ephemeral Chromium loads do not break PowerPoint/Copilot bootstrap.
+ */
+export async function attachResilientMicrosoftBootstrapRoute(
+  context: BrowserContext,
+  opts?: {
+    readonly signal?: AbortSignal | undefined;
+    readonly maxAttempts?: number;
+    readonly timeoutMs?: number;
+  },
+): Promise<{
+  readonly cleanup: () => void;
+  readonly stats: () => {
+    readonly routed: number;
+    readonly retried: number;
+    readonly cacheHits: number;
+    readonly errors: number;
+  };
+}> {
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 7);
+  const timeoutMs = Math.max(5_000, opts?.timeoutMs ?? 14_000);
+  const agent = new NodeHttps.Agent({ keepAlive: true, maxSockets: 4, family: 4 });
+  const memCache = new Map<
+    string,
+    { readonly status: number; readonly headers: Record<string, string>; readonly body: Buffer }
+  >();
+  const activeReqs = new Set<ReturnType<typeof NodeHttps.request>>();
+  let destroyed = false;
+  let routed = 0;
+  let retried = 0;
+  let cacheHits = 0;
+  let errors = 0;
+
+  const cleanup = () => {
+    if (destroyed) return;
+    destroyed = true;
+    for (const req of activeReqs) {
+      try {
+        req.destroy();
+      } catch {
+        // Ignore.
+      }
+    }
+    activeReqs.clear();
+    memCache.clear();
+    agent.destroy();
+  };
+
+  const onAbort = () => cleanup();
+  opts?.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const fetchIpv4WithRetry = async (
+    urlStr: string,
+    method: string,
+    reqHeaders: Record<string, string>,
+    bodyBuf: Buffer | null,
+    cacheable: boolean,
+  ): Promise<{
+    readonly status: number;
+    readonly headers: Record<string, string>;
+    readonly body: Buffer;
+    readonly attempts: number;
+  }> => {
+    if (cacheable && method === "GET") {
+      const cached = memCache.get(urlStr);
+      if (cached) return { ...cached, attempts: 0 };
+    }
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (destroyed || opts?.signal?.aborted) throw new CopilotTurnCancelledError();
+      try {
+        const res = await new Promise<{
+          readonly status: number;
+          readonly headers: Record<string, string>;
+          readonly body: Buffer;
+        }>((resolve, reject) => {
+          const u = new URL(urlStr);
+          const headers: Record<string, string> = {};
+          for (const [k, v] of Object.entries(reqHeaders)) {
+            const lk = k.toLowerCase();
+            if (
+              lk === "host" ||
+              lk === "connection" ||
+              lk === "content-length" ||
+              lk.startsWith(":")
+            ) {
+              continue;
+            }
+            headers[k] = v;
+          }
+          headers["accept-encoding"] = "gzip, deflate, br";
+          if (bodyBuf && bodyBuf.byteLength > 0) {
+            headers["content-length"] = String(bodyBuf.byteLength);
+          }
+          const req = NodeHttps.request(
+            {
+              hostname: u.hostname,
+              port: u.port || 443,
+              path: `${u.pathname}${u.search}`,
+              method,
+              agent,
+              timeout: timeoutMs,
+              headers,
+            },
+            (inc) => {
+              const chunks: Buffer[] = [];
+              inc.on("data", (chunk: Buffer) => chunks.push(chunk));
+              inc.on("end", () => {
+                let raw: Buffer = Buffer.concat(chunks);
+                const enc = String(inc.headers["content-encoding"] ?? "").toLowerCase();
+                try {
+                  if (enc === "gzip") raw = NodeZlib.gunzipSync(raw);
+                  else if (enc === "deflate") raw = NodeZlib.inflateSync(raw);
+                  else if (enc === "br") raw = NodeZlib.brotliDecompressSync(raw);
+                } catch {
+                  // Keep raw payload if decompression fails.
+                }
+                const outHeaders: Record<string, string> = {};
+                for (const [hk, hv] of Object.entries(inc.headers)) {
+                  const lhk = hk.toLowerCase();
+                  if (
+                    lhk === "content-encoding" ||
+                    lhk === "content-length" ||
+                    lhk === "transfer-encoding" ||
+                    lhk === "connection" ||
+                    lhk === "set-cookie"
+                  ) {
+                    continue;
+                  }
+                  outHeaders[hk] = Array.isArray(hv) ? hv.join(", ") : String(hv ?? "");
+                }
+                resolve({ status: inc.statusCode ?? 200, headers: outHeaders, body: raw });
+              });
+              inc.on("error", reject);
+            },
+          );
+          activeReqs.add(req);
+          req.on("close", () => activeReqs.delete(req));
+          req.on("timeout", () => req.destroy(new Error("ETIMEDOUT")));
+          req.on("error", reject);
+          if (bodyBuf && bodyBuf.byteLength > 0) req.write(bodyBuf);
+          req.end();
+        });
+        if (cacheable && method === "GET" && res.status === 200 && memCache.size < 600) {
+          memCache.set(urlStr, res);
+        }
+        return { ...res, attempts: attempt };
+      } catch (err) {
+        lastErr = err;
+        if (destroyed || opts?.signal?.aborted) throw new CopilotTurnCancelledError();
+        if (!isTransientNetworkError(err) || attempt === maxAttempts) throw err;
+        await sleep(Math.min(1_000, 150 * attempt), opts?.signal);
+      }
+    }
+    throw lastErr;
+  };
+
+  await context.route("**/*", async (route) => {
+    if (destroyed || opts?.signal?.aborted) {
+      await route.abort("aborted").catch(() => {});
+      return;
+    }
+    const req = route.request();
+    const url = req.url();
+    const method = req.method();
+    const isStatic = (method === "GET" || method === "HEAD") && MICROSOFT_STATIC_CDN_RE.test(url);
+    const isCriticalPost = method === "POST" && MICROSOFT_CRITICAL_POST_RE.test(url);
+    if (!isStatic && !isCriticalPost) {
+      await route.continue().catch(() => {});
+      return;
+    }
+    routed += 1;
+    try {
+      const headers = await req.allHeaders();
+      const body = isCriticalPost ? req.postDataBuffer() : null;
+      const res = await fetchIpv4WithRetry(url, method, headers, body, isStatic);
+      if (res.attempts === 0) cacheHits += 1;
+      else if (res.attempts > 1) retried += 1;
+      if (destroyed) return;
+      await route
+        .fulfill({ status: res.status, headers: res.headers, body: res.body })
+        .catch(() => {});
+    } catch {
+      errors += 1;
+      if (!destroyed) await route.continue().catch(() => {});
+    }
+  });
+
+  return {
+    cleanup: () => {
+      opts?.signal?.removeEventListener("abort", onAbort);
+      cleanup();
+    },
+    stats: () => ({ routed, retried, cacheHits, errors }),
+  };
 }
 
 export function extForAugLoopImageMime(mimeType: string): string {
@@ -1114,15 +1382,82 @@ export class DirectAugLoopEngine {
     let clientMetadata: Record<string, unknown> | undefined;
     let fileUrl: string | undefined;
 
+    let bootstrapContext: BrowserContext | undefined;
+    let bootstrapRoute:
+      | Awaited<ReturnType<typeof attachResilientMicrosoftBootstrapRoute>>
+      | undefined;
+
     try {
       const context = await browser.newContext({
         storageState: this.storageStatePath,
         viewport: { width: 1440, height: 900 },
         userAgent,
       });
+      bootstrapContext = context;
+      bootstrapRoute = await attachResilientMicrosoftBootstrapRoute(context, { signal });
       const page = await context.newPage();
 
+      let pptAspxFailed = false;
+      context.on("response", async (res) => {
+        const u = res.url();
+        if (u.includes("UploadRichContent") && res.status() === 200) {
+          try {
+            const json = (await res.json()) as {
+              partData?: Array<{ partKey?: string; metadata?: { filename?: string } }>;
+            };
+            if (Array.isArray(json.partData) && json.partData.length > 0) {
+              partData = json.partData
+                .filter((p): p is { partKey: string; metadata?: { filename?: string } } =>
+                  Boolean(p.partKey),
+                )
+                .map((p) => ({
+                  key: p.partKey,
+                  ...(p.metadata?.filename ? { name: p.metadata.filename } : {}),
+                }));
+            }
+          } catch {
+            // Ignore.
+          }
+        } else if (u.includes("oauth2/v2.0/token") && res.status() === 200) {
+          try {
+            const json = (await res.json()) as {
+              access_token?: string;
+              expires_in?: number;
+              refresh_token?: string;
+              refresh_token_expires_in?: number;
+              scope?: string;
+            };
+            const post = res.request().postData() ?? "";
+            const cid = new URLSearchParams(post).get("client_id");
+            if (json.refresh_token && cid === PPT_SPA_CLIENT_ID) {
+              refreshToken = json.refresh_token;
+              if (typeof json.refresh_token_expires_in === "number") {
+                refreshTokenExpiresAt = Date.now() + json.refresh_token_expires_in * 1_000;
+              }
+            }
+            if (json.access_token && (json.scope ?? "").toLowerCase().includes("augloop")) {
+              augToken = json.access_token;
+              augTokenExpiresAt =
+                decodeJwtExpiryMs(json.access_token) ??
+                Date.now() + Number(json.expires_in ?? 3600) * 1_000;
+            }
+          } catch {
+            // Ignore.
+          }
+        }
+      });
+
       const attachListeners = (targetPage: typeof page) => {
+        targetPage.on("requestfailed", (req) => {
+          const u = req.url();
+          const errText = req.failure()?.errorText ?? "";
+          if (
+            u.includes("powerpoint.officeapps.live.com/pods/ppt.aspx") &&
+            isPlaywrightTransientNavError(errText)
+          ) {
+            pptAspxFailed = true;
+          }
+        });
         targetPage.on("websocket", (ws) => {
           if (!/augloop\.(office\.com|svc\.cloud\.microsoft)/i.test(ws.url())) return;
           ws.on("framesent", (ev) => {
@@ -1201,62 +1536,20 @@ export class DirectAugLoopEngine {
             }
           });
         });
-
-        targetPage.on("response", async (res) => {
-          const u = res.url();
-          if (u.includes("UploadRichContent") && res.status() === 200) {
-            try {
-              const json = (await res.json()) as {
-                partData?: Array<{ partKey?: string; metadata?: { filename?: string } }>;
-              };
-              if (Array.isArray(json.partData) && json.partData.length > 0) {
-                partData = json.partData
-                  .filter((p): p is { partKey: string; metadata?: { filename?: string } } =>
-                    Boolean(p.partKey),
-                  )
-                  .map((p) => ({
-                    key: p.partKey,
-                    ...(p.metadata?.filename ? { name: p.metadata.filename } : {}),
-                  }));
-              }
-            } catch {
-              // Ignore.
-            }
-          } else if (u.includes("oauth2/v2.0/token") && res.status() === 200) {
-            try {
-              const json = (await res.json()) as {
-                access_token?: string;
-                expires_in?: number;
-                refresh_token?: string;
-                refresh_token_expires_in?: number;
-                scope?: string;
-              };
-              const post = res.request().postData() ?? "";
-              const cid = new URLSearchParams(post).get("client_id");
-              if (json.refresh_token && cid === PPT_SPA_CLIENT_ID) {
-                refreshToken = json.refresh_token;
-                if (typeof json.refresh_token_expires_in === "number") {
-                  refreshTokenExpiresAt = Date.now() + json.refresh_token_expires_in * 1_000;
-                }
-              }
-              if (json.access_token && (json.scope ?? "").toLowerCase().includes("augloop")) {
-                augToken = json.access_token;
-                augTokenExpiresAt =
-                  decodeJwtExpiryMs(json.access_token) ??
-                  Date.now() + Number(json.expires_in ?? 3600) * 1_000;
-              }
-            } catch {
-              // Ignore.
-            }
-          }
-        });
       };
 
       attachListeners(page);
       let activePage = page;
       const deadline = Date.now() + SEED_DEADLINE_MS;
       const deckUrl = this.resolveDeckUrl();
-      await activePage.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 40_000 });
+      await navigatePageWithRetries(activePage, deckUrl, {
+        maxAttempts: 6,
+        timeoutMs: 30_000,
+        deadlineMs: deadline,
+        signal,
+        label: "AugLoop session bootstrap navigation failed",
+        log: this.log,
+      });
 
       // Wait briefly if a silent cookie-based SSO bounce through login.microsoftonline.com is running.
       for (let ssoWait = 0; ssoWait < 25 && isMicrosoftAuthHost(activePage.url()); ssoWait += 1) {
@@ -1309,16 +1602,32 @@ export class DirectAugLoopEngine {
       }
 
       // Wait for WacFrame_PowerPoint_0 and enabled "Chat with Copilot" button.
-      // On networks with intermittent TCP resets, a cold JS bundle from res.cdn.office.net can
-      // fail once and leave the shell stuck at frames=1; reloading inside the same browser context
-      // reuses already-cached bundles and recovers cleanly.
+      // Navigate directly back to `deckUrl` (never `page.reload()`, which gets stuck if PowerPoint
+      // redirected to `/open/onedrive/error/` or `chrome-error://`) whenever a frame load drops.
       let wacFrame: ReturnType<typeof activePage.frames>[number] | undefined;
       let authHostTicks = 0;
-      let missingWacTicks = 0;
+      let notReadyTicks = 0;
       let reloadCount = 0;
-      for (let i = 0; i < 55 && Date.now() < deadline; i += 1) {
+      const renavigateDeck = async (reason: string) => {
+        reloadCount += 1;
+        notReadyTicks = 0;
+        sessionInit = undefined;
+        partData = [];
+        this.log(`[copilot-web:direct] ${reason}; navigating back to deck (${reloadCount}/4)...`);
+        await sleep(500, signal);
+        await navigatePageWithRetries(activePage, deckUrl, {
+          maxAttempts: 4,
+          timeoutMs: 25_000,
+          deadlineMs: deadline,
+          signal,
+          log: this.log,
+        }).catch(() => {});
+        pptAspxFailed = false;
+      };
+      for (let i = 0; i < 85 && Date.now() < deadline; i += 1) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
-        if (isMicrosoftAuthHost(activePage.url())) {
+        const curUrl = activePage.url();
+        if (isMicrosoftAuthHost(curUrl)) {
           authHostTicks += 1;
           if (authHostTicks >= 25) {
             throw new CopilotAuthRequiredError(
@@ -1329,6 +1638,20 @@ export class DirectAugLoopEngine {
           continue;
         }
         authHostTicks = 0;
+        if (
+          (/\/error(?:\/|$|\?)/i.test(curUrl) ||
+            curUrl.startsWith("chrome-error://") ||
+            pptAspxFailed) &&
+          reloadCount < 4 &&
+          Date.now() + 20_000 < deadline
+        ) {
+          const reason = pptAspxFailed
+            ? "PowerPoint editor frame request dropped"
+            : "PowerPoint shell landed on error page";
+          pptAspxFailed = false;
+          await renavigateDeck(reason);
+          continue;
+        }
         wacFrame = activePage
           .frames()
           .find((f) => f.url().includes("powerpoint.officeapps.live.com/pods/ppt.aspx"));
@@ -1342,21 +1665,15 @@ export class DirectAugLoopEngine {
         ) {
           break;
         }
-        if (!wacFrame) {
-          missingWacTicks += 1;
-          if (missingWacTicks >= 12 && reloadCount < 3 && Date.now() + 20_000 < deadline) {
-            reloadCount += 1;
-            missingWacTicks = 0;
-            this.log(
-              `[copilot-web:direct] PowerPoint editor frame not loaded yet; reloading page (${reloadCount}/3)...`,
-            );
-            await activePage
-              .reload({ waitUntil: "domcontentloaded", timeout: 25_000 })
-              .catch(() => {});
-            continue;
-          }
-        } else {
-          missingWacTicks = 0;
+        notReadyTicks += 1;
+        const staleThreshold = wacFrame ? 22 : 12;
+        if (notReadyTicks >= staleThreshold && reloadCount < 4 && Date.now() + 20_000 < deadline) {
+          await renavigateDeck(
+            wacFrame
+              ? "PowerPoint Copilot button did not become ready"
+              : "PowerPoint editor frame not loaded yet",
+          );
+          continue;
         }
         await sleep(1_000, signal);
       }
@@ -1367,20 +1684,33 @@ export class DirectAugLoopEngine {
         );
       }
 
-      // Click "Chat with Copilot" and focus the composer to trigger UploadRichContent & AugLoop init.
+      // Click "Chat with Copilot" only while the Copilot taskpane drawer is still collapsed
+      // (width < 200): PowerPoint pre-warms the iframe at width=0 before sliding open to ~380px,
+      // and clicking the toggle again once open closes the pane before UploadRichContent finishes.
+      let lastDrawerWidth = 0;
       for (
         let attempt = 1;
-        attempt <= 3 &&
+        attempt <= 6 &&
         Date.now() < deadline &&
         (partData.length === 0 || !sessionInit?.sessionKey);
         attempt += 1
       ) {
         if (signal?.aborted) throw new CopilotTurnCancelledError();
-        await wacFrame
-          .locator('button[aria-label="Chat with Copilot"]')
-          .first()
-          .click({ timeout: 5_000 })
-          .catch(() => {});
+        lastDrawerWidth = await wacFrame
+          .evaluate(() => {
+            const ifr = [...document.querySelectorAll("iframe")].find(
+              (f) => (f.src || "").includes("fa000000129") || (f.src || "").includes("taskpane"),
+            );
+            return ifr ? Math.round(ifr.getBoundingClientRect().width) : 0;
+          })
+          .catch(() => 0);
+        if (lastDrawerWidth < 200) {
+          await wacFrame
+            .locator('button[aria-label="Chat with Copilot"]')
+            .first()
+            .click({ timeout: 5_000 })
+            .catch(() => {});
+        }
         for (
           let tick = 0;
           tick < 8 && Date.now() < deadline && (partData.length === 0 || !sessionInit?.sessionKey);
@@ -1391,11 +1721,10 @@ export class DirectAugLoopEngine {
             .frames()
             .find((f) => f.url().includes("fa000000129") || f.url().includes("taskpane.html"));
           if (cop) {
-            await cop
-              .locator('[aria-label="Type your message"]')
-              .first()
-              .click({ timeout: 1_500, force: true })
-              .catch(() => {});
+            const box = cop.locator('[aria-label="Type your message"]').first();
+            if (await box.isVisible().catch(() => false)) {
+              await box.click({ timeout: 1_500, force: true }).catch(() => {});
+            }
           }
         }
       }
@@ -1457,6 +1786,7 @@ export class DirectAugLoopEngine {
         // Non-fatal.
       }
 
+      const routeStats = bootstrapRoute.stats();
       if (
         !sessionInit?.sessionKey ||
         !sessionInit.sliceUrl ||
@@ -1465,7 +1795,7 @@ export class DirectAugLoopEngine {
         partData.length === 0
       ) {
         throw new CopilotTransientError(
-          `AugLoop session bootstrap incomplete (session=${Boolean(sessionInit?.sessionKey)}, parts=${partData.length}).`,
+          `AugLoop session bootstrap incomplete (session=${Boolean(sessionInit?.sessionKey)}, parts=${partData.length}, drawerWidth=${lastDrawerWidth}, cdnRetried=${routeStats.retried}).`,
         );
       }
 
@@ -1498,7 +1828,7 @@ export class DirectAugLoopEngine {
         }
       })();
       this.log(
-        `[copilot-web:direct] Seeded lane ${lane} in ${Date.now() - t0}ms (slice=${sliceHost}, parts=${partData.length}, hasAugToken=${Boolean(augToken)}, hasRefreshToken=${Boolean(refreshToken)}); Chromium closed.`,
+        `[copilot-web:direct] Seeded lane ${lane} in ${Date.now() - t0}ms (slice=${sliceHost}, parts=${partData.length}, hasAugToken=${Boolean(augToken)}, hasRefreshToken=${Boolean(refreshToken)}, cdnRetried=${routeStats.retried}, cacheHits=${routeStats.cacheHits}); Chromium closed.`,
       );
 
       return {
@@ -1510,6 +1840,8 @@ export class DirectAugLoopEngine {
         deckUrl: activePage.url(),
       };
     } finally {
+      bootstrapRoute?.cleanup();
+      await bootstrapContext?.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
       await browser.close().catch(() => {});
     }
   }

@@ -13,6 +13,8 @@ import {
 } from "./browserEngine.ts";
 import {
   DirectAugLoopEngine,
+  isPlaywrightTransientNavError,
+  navigatePageWithRetries,
   readDirectSessionState,
   trimHistory,
   writeDirectSessionState,
@@ -896,18 +898,21 @@ NodeTest.describe("DirectAugLoopEngine", () => {
     },
   );
 
-  NodeTest.it("trimHistory always preserves index 0 (opening tool protocol and goal) when over char/message caps", () => {
-    const opening = { role: "user" as const, content: "OPENING_PROTOCOL_AND_GOAL" };
-    const middle = Array.from({ length: 24 }, (_, i) => ({
-      role: (i % 2 === 0 ? "assistant" : "user") as "user" | "assistant",
-      content: `MIDDLE_${i}_${"x".repeat(4_000)}`,
-    }));
-    const latest = { role: "user" as const, content: "LATEST_STEP" };
-    const trimmed = trimHistory([opening, ...middle, latest]);
-    NodeAssert.equal(trimmed[0]?.content, "OPENING_PROTOCOL_AND_GOAL");
-    NodeAssert.equal(trimmed.at(-1)?.content, "LATEST_STEP");
-    NodeAssert.ok(trimmed.length <= 20);
-  });
+  NodeTest.it(
+    "trimHistory always preserves index 0 (opening tool protocol and goal) when over char/message caps",
+    () => {
+      const opening = { role: "user" as const, content: "OPENING_PROTOCOL_AND_GOAL" };
+      const middle = Array.from({ length: 24 }, (_, i) => ({
+        role: (i % 2 === 0 ? "assistant" : "user") as "user" | "assistant",
+        content: `MIDDLE_${i}_${"x".repeat(4_000)}`,
+      }));
+      const latest = { role: "user" as const, content: "LATEST_STEP" };
+      const trimmed = trimHistory([opening, ...middle, latest]);
+      NodeAssert.equal(trimmed[0]?.content, "OPENING_PROTOCOL_AND_GOAL");
+      NodeAssert.equal(trimmed.at(-1)?.content, "LATEST_STEP");
+      NodeAssert.ok(trimmed.length <= 20);
+    },
+  );
 
   NodeTest.it(
     "recoverLane(lane) clears only that lane's conversation and never tears down a healthy shared WS",
@@ -945,8 +950,9 @@ NodeTest.describe("DirectAugLoopEngine", () => {
               } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
                 s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
               } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
-                const body = (frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>)[0]!
-                  .items[0]!.body;
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
                 s.pushServerJson({
                   annotationType:
                     "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
@@ -989,6 +995,64 @@ NodeTest.describe("DirectAugLoopEngine", () => {
       } finally {
         NodeFS.rmSync(tmpDir, { recursive: true, force: true });
       }
+    },
+  );
+
+  NodeTest.it(
+    "navigatePageWithRetries recovers from transient net::ERR_CONNECTION_RESET and wraps exhausted retries as CopilotTransientError",
+    async () => {
+      NodeAssert.equal(
+        isPlaywrightTransientNavError(
+          new Error("page.goto: net::ERR_CONNECTION_RESET at https://powerpoint.cloud.microsoft/"),
+        ),
+        true,
+      );
+      NodeAssert.equal(isPlaywrightTransientNavError(new Error("Invalid URL")), false);
+
+      let attempts = 0;
+      const fakePageOk = {
+        goto: async () => {
+          attempts += 1;
+          if (attempts < 3) {
+            throw new Error(
+              "page.goto: net::ERR_CONNECTION_RESET at https://powerpoint.cloud.microsoft/open/onedrive\nCall log:\n  - navigating",
+            );
+          }
+          return null;
+        },
+      };
+      await navigatePageWithRetries(
+        fakePageOk,
+        "https://powerpoint.cloud.microsoft/open/onedrive",
+        {
+          maxAttempts: 4,
+          baseBackoffMs: 0,
+        },
+      );
+      NodeAssert.equal(attempts, 3, "should succeed after retrying transient connection resets");
+
+      let exhaustedAttempts = 0;
+      const fakePageFail = {
+        goto: async () => {
+          exhaustedAttempts += 1;
+          throw new Error(
+            "page.goto: net::ERR_CONNECTION_RESET at https://powerpoint.cloud.microsoft/open/onedrive\nCall log:\n  - navigating",
+          );
+        },
+      };
+      await NodeAssert.rejects(
+        navigatePageWithRetries(fakePageFail, "https://powerpoint.cloud.microsoft/open/onedrive", {
+          maxAttempts: 3,
+          baseBackoffMs: 0,
+          label: "AugLoop session bootstrap navigation failed",
+        }),
+        (err: unknown) =>
+          err instanceof CopilotTransientError &&
+          /AugLoop session bootstrap navigation failed: page\.goto: net::ERR_CONNECTION_RESET/.test(
+            err.message,
+          ),
+      );
+      NodeAssert.equal(exhaustedAttempts, 3);
     },
   );
 });

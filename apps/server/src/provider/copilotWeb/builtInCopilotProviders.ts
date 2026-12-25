@@ -15,12 +15,17 @@ import * as Effect from "effect/Effect";
 
 import * as Settings from "../../serverSettings.ts";
 import { expandHome } from "../chatgptWeb/browserEngine.ts";
-import { buildCopilotClaudeCustomModels, buildCopilotCodexModelCatalog } from "./apiBridge.ts";
+import {
+  buildCopilotClaudeCustomModels,
+  buildCopilotCodexModelCatalog,
+  buildWordClaudeCustomModels,
+  buildWordCodexModelCatalog,
+} from "./apiBridge.ts";
 
 /**
  * Hydrates `customModels` (Opus 5.5 + Sonnet 5.5 with all verified effort options) for any
- * additional `Copilot · Claude` account instance that points at `claude-copilot-web` without
- * explicit customModels of its own. Leaves all other instances unchanged.
+ * additional `Copilot · Claude` or `Word Copilot · Claude` account instance that points at
+ * `claude-copilot-web` or `claude-word-copilot-web` without explicit customModels of its own.
  */
 export function hydrateCopilotClaudeInstanceConfig(
   instance: ProviderInstanceConfig,
@@ -28,7 +33,9 @@ export function hydrateCopilotClaudeInstanceConfig(
   if (instance.driver !== "claudeAgent") return instance;
   const cfg = (instance.config ?? {}) as Record<string, unknown>;
   const binaryPath = typeof cfg.binaryPath === "string" ? cfg.binaryPath.trim() : "";
-  if (!/(?:^|[\\/])claude-copilot-web$/.test(binaryPath)) return instance;
+  const isWord = /(?:^|[\\/])claude-word-copilot-web$/.test(binaryPath);
+  const isPpt = /(?:^|[\\/])claude-copilot-web$/.test(binaryPath);
+  if (!isWord && !isPpt) return instance;
   if (Array.isArray(cfg.customModels) && cfg.customModels.length > 0) return instance;
   const envList = Array.isArray(instance.environment) ? instance.environment : [];
   const homeEnv = envList.find(
@@ -48,17 +55,23 @@ export function hydrateCopilotClaudeInstanceConfig(
     ...instance,
     config: {
       ...cfg,
-      customModels: buildCopilotClaudeCustomModels(profileDir),
+      customModels: isWord
+        ? buildWordClaudeCustomModels()
+        : buildCopilotClaudeCustomModels(profileDir),
     },
   };
 }
 
 export const COPILOT_CLAUDE_INSTANCE_ID = ProviderInstanceId.make("copilot_web_claude");
 export const COPILOT_GPT_INSTANCE_ID = ProviderInstanceId.make("copilot_web_codex");
+export const COPILOT_WORD_CLAUDE_INSTANCE_ID = ProviderInstanceId.make("copilot_web_word_claude");
+export const COPILOT_WORD_GPT_INSTANCE_ID = ProviderInstanceId.make("copilot_web_word_codex");
 const LEGACY_M365_INSTANCE_ID = ProviderInstanceId.make("m365_copilot_codex");
 
 export const COPILOT_CLAUDE_DISPLAY_NAME = "Copilot · Claude";
 export const COPILOT_GPT_DISPLAY_NAME = "Copilot · GPT";
+export const COPILOT_WORD_CLAUDE_DISPLAY_NAME = "Word Copilot · Claude";
+export const COPILOT_WORD_GPT_DISPLAY_NAME = "Word Copilot · GPT";
 
 const WRAPPER_MARKER = "Managed by T3 Code Copilot Web";
 const MIGRATION_MARKER_NAME = ".providers-v2-migrated";
@@ -398,6 +411,168 @@ exec "$CLAUDE_BIN" "$@"
 `;
 }
 
+export function renderCodexWordCopilotWrapper(selfInvocation: SelfInvocation): string {
+  const selfCmd = shellQuote(selfInvocation.command);
+  const selfEntry = selfInvocation.entrypoint ? shellQuote(selfInvocation.entrypoint) : "";
+  return `#!/usr/bin/env bash
+# ${WRAPPER_MARKER}: Codex CLI backed by Microsoft Word Copilot GPT models.
+# Zero Codex quota used. Shares the local Copilot Web bridge on its isolated /word/v1 route.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CODEX_WRAPPER="$SCRIPT_DIR/codex-copilot-web"
+STATE_DIR="\${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="\${COPILOT_WEB_BRIDGE_PORT:-18791}"
+CATALOG="$STATE_DIR/word-codex-models.json"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+
+SELF_CMD=${selfCmd}
+SELF_ENTRY=${selfEntry || "''"}
+T3_CLI_SHIM="\${T3CODE_CLI_PATH:-$HOME/.t3/bin/t3}"
+FORK_BRIDGE="\${T3CODE_FORK_DIR:-$HOME/t3code-fork}/apps/server/src/provider/copilotWeb/bridgeMain.ts"
+
+find_node() {
+  if [ -n "\${COPILOT_WEB_NODE:-}" ]; then echo "$COPILOT_WEB_NODE"; return; fi
+  local candidate
+  for candidate in "$(command -v node 2>/dev/null || true)" "$HOME/.local/bin/node" $(ls -d "$HOME"/.local/opt/node-v*/bin/node 2>/dev/null | sort -V -r); do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      if "$candidate" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>=24||(a===23&&b>=6)||(a===22&&b>=18)?0:1)' 2>/dev/null; then
+        echo "$candidate"; return
+      fi
+    fi
+  done
+  return 1
+}
+
+run_bridge_cli() {
+  if [ -x "$SELF_CMD" ]; then
+    if [ -n "$SELF_ENTRY" ]; then
+      if [ -f "$SELF_ENTRY" ] || [[ "$SELF_ENTRY" == *".asar/"* ]]; then
+        ELECTRON_RUN_AS_NODE=1 "$SELF_CMD" "$SELF_ENTRY" __copilot-web-bridge "$@"
+        return $?
+      fi
+    else
+      ELECTRON_RUN_AS_NODE=1 "$SELF_CMD" __copilot-web-bridge "$@"
+      return $?
+    fi
+  fi
+  if [ -x "$T3_CLI_SHIM" ]; then
+    "$T3_CLI_SHIM" __copilot-web-bridge "$@"
+    return $?
+  fi
+  if [ -f "$FORK_BRIDGE" ]; then
+    local node_bin
+    node_bin="$(find_node)" || { echo "codex-word-copilot-web: Node.js 22.18+ required." >&2; exit 1; }
+    "$node_bin" "$FORK_BRIDGE" "$@"
+    return $?
+  fi
+  echo "codex-word-copilot-web: T3 Code Copilot bridge runtime not found. Open T3 Code once to refresh." >&2
+  exit 1
+}
+
+find_codex() {
+  if [ -n "\${COPILOT_WEB_CODEX:-}" ]; then echo "$COPILOT_WEB_CODEX"; return; fi
+  local managed
+  managed="$(ls -d "$HOME"/.t3/tools/codex/*/bin/codex 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$managed" ] && [ -x "$managed" ]; then echo "$managed"; return; fi
+  if command -v codex >/dev/null 2>&1; then command -v codex; return; fi
+  echo "codex-word-copilot-web: no Codex CLI found (set COPILOT_WEB_CODEX)." >&2
+  exit 1
+}
+
+case "\${1:-}" in
+  --signin|--signin-fresh|--logout|--status|--bridge-start|--bridge-status|--bridge-stop)
+    exec "$CODEX_WRAPPER" "$@"
+    ;;
+esac
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+if [ ! -s "$CATALOG" ]; then
+  run_bridge_cli word-catalog > "$CATALOG.tmp" && mv "$CATALOG.tmp" "$CATALOG"
+fi
+
+case "\${1:-}" in
+  --version|-V|--help|-h|help|login|logout|completion) ;;
+  *) "$CODEX_WRAPPER" --bridge-start >/dev/null ;;
+esac
+
+COPILOT_WEB_BRIDGE_TOKEN="$(cat "$TOKEN_FILE")"
+export COPILOT_WEB_BRIDGE_TOKEN
+
+CODEX_BIN="$(find_codex)"
+exec "$CODEX_BIN" \\
+  -c 'model_provider="word_copilot_gpt"' \\
+  -c "model_providers.word_copilot_gpt={name=\\"Word Copilot GPT\\",base_url=\\"http://127.0.0.1:$PORT/word/v1\\",wire_api=\\"responses\\",requires_openai_auth=false,env_key=\\"COPILOT_WEB_BRIDGE_TOKEN\\",stream_idle_timeout_ms=3600000,request_max_retries=1,stream_max_retries=1}" \\
+  -c "model_catalog_json=\\"$CATALOG\\"" \\
+  -c 'model="word-gpt-6.2-sol"' \\
+  "$@"
+`;
+}
+
+export function renderClaudeWordCopilotWrapper(): string {
+  return `#!/usr/bin/env bash
+# ${WRAPPER_MARKER}: Claude Code CLI backed by Microsoft Word Copilot Claude models.
+# Completely separate from subscription Claude Code and isolated on /word/v1.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CODEX_WRAPPER="$SCRIPT_DIR/codex-copilot-web"
+STATE_DIR="\${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="\${COPILOT_WEB_BRIDGE_PORT:-18791}"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+
+case "\${1:-}" in
+  --signin|--signin-fresh|--logout|--status|--bridge-start|--bridge-status|--bridge-stop)
+    exec "$CODEX_WRAPPER" "$@"
+    ;;
+esac
+
+case "\${1:-}" in
+  --version|-v|--help|-h) ;;
+  *) "$CODEX_WRAPPER" --bridge-start >/dev/null ;;
+esac
+
+CLAUDE_BIN="\${COPILOT_WEB_CLAUDE:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}"
+if [ ! -x "$CLAUDE_BIN" ]; then
+  echo "claude-word-copilot-web: Claude Code CLI not found (set COPILOT_WEB_CLAUDE)." >&2
+  exit 1
+fi
+
+TOKEN="$(cat "$TOKEN_FILE")"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT/word"
+export ANTHROPIC_AUTH_TOKEN="$TOKEN"
+export ANTHROPIC_API_KEY="$TOKEN"
+export ANTHROPIC_MODEL="\${WORD_COPILOT_CLAUDE_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="\${WORD_COPILOT_OPUS_MODEL:-claude-opus-5.5}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="\${WORD_COPILOT_SONNET_MODEL:-claude-sonnet-5.5}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="\${WORD_COPILOT_HAIKU_MODEL:-claude-sonnet-5.5}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+export MAX_MCP_OUTPUT_TOKENS="\${MAX_MCP_OUTPUT_TOKENS:-25000}"
+export BASH_MAX_OUTPUT_LENGTH="\${BASH_MAX_OUTPUT_LENGTH:-30000}"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
+export API_TIMEOUT_MS="\${API_TIMEOUT_MS:-900000}"
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS="\${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-900000}"
+export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="\${CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS:-900000}"
+export CLAUDE_CODE_MAX_RETRIES="\${CLAUDE_CODE_MAX_RETRIES:-2}"
+
+CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
+if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
+  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
+    [ -f "$skill" ] || continue
+    dir="$(dirname "$skill")"
+    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+    if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+    fi
+  done
+fi
+
+exec "$CLAUDE_BIN" "$@"
+`;
+}
+
 function writeManagedWrapper(targetPath: string, content: string): void {
   const dir = NodePath.dirname(targetPath);
   NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -460,11 +635,23 @@ export const seedBuiltInCopilotProviders = Effect.fn(
     renderCodexCopilotWrapper(selfInvocation),
   );
   writeManagedWrapper(NodePath.join(binDir, "claude-copilot-web"), renderClaudeCopilotWrapper());
+  writeManagedWrapper(
+    NodePath.join(binDir, "codex-word-copilot-web"),
+    renderCodexWordCopilotWrapper(selfInvocation),
+  );
+  writeManagedWrapper(
+    NodePath.join(binDir, "claude-word-copilot-web"),
+    renderClaudeWordCopilotWrapper(),
+  );
 
-  // Keep the GPT-only Codex catalog synced in-process on every startup.
+  // Keep the GPT-only Codex catalogs synced in-process on every startup.
   writeCatalogAtomically(
     NodePath.join(stateDir, "codex-models.json"),
     buildCopilotCodexModelCatalog(profileDir),
+  );
+  writeCatalogAtomically(
+    NodePath.join(stateDir, "word-codex-models.json"),
+    buildWordCodexModelCatalog(),
   );
 
   const serverSettings = yield* Settings.ServerSettingsService;
@@ -523,6 +710,54 @@ export const seedBuiltInCopilotProviders = Effect.fn(
       operation: "upsert",
       instanceId: COPILOT_GPT_INSTANCE_ID,
       instance: nextGptInstance,
+    });
+  }
+
+  const wordClaudeCustomModels = buildWordClaudeCustomModels();
+  const existingWordClaude = current.providerInstances[COPILOT_WORD_CLAUDE_INSTANCE_ID];
+  const existingWordClaudeConfig = (existingWordClaude?.config ?? {}) as Record<string, unknown>;
+  const nextWordClaudeInstance: ProviderInstanceConfig = {
+    ...existingWordClaude,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    displayName: existingWordClaude?.displayName || COPILOT_WORD_CLAUDE_DISPLAY_NAME,
+    accentColor: existingWordClaude?.accentColor ?? "#2B579A",
+    enabled: existingWordClaude?.enabled ?? true,
+    usageAccess: existingWordClaude?.usageAccess ?? "allowed",
+    config: {
+      ...existingWordClaudeConfig,
+      binaryPath: "~/.t3/copilot-web/bin/claude-word-copilot-web",
+      homePath: "~/.t3/copilot-web/word-claude-home",
+      customModels: wordClaudeCustomModels,
+    },
+  };
+  if (!NodeUtil.isDeepStrictEqual(existingWordClaude, nextWordClaudeInstance)) {
+    yield* serverSettings.updateProviderInstance({
+      operation: "upsert",
+      instanceId: COPILOT_WORD_CLAUDE_INSTANCE_ID,
+      instance: nextWordClaudeInstance,
+    });
+  }
+
+  const existingWordGpt = current.providerInstances[COPILOT_WORD_GPT_INSTANCE_ID];
+  const existingWordGptConfig = (existingWordGpt?.config ?? {}) as Record<string, unknown>;
+  const nextWordGptInstance: ProviderInstanceConfig = {
+    ...existingWordGpt,
+    driver: ProviderDriverKind.make("codex"),
+    displayName: existingWordGpt?.displayName || COPILOT_WORD_GPT_DISPLAY_NAME,
+    accentColor: existingWordGpt?.accentColor ?? "#185ABD",
+    enabled: existingWordGpt?.enabled ?? true,
+    usageAccess: existingWordGpt?.usageAccess ?? "allowed",
+    config: {
+      ...existingWordGptConfig,
+      setupMode: "existing",
+      binaryPath: "~/.t3/copilot-web/bin/codex-word-copilot-web",
+    },
+  };
+  if (!NodeUtil.isDeepStrictEqual(existingWordGpt, nextWordGptInstance)) {
+    yield* serverSettings.updateProviderInstance({
+      operation: "upsert",
+      instanceId: COPILOT_WORD_GPT_INSTANCE_ID,
+      instance: nextWordGptInstance,
     });
   }
 

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# codex-word-copilot-web — the real Codex CLI, backed by Microsoft Word Copilot GPT models.
+#
+# Reuses the shared local Copilot Web bridge (port 18791) on its isolated /word/v1 route
+# (GPT-6.2 Sol, GPT-6.1 Sol). Zero Codex quota used; zero Chromium at runtime.
+#
+#   codex-word-copilot-web [codex args...]
+#   codex-word-copilot-web --signin
+#   codex-word-copilot-web --bridge-status
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CODEX_WRAPPER="$SCRIPT_DIR/codex-copilot-web"
+FORK_DIR="${T3CODE_FORK_DIR:-$HOME/t3code-fork}"
+STATE_DIR="${COPILOT_WEB_HOME:-$HOME/.t3/copilot-web}"
+PORT="${COPILOT_WEB_BRIDGE_PORT:-18791}"
+BRIDGE="$FORK_DIR/apps/server/src/provider/copilotWeb/bridgeMain.ts"
+CATALOG="$STATE_DIR/word-codex-models.json"
+TOKEN_FILE="$STATE_DIR/bridge-token"
+
+find_node() {
+  if [ -n "${COPILOT_WEB_NODE:-}" ]; then echo "$COPILOT_WEB_NODE"; return; fi
+  local candidate
+  for candidate in "$(command -v node 2>/dev/null || true)" "$HOME/.local/bin/node" $(ls -d "$HOME"/.local/opt/node-v*/bin/node 2>/dev/null | sort -V -r); do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      if "$candidate" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>=24||(a===23&&b>=6)||(a===22&&b>=18)?0:1)' 2>/dev/null; then
+        echo "$candidate"; return
+      fi
+    fi
+  done
+  echo "codex-word-copilot-web: Node.js 22.18+ is required to run the bridge." >&2
+  exit 1
+}
+
+find_codex() {
+  if [ -n "${COPILOT_WEB_CODEX:-}" ]; then echo "$COPILOT_WEB_CODEX"; return; fi
+  local managed
+  managed="$(ls -d "$HOME"/.t3/tools/codex/*/bin/codex 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$managed" ] && [ -x "$managed" ]; then echo "$managed"; return; fi
+  if command -v codex >/dev/null 2>&1; then command -v codex; return; fi
+  echo "codex-word-copilot-web: no Codex CLI found (set COPILOT_WEB_CODEX)." >&2
+  exit 1
+}
+
+case "${1:-}" in
+  --signin|--signin-fresh|--logout|--status|--bridge-start|--bridge-status|--bridge-stop)
+    exec "$CODEX_WRAPPER" "$@"
+    ;;
+esac
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+if [ ! -s "$CATALOG" ] || { [ -f "$BRIDGE" ] && { [ "$BRIDGE" -nt "$CATALOG" ] || [ "$(dirname "$BRIDGE")/apiBridge.ts" -nt "$CATALOG" ] || [ "$(dirname "$BRIDGE")/wordModelCatalog.ts" -nt "$CATALOG" ]; }; }; then
+  "$(find_node)" "$BRIDGE" word-catalog > "$CATALOG.tmp" && mv "$CATALOG.tmp" "$CATALOG"
+fi
+
+case "${1:-}" in
+  --version|-V|--help|-h|help|login|logout|completion) ;;
+  *) "$CODEX_WRAPPER" --bridge-start >/dev/null ;;
+esac
+
+COPILOT_WEB_BRIDGE_TOKEN="$(cat "$TOKEN_FILE")"
+export COPILOT_WEB_BRIDGE_TOKEN
+
+CODEX_BIN="$(find_codex)"
+exec "$CODEX_BIN" \
+  -c 'model_provider="word_copilot_gpt"' \
+  -c "model_providers.word_copilot_gpt={name=\"Word Copilot GPT\",base_url=\"http://127.0.0.1:$PORT/word/v1\",wire_api=\"responses\",requires_openai_auth=false,env_key=\"COPILOT_WEB_BRIDGE_TOKEN\",stream_idle_timeout_ms=3600000,request_max_retries=1,stream_max_retries=1}" \
+  -c "model_catalog_json=\"$CATALOG\"" \
+  -c 'model="word-gpt-6.2-sol"' \
+  "$@"

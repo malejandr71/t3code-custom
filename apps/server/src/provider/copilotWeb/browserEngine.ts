@@ -7,8 +7,13 @@ import * as NodePath from "node:path";
 import type { BrowserContext, Frame, Page, WebSocket as PwWebSocket } from "playwright-core";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
-import { clearDirectSessionState, DirectAugLoopEngine } from "./directAugLoopEngine.ts";
+import {
+  clearDirectSessionState,
+  DirectAugLoopEngine,
+  navigatePageWithRetries,
+} from "./directAugLoopEngine.ts";
 import { clearDirectM365State, DirectM365ChatEngine } from "./directM365ChatEngine.ts";
+import { DirectWordAugLoopEngine } from "./directWordAugLoopEngine.ts";
 import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
@@ -346,6 +351,7 @@ export class CopilotWebBrowserEngine {
   private readonly m365Session: M365CopilotChatSession;
   private readonly directEngine: DirectAugLoopEngine | undefined;
   private readonly directM365Engine: DirectM365ChatEngine | undefined;
+  private readonly directWordEngine: DirectWordAugLoopEngine | undefined;
 
   constructor(options: CopilotWebEngineOptions) {
     this.options = {
@@ -369,6 +375,9 @@ export class CopilotWebBrowserEngine {
     const directM365Disabled =
       directDisabled ||
       ["0", "false"].includes((process.env.M365_COPILOT_DIRECT_API ?? "").trim().toLowerCase());
+    const directWordDisabled =
+      directDisabled ||
+      ["0", "false"].includes((process.env.WORD_COPILOT_DIRECT_API ?? "").trim().toLowerCase());
     const directMaxLanes = Math.max(
       1,
       options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_DIRECT_MAX_LANES", 4),
@@ -391,6 +400,14 @@ export class CopilotWebBrowserEngine {
           maxLanes: envPositiveInt("M365_COPILOT_MAX_LANES", 4),
           log: this.log,
         });
+    this.directWordEngine = directWordDisabled
+      ? undefined
+      : new DirectWordAugLoopEngine({
+          profileDir: this.options.profileDir,
+          maxLanes: envPositiveInt("WORD_COPILOT_MAX_LANES", 4),
+          ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
+          log: this.log,
+        });
     const tabIdleMs =
       options.tabIdleCloseMs ??
       envPositiveInt("COPILOT_WEB_TAB_IDLE_MS", DEFAULT_TAB_IDLE_CLOSE_MS);
@@ -405,6 +422,7 @@ export class CopilotWebBrowserEngine {
   /** How many turns of this backend can run at once. */
   maxLanes(backend: CopilotWebBackend): number {
     if (backend === "m365-chat") return this.directM365Engine?.maxLanes() ?? 1;
+    if (backend === "word") return this.directWordEngine?.maxLanes() ?? 1;
     return this.directEngine?.maxLanes() ?? this.maxPptTabs;
   }
 
@@ -417,6 +435,9 @@ export class CopilotWebBrowserEngine {
     if (backend === "m365-chat") {
       const directEpoch = this.directM365Engine?.laneEpoch(lane) ?? 0;
       return directEpoch * 100_000 + this.m365Session.generation;
+    }
+    if (backend === "word") {
+      return this.directWordEngine?.laneEpoch(lane) ?? 0;
     }
     const directEpoch = this.directEngine?.laneEpoch(lane) ?? 0;
     return directEpoch * 100_000 + this.slot(lane).epoch;
@@ -490,6 +511,7 @@ export class CopilotWebBrowserEngine {
     }
     await this.directEngine?.close().catch(() => {});
     await this.directM365Engine?.close().catch(() => {});
+    await this.directWordEngine?.close().catch(() => {});
   }
 
   /**
@@ -498,6 +520,13 @@ export class CopilotWebBrowserEngine {
    * other tabs for other threads are left alone.
    */
   async recoverPage(backend?: CopilotWebBackend, lane?: number): Promise<void> {
+    if (backend === "word") {
+      await this.directWordEngine?.recoverLane(lane).catch(() => {});
+      return;
+    }
+    if (backend === undefined) {
+      await this.directWordEngine?.recoverLane(lane).catch(() => {});
+    }
     if (backend !== "powerpoint") {
       await this.directM365Engine?.recoverLane(lane).catch(() => {});
       await this.m365Session.recoverPage().catch(() => {});
@@ -526,6 +555,10 @@ export class CopilotWebBrowserEngine {
    * keep going.
    */
   async resetBackend(backend: CopilotWebBackend, lane?: number): Promise<void> {
+    if (backend === "word") {
+      await this.directWordEngine?.resetLane(lane).catch(() => {});
+      return;
+    }
     if (backend === "m365-chat") {
       await this.directM365Engine?.resetLane(lane).catch(() => {});
       await this.m365Session.closePage().catch(() => {});
@@ -804,7 +837,13 @@ export class CopilotWebBrowserEngine {
     const deckUrl = this.resolveDeckUrl();
     const currentUrl = page.url();
     if (!currentUrl.startsWith(POWERPOINT_ORIGIN)) {
-      await page.goto(deckUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
+      await navigatePageWithRetries(page, deckUrl, {
+        maxAttempts: 5,
+        timeoutMs: 30_000,
+        signal,
+        label: "PowerPoint page navigation failed",
+        log: this.log,
+      });
     }
 
     if (isMicrosoftAuthHost(page.url())) {
@@ -1367,6 +1406,14 @@ export class CopilotWebBrowserEngine {
   }
 
   async sendTurn(turn: CopilotSendTurnOptions): Promise<CopilotSendTurnResult> {
+    if (turn.model.backend === "word") {
+      if (!this.directWordEngine) {
+        throw new CopilotTransientError(
+          "Direct Word Copilot API is disabled (WORD_COPILOT_DIRECT_API=0 or COPILOT_WEB_DIRECT_API=0).",
+        );
+      }
+      return await this.directWordEngine.sendTurn(turn);
+    }
     const isM365 = turn.model.backend === "m365-chat";
     // Prefer the direct zero-Chromium SignalR + OAuth2 + UploadFile engine for M365 Copilot Chat.
     if (isM365 && this.directM365Engine) {

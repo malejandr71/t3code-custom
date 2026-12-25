@@ -7,8 +7,10 @@ import { expandHome } from "../chatgptWeb/browserEngine.ts";
 import {
   buildCopilotCodexModelCatalog,
   buildM365CodexModelCatalog,
+  buildWordCodexModelCatalog,
   startCopilotApiBridge,
 } from "./apiBridge.ts";
+import { WORD_COPILOT_MODELS } from "./wordModelCatalog.ts";
 import {
   CopilotWebBrowserEngine,
   DEFAULT_COPILOT_PROFILE_DIR,
@@ -50,6 +52,11 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
     return;
   }
 
+  if (command === "word-catalog") {
+    process.stdout.write(`${JSON.stringify(buildWordCodexModelCatalog(), null, 2)}\n`);
+    return;
+  }
+
   if (command === "status") {
     const state = readCopilotSessionState(profileDir);
     const direct = readDirectSessionState(profileDir);
@@ -84,6 +91,11 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
               : null,
           },
           models: catalog.map((m) => ({ id: m.id, slug: m.slug, displayName: m.displayName })),
+          wordModels: WORD_COPILOT_MODELS.map((m) => ({
+            id: m.id,
+            slug: m.slug,
+            displayName: m.displayName,
+          })),
         },
         null,
         2,

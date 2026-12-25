@@ -1,0 +1,364 @@
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date, t3code/no-wall-clock-in-tests -- Unit tests for directWordAugLoopEngine.ts using a mock WebSocket transport.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { describe, expect, it } from "vite-plus/test";
+
+import type { DirectAugLoopSocketLike } from "./directAugLoopEngine.ts";
+import { DirectWordAugLoopEngine, mapWordSelectedModel } from "./directWordAugLoopEngine.ts";
+import { WORD_COPILOT_MODELS, resolveWordCopilotModel } from "./wordModelCatalog.ts";
+
+class MockWordSocket implements DirectAugLoopSocketLike {
+  readyState = 0;
+  readonly sent: Array<Record<string, unknown>> = [];
+  private readonly listeners = new Map<
+    string,
+    Array<(ev: { data?: unknown; code?: number }) => void>
+  >();
+
+  private readonly onFrame: (frame: Record<string, unknown>, socket: MockWordSocket) => void;
+
+  constructor(onFrame: (frame: Record<string, unknown>, socket: MockWordSocket) => void) {
+    this.onFrame = onFrame;
+    setTimeout(() => {
+      this.readyState = 1;
+      this.emit("open", {});
+    }, 5);
+  }
+
+  addEventListener(
+    type: "open" | "message" | "error" | "close",
+    listener: (ev: { data?: unknown; error?: unknown; message?: string; code?: number }) => void,
+    options?: { once?: boolean },
+  ): void {
+    const wrapped = (ev: { data?: unknown; code?: number }) => {
+      if (options?.once) {
+        const list = this.listeners.get(type);
+        if (list)
+          this.listeners.set(
+            type,
+            list.filter((fn) => fn !== wrapped),
+          );
+      }
+      listener(ev);
+    };
+    const list = this.listeners.get(type) ?? [];
+    list.push(wrapped);
+    this.listeners.set(type, list);
+  }
+
+  send(data: string): void {
+    if (data === "~") return;
+    const parsed = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(parsed);
+    this.onFrame(parsed, this);
+  }
+
+  serverSend(frame: Record<string, unknown>): void {
+    this.emit("message", { data: JSON.stringify(frame) });
+  }
+
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.emit("close", { code: 1000 });
+  }
+
+  private emit(type: string, ev: { data?: unknown; code?: number }): void {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn(ev);
+    }
+  }
+}
+
+function makeTempProfile(refreshToken = "mock-rt"): string {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-word-direct-"));
+  NodeFS.writeFileSync(
+    NodePath.join(dir, "direct-session.json"),
+    JSON.stringify({
+      version: 1,
+      refreshToken,
+      lanes: {},
+      updatedAt: new Date().toISOString(),
+    }),
+  );
+  return dir;
+}
+
+function makeStandardMockSocket(
+  onSignal: (
+    body: {
+      requestId: string;
+      conversationId: string;
+      clientConversationId: string;
+      content: {
+        query: string;
+        messageAnnotations: Array<{
+          messageAnnotationType: string;
+          url?: string;
+          messageAnnotationMetadata?: Record<string, unknown>;
+        }>;
+      };
+    },
+    socket: MockWordSocket,
+  ) => void,
+): { createWebSocket: () => MockWordSocket; sockets: MockWordSocket[] } {
+  const sockets: MockWordSocket[] = [];
+  return {
+    sockets,
+    createWebSocket: () => {
+      const sock = new MockWordSocket((frame, s) => {
+        const h = (frame.H_ as { T_?: string } | undefined)?.T_;
+        if (h === "AugLoop_Session_Protocol_SessionInitMessage") {
+          setTimeout(
+            () =>
+              s.serverSend({
+                H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                sessionKey: "word-sess",
+                sliceUrl: "wss://mock-word.augloop/",
+              }),
+            2,
+          );
+          return;
+        }
+        if (h === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+          setTimeout(
+            () => s.serverSend({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } }),
+            2,
+          );
+          return;
+        }
+        if (h === "AugLoop_Session_Protocol_SyncMessage") {
+          const ops = frame.ops as Array<{ items?: Array<{ body?: Record<string, unknown> }> }>;
+          const body = ops?.[0]?.items?.[0]?.body as Parameters<typeof onSignal>[0] | undefined;
+          if (body?.requestId) onSignal(body, s);
+        }
+      });
+      sockets.push(sock);
+      return sock;
+    },
+  };
+}
+
+describe("wordModelCatalog", () => {
+  it("maps all 5 Word models to verified AugLoop selectedModel IDs", () => {
+    expect(WORD_COPILOT_MODELS.map((m) => [m.id, mapWordSelectedModel(m)])).toEqual([
+      ["claude-opus-5.5", "Opus55"],
+      ["claude-sonnet-5.5", "anthropic-claude-sonnet-5-5"],
+      ["word-gpt-6.2-sol", "Gpt5Slot12"],
+      ["word-gpt-6.1-sol", "GPT6-sol"],
+      ["word-auto", "Auto"],
+    ]);
+    expect(resolveWordCopilotModel("sonnet").id).toBe("claude-sonnet-5.5");
+    expect(resolveWordCopilotModel("gpt-6.1").id).toBe("word-gpt-6.1-sol");
+    expect(resolveWordCopilotModel("word/auto").id).toBe("word-auto");
+  });
+});
+
+describe("DirectWordAugLoopEngine", () => {
+  it("streams deltas, preserves multi-turn conversationId, and auto-responds to host function calls", async () => {
+    const profileDir = makeTempProfile();
+    const seenSignals: Array<{
+      conversationId: string;
+      selectedModel: unknown;
+      effort: unknown;
+      interactionMode: unknown;
+    }> = [];
+    const mock = makeStandardMockSocket((body, s) => {
+      const appCtx = body.content.messageAnnotations.find(
+        (a) => a.messageAnnotationType === "AppContext",
+      )?.messageAnnotationMetadata;
+      seenSignals.push({
+        conversationId: body.conversationId,
+        selectedModel: appCtx?.selectedModel,
+        effort: appCtx?.reasoningEffort,
+        interactionMode: appCtx?.interactionMode,
+      });
+
+      // Simulate Word asking for active document HTML first.
+      s.serverSend({
+        annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+        ops: [
+          {
+            items: [{ body: { workflowExecutionCorrelation: { id: "corr-1" } } }],
+          },
+        ],
+      });
+
+      const isSecond = body.conversationId === "srv-conv-1";
+      setTimeout(() => {
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-1",
+                    content: {
+                      messageType: "Chat",
+                      status: "working",
+                      text: isSecond ? "Recall" : "Hel",
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-1",
+                    agentTelemetry: { agentModelTypeUsed: "Opus55" },
+                    content: {
+                      messageType: "Chat",
+                      status: "completed",
+                      text: isSecond ? "Recalled WORD-42" : "Hello World",
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }, 5);
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const deltas: string[] = [];
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      const r1 = await engine.sendTurn({
+        prompt: "Say hello",
+        model: opus,
+        effort: "xhigh",
+        newConversation: true,
+        onDelta: (d) => deltas.push(d),
+      });
+      expect(r1.text).toBe("Hello World");
+      expect(r1.modelUsed).toBe("Opus55");
+      expect(deltas.join("")).toBe("Hello World");
+
+      const r2 = await engine.sendTurn({
+        prompt: "What was the code?",
+        model: opus,
+        effort: "high",
+        newConversation: false,
+      });
+      expect(r2.text).toBe("Recalled WORD-42");
+
+      expect(seenSignals).toEqual([
+        { conversationId: "", selectedModel: "Opus55", effort: "xhigh", interactionMode: "omni" },
+        {
+          conversationId: "srv-conv-1",
+          selectedModel: "Opus55",
+          effort: "high",
+          interactionMode: "omni",
+        },
+      ]);
+
+      // Confirm host invoke response was sent.
+      const invokeReply = mock.sockets[0]!.sent.find(
+        (m) =>
+          (m.H_ as { T_?: string } | undefined)?.T_ ===
+          "AugLoop_Session_Protocol_ExecutionCorrelatedClientResponse",
+      );
+      expect(invokeReply).toBeDefined();
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uploads images via Graph, attaches FileUrl annotation, and deletes temporary item after turn", async () => {
+    const profileDir = makeTempProfile();
+    const deleted: string[] = [];
+    let attachedUrl: string | undefined;
+
+    const mock = makeStandardMockSocket((body, s) => {
+      const fileAnn = body.content.messageAnnotations.find(
+        (a) => a.messageAnnotationType === "FileUrl",
+      );
+      attachedUrl = fileAnn?.url;
+      setTimeout(
+        () =>
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: body.requestId,
+                      conversationId: "vis-conv",
+                      content: { messageType: "Chat", status: "completed", text: "Green" },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        5,
+      );
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      refreshGraphTokenFn: async () => ({
+        accessToken: "graph-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      uploadImageFn: async () => ({
+        itemId: "item-123",
+        spoId: "spo-456",
+        name: "test.png",
+        groundingUrl: "https://my.microsoftpersonalcontent.com/personal/abc/Documents/test.png",
+        fileExtension: "png",
+      }),
+      deleteImageFn: async ({ itemId }) => {
+        deleted.push(itemId);
+      },
+      log: () => {},
+    });
+
+    try {
+      const r = await engine.sendTurn({
+        prompt: "What color?",
+        model: resolveWordCopilotModel("claude-sonnet-5.5"),
+        images: [{ mimeType: "image/png", data: Buffer.from([1, 2, 3]) }],
+        newConversation: true,
+      });
+      expect(r.text).toBe("Green");
+      expect(attachedUrl).toBe(
+        "https://my.microsoftpersonalcontent.com/personal/abc/Documents/test.png",
+      );
+      expect(deleted).toEqual(["item-123"]);
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+});

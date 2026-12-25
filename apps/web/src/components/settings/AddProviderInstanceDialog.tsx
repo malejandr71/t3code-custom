@@ -82,21 +82,33 @@ const EMPTY_CONFIG_DRAFT: Record<string, unknown> = {};
 const MIDDLEWARE_PRESET_OPTIONS = [
   {
     kind: "copilot_claude",
-    title: "Copilot · Claude",
+    title: msg("Copilot · Claude"),
     accentColor: "#7B61FF",
-    description: msg("Claude Code CLI — second Microsoft account"),
+    description: msg("Claude Code CLI (second Microsoft account)"),
   },
   {
     kind: "copilot_gpt",
-    title: "Copilot · GPT",
+    title: msg("Copilot · GPT"),
     accentColor: "#0078D4",
-    description: msg("M365 & GPT — second Microsoft account"),
+    description: msg("M365 & GPT (second Microsoft account)"),
+  },
+  {
+    kind: "word_copilot_claude",
+    title: msg("Word Copilot · Claude"),
+    accentColor: "#2B579A",
+    description: msg("Word Claude Code CLI (second Microsoft account)"),
+  },
+  {
+    kind: "word_copilot_gpt",
+    title: msg("Word Copilot · GPT"),
+    accentColor: "#185ABD",
+    description: msg("Word GPT-6.2/6.1 Sol (second Microsoft account)"),
   },
   {
     kind: "antigravity_google",
-    title: "Antigravity · Google",
+    title: msg("Antigravity · Google"),
     accentColor: "#4285F4",
-    description: msg("Gemini Web — second Google account"),
+    description: msg("Gemini Web (second Google account)"),
   },
 ] as const satisfies ReadonlyArray<{
   readonly kind: MiddlewareAccountPresetKind;
@@ -238,8 +250,9 @@ export function AddProviderInstanceDialog({
   const [isSaving, setIsSaving] = useState(false);
   const [createdInstanceId, setCreatedInstanceId] = useState<ProviderInstanceId | null>(null);
   // Driver whose draft came from a middleware preset; its environment is saved with it.
-  const [presetEnvironmentDriver, setPresetEnvironmentDriver] =
-    useState<ProviderDriverKind | null>(null);
+  const [presetEnvironmentDriver, setPresetEnvironmentDriver] = useState<ProviderDriverKind | null>(
+    null,
+  );
 
   // Reserve Codex/ChatGPT Web/Claude default ids because they run before configuration; other unconfigured
   // slots are available.
@@ -423,7 +436,11 @@ export function AddProviderInstanceDialog({
 
   const applyMiddlewarePreset = (kind: MiddlewareAccountPresetKind) => {
     if (isSaving || isPreparingRegistryAgent || createdInstanceId) return;
-    const preset = buildMiddlewareAccountPreset(kind, settings.providerInstances ?? {}, existingIds);
+    const preset = buildMiddlewareAccountPreset(
+      kind,
+      settings.providerInstances ?? {},
+      existingIds,
+    );
     const presetDriver = ProviderDriverKind.make(preset.driver);
     setDriver(presetDriver);
     setSelectedAcp(null);
@@ -616,7 +633,7 @@ export function AddProviderInstanceDialog({
                           />
                           <span className="min-w-0">
                             <span className="block truncate text-sm font-medium text-foreground">
-                              {option.title}
+                              {m(option.title)}
                             </span>
                             <span className="block text-2xs text-muted-foreground">
                               {m(option.description)}
