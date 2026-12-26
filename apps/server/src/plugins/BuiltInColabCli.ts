@@ -1,6 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Plain async installer outside any Effect runtime: writes the bundled Colab plugin files and stamps the app MCP store record.
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import {
   loadAppMcpStore,
   saveAppMcpStore,
@@ -22,7 +22,7 @@ const PLUGIN_MANIFEST = {
   name: BUILT_IN_COLAB_PLUGIN_ID,
   version: "1.0.0",
   description:
-    "Direct Google Colab CLI integration in T3 Code — provision CPU/GPU/TPU runtimes, execute local scripts & notebooks, sync files, and manage sessions across all providers.",
+    "Direct Google Colab CLI integration in T3 Code: provision CPU/GPU/TPU runtimes, execute local scripts & notebooks, sync files, and manage sessions across all providers.",
   author: {
     name: "Google / T3 Code Custom",
   },
@@ -59,9 +59,9 @@ const PLUGIN_MANIFEST = {
 const LAUNCH_COLAB_MCP_SH = `#!/usr/bin/env bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-export PATH="\$HOME/.local/bin:/snap/bin:\$PATH"
+export PATH="$HOME/.local/bin:/snap/bin:$PATH"
 PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
-exec "\$PYTHON_BIN" -u "\${SCRIPT_DIR}/colab_mcp_server.py" "\$@"
+exec "$PYTHON_BIN" -u "\${SCRIPT_DIR}/colab_mcp_server.py" "$@"
 `;
 
 const COLAB_MCP_SERVER_PY = `#!/usr/bin/env python3
@@ -713,7 +713,7 @@ Operate Google Colab environments via the \`colab-cli\` MCP server and \`colab\`
 
 ## Mental model (read this first)
 - **A session == a live Jupyter kernel on a rented VM.** \`colab new\` allocates a billable VM; \`colab stop\` releases it. Sessions stay alive as long as the kernel is active, with the Colab backend automatically maintaining liveness.
-- **Kernel state PERSISTS across \`colab exec\` / \`colab repl\` calls in the same session.** Each invocation reattaches to the *same* kernel and only closes the websocket on exit — it does **not** shut the kernel down. (\`colab stop\` and \`colab restart-kernel\` reset it.)
+- **Kernel state PERSISTS across \`colab exec\` / \`colab repl\` calls in the same session.** Each invocation reattaches to the *same* kernel and only closes the websocket on exit. It does **not** shut the kernel down. (\`colab stop\` and \`colab restart-kernel\` reset it.)
 - **Default working directory is \`/content\`.** Every \`exec\`/\`repl\`/\`run\` \`cd\`s there first; prefer absolute paths (\`/content/...\`) for file work.
 - **\`colab\` is fire-and-forget.** Each command authenticates, does one thing, and exits.
 
@@ -736,7 +736,7 @@ Operate Google Colab environments via the \`colab-cli\` MCP server and \`colab\`
 - **Packages & files**: \`colab install -s <name> pkg1 pkg2\`, \`colab ls\`, \`colab upload\`, \`colab download\`, \`colab rm\`, \`colab log -o summary.ipynb\`, \`colab url\`.
 
 ## Safety
-- **Always \`colab stop -s <name>\` when done** — idle VMs burn compute units.
+- **Always \`colab stop -s <name>\` when done**: idle VMs burn compute units.
 - **Isolate parallel/agent runs** with \`--config <path>\`.
 `;
 
@@ -744,33 +744,29 @@ const ensuredByBaseDir = new Map<string, Promise<void>>();
 
 async function pathExists(target: string): Promise<boolean> {
   try {
-    await fs.access(target);
+    await NodeFSP.access(target);
     return true;
   } catch {
     return false;
   }
 }
 
-async function writeIfChanged(
-  filePath: string,
-  content: string,
-  mode?: number,
-): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+async function writeIfChanged(filePath: string, content: string, mode?: number): Promise<void> {
+  await NodeFSP.mkdir(NodePath.dirname(filePath), { recursive: true });
   let current: string | null = null;
   try {
-    current = await fs.readFile(filePath, "utf8");
+    current = await NodeFSP.readFile(filePath, "utf8");
   } catch {
     current = null;
   }
   if (current !== content) {
-    await fs.writeFile(filePath, content, {
+    await NodeFSP.writeFile(filePath, content, {
       encoding: "utf8",
       ...(mode !== undefined ? { mode } : {}),
     });
   }
   if (mode !== undefined) {
-    await fs.chmod(filePath, mode).catch(() => {});
+    await NodeFSP.chmod(filePath, mode).catch(() => {});
   }
 }
 
@@ -815,8 +811,7 @@ async function ensureColabMcpRegistered(
   }
 
   const existing = servers[existingIdx]!;
-  const existingCommandMissing =
-    !existing.command || !(await pathExists(existing.command));
+  const existingCommandMissing = !existing.command || !(await pathExists(existing.command));
   const existingCwdMissing = !existing.cwd || !(await pathExists(existing.cwd));
   if (existingCommandMissing || existingCwdMissing) {
     servers[existingIdx] = {
@@ -834,11 +829,11 @@ async function ensureColabMcpRegistered(
 }
 
 async function ensurePluginsStateEnabled(baseDir: string): Promise<void> {
-  const statePath = path.join(baseDir, "userdata", "plugins-state.json");
-  await fs.mkdir(path.dirname(statePath), { recursive: true });
+  const statePath = NodePath.join(baseDir, "userdata", "plugins-state.json");
+  await NodeFSP.mkdir(NodePath.dirname(statePath), { recursive: true });
   let parsed: Record<string, unknown> = {};
   try {
-    const raw = await fs.readFile(statePath, "utf8");
+    const raw = await NodeFSP.readFile(statePath, "utf8");
     const json = JSON.parse(raw);
     if (json && typeof json === "object" && !Array.isArray(json)) {
       parsed = json as Record<string, unknown>;
@@ -848,7 +843,9 @@ async function ensurePluginsStateEnabled(baseDir: string): Promise<void> {
   }
 
   const enabledById =
-    parsed.enabledById && typeof parsed.enabledById === "object" && !Array.isArray(parsed.enabledById)
+    parsed.enabledById &&
+    typeof parsed.enabledById === "object" &&
+    !Array.isArray(parsed.enabledById)
       ? { ...(parsed.enabledById as Record<string, unknown>) }
       : {};
   const mcpEnabledById =
@@ -881,13 +878,13 @@ async function ensurePluginsStateEnabled(baseDir: string): Promise<void> {
     customMcpServers: Array.isArray(parsed.customMcpServers) ? parsed.customMcpServers : [],
     customPaths: Array.isArray(parsed.customPaths) ? parsed.customPaths : [],
   };
-  await fs.writeFile(statePath, `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+  await NodeFSP.writeFile(statePath, `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
 }
 
 async function installBuiltInColabCli(baseDir: string): Promise<void> {
-  const pluginRoot = path.join(baseDir, "plugins", "local", BUILT_IN_COLAB_PLUGIN_ID);
-  const launcherPath = path.join(pluginRoot, "scripts", "launch-colab-mcp");
-  const serverScriptPath = path.join(pluginRoot, "scripts", "colab_mcp_server.py");
+  const pluginRoot = NodePath.join(baseDir, "plugins", "local", BUILT_IN_COLAB_PLUGIN_ID);
+  const launcherPath = NodePath.join(pluginRoot, "scripts", "launch-colab-mcp");
+  const serverScriptPath = NodePath.join(pluginRoot, "scripts", "colab_mcp_server.py");
   const manifestText = `${JSON.stringify(PLUGIN_MANIFEST, null, 2)}\n`;
   const mcpJsonText = `${JSON.stringify(
     {
@@ -903,11 +900,14 @@ async function installBuiltInColabCli(baseDir: string): Promise<void> {
   )}\n`;
 
   await Promise.all([
-    writeIfChanged(path.join(pluginRoot, "plugin.json"), manifestText),
-    writeIfChanged(path.join(pluginRoot, ".codex-plugin", "plugin.json"), manifestText),
-    writeIfChanged(path.join(pluginRoot, ".mcp.json"), mcpJsonText),
-    writeIfChanged(path.join(pluginRoot, "assets", "icon.svg"), COLAB_ICON_SVG),
-    writeIfChanged(path.join(pluginRoot, "skills", "colab-operator", "SKILL.md"), COLAB_SKILL_MD),
+    writeIfChanged(NodePath.join(pluginRoot, "plugin.json"), manifestText),
+    writeIfChanged(NodePath.join(pluginRoot, ".codex-plugin", "plugin.json"), manifestText),
+    writeIfChanged(NodePath.join(pluginRoot, ".mcp.json"), mcpJsonText),
+    writeIfChanged(NodePath.join(pluginRoot, "assets", "icon.svg"), COLAB_ICON_SVG),
+    writeIfChanged(
+      NodePath.join(pluginRoot, "skills", "colab-operator", "SKILL.md"),
+      COLAB_SKILL_MD,
+    ),
     writeIfChanged(serverScriptPath, COLAB_MCP_SERVER_PY, 0o755),
     writeIfChanged(launcherPath, LAUNCH_COLAB_MCP_SH, 0o755),
   ]);
