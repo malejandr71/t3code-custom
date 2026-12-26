@@ -3052,10 +3052,7 @@ export function claudeMcpQueryOverrides(input: {
   // Never inject an unauthenticated app-mcp-servers.json duplicate when settings/gateway already
   // manages a server with the same name (case-insensitively) or URL, or when disabled.
   const appMcpServers = buildClaudeAppMcpServers(undefined, {
-    names: [
-      ...tools.servers.map((s) => s.name),
-      ...(tools.disabledAgentMcpServers ?? []),
-    ],
+    names: [...tools.servers.map((s) => s.name), ...(tools.disabledAgentMcpServers ?? [])],
     urls: tools.servers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
   });
   const mcpAllowedTools = input.readOnlySandbox
@@ -17560,14 +17557,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const authorizationUrl = yield* liveQuery.query.mcpAuthenticate(server).pipe(
                 Effect.mapError((cause) => {
                   const raw = cause instanceof Error ? cause.message : String(cause);
-                  const detail = /dynamic client registration|mcp_client_registration_unavailable/i.test(
-                    raw,
-                  )
-                    ? server.toLowerCase().includes("github")
-                      ? `GitHub MCP doesn't support browser OAuth registration directly. Run "gh auth login" in your terminal and then restart the Claude session.`
-                      : `${server} does not support browser OAuth registration directly; configure its auth token in ~/.claude.json.`
-                    : `Claude couldn't start the sign-in to ${server}.`;
-                  // oxlint-disable-next-line t3code/require-error-cause -- RPC wire error with no cause field; clients show only this detail
+                  const detail =
+                    /dynamic client registration|mcp_client_registration_unavailable/i.test(raw)
+                      ? server.toLowerCase().includes("github")
+                        ? `GitHub MCP doesn't support browser OAuth registration directly. Run "gh auth login" in your terminal and then restart the Claude session.`
+                        : `${server} does not support browser OAuth registration directly; configure its auth token in ~/.claude.json.`
+                      : `Claude couldn't start the sign-in to ${server}.`;
                   return new ProviderMcpSignInError({ server, detail });
                 }),
               );
@@ -17610,7 +17605,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   return;
                 }
                 return yield* fail(
-                  "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                  "Still waiting for browser sign-in. Approve access in your browser, or paste the callback URL here.",
                 );
               }
               const pasted = yield* Effect.try({

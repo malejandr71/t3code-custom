@@ -1883,10 +1883,7 @@ function codexThreadRuntimeParams(input: {
     config: {
       ...CODEX_THREAD_CONFIG,
       ...buildCodexAppMcpConfigEntries(undefined, {
-        names: [
-          ...tools.servers.map((s) => s.name),
-          ...(tools.disabledAgentMcpServers ?? []),
-        ],
+        names: [...tools.servers.map((s) => s.name), ...(tools.disabledAgentMcpServers ?? [])],
         urls: tools.servers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
       }),
       ...(!input.backgroundCompaction
@@ -10944,7 +10941,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               if (!(yield* Deferred.isDone(signIn.succeeded))) {
                 if (callbackUrl.trim().length === 0) {
                   return yield* fail(
-                    "Still waiting for browser sign-in — approve access in your browser, or paste the callback URL here.",
+                    "Still waiting for browser sign-in. Approve access in your browser, or paste the callback URL here.",
                   );
                 }
                 const callback = yield* Effect.try({
