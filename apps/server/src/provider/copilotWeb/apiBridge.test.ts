@@ -16,6 +16,7 @@ import {
   isMissingImageClaim,
   isOfficeNativeWidgetLeak,
   isPureOfficeNativeWidgetLeak,
+  isUnactedNextStepNarration,
   LaneManager,
   parseCopilotTurnOutput,
   sanitizePromptMessageText,
@@ -3543,6 +3544,13 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           "must recover from PowerPoint awaiting_input widget and emit the next Codex tool call",
         );
         NodeAssert.equal(wfTurns.length, 2, "must trigger recovery turn after widget leak");
+        // GPT-6.3 Astra refusal #1 retries clean-slate on PowerPoint itself before touching Word.
+        NodeAssert.equal(
+          wfTurns[1]!.model.backend ?? "powerpoint",
+          "powerpoint",
+          "GPT-6.3 Astra refusal #1 should retry clean-slate on PowerPoint before failing over to Word",
+        );
+        NodeAssert.equal(wfTurns[1]!.newConversation, true);
         // Initial full prompt MUST preserve prior assistant progress + tool call + user goal (never drop them into replay=false)
         NodeAssert.ok(wfTurns[0]!.prompt.includes("ركّبت الـ٤٥ كارت"));
         NodeAssert.ok(wfTurns[0]!.prompt.includes("tools/moves_film.py"));
@@ -3586,7 +3594,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           "scrubbed leaked questionData JSON must never be replayed into fresh turns",
         );
 
-        // 4) Periodic PowerPoint full-context refresh after 12 consecutive deltas.
+        // 4) Periodic PowerPoint full-context refresh after 6 consecutive deltas (before the 8-10 delta drift cliff).
         wfTurns.length = 0;
         const rolling: Array<Record<string, unknown>> = [
           {
@@ -3595,7 +3603,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
             content: "افحص ملفات المشروع بالتدريج",
           },
         ];
-        for (let step = 0; step <= 13; step += 1) {
+        for (let step = 0; step <= 7; step += 1) {
           const resp = await fetch(`${wfUrl}/v1/responses`, {
             method: "POST",
             headers: {
@@ -3638,18 +3646,227 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
             }
           }
         }
-        // Turn 0 is newConversation=true, turns 1..12 are deltas (newConversation=false),
-        // and turn 13 (after 12 consecutive deltas) must refresh with newConversation=true.
+        // Turn 0 is newConversation=true, turns 1..6 are deltas (newConversation=false),
+        // and turn 7 (after 6 consecutive deltas) must refresh with newConversation=true.
         NodeAssert.equal(wfTurns[0]!.newConversation, true);
-        NodeAssert.equal(wfTurns[12]!.newConversation, false);
-        NodeAssert.equal(wfTurns[13]!.newConversation, true);
+        NodeAssert.equal(wfTurns[6]!.newConversation, false);
+        NodeAssert.equal(wfTurns[7]!.newConversation, true);
         NodeAssert.ok(
-          wfTurns[13]!.prompt.includes("افحص ملفات المشروع بالتدريج"),
+          wfTurns[7]!.prompt.includes("افحص ملفات المشروع بالتدريج"),
           "refreshed PowerPoint prompt must preserve the active user goal",
         );
       } finally {
         await started.close();
         NodeFS.rmSync(wfDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "detects unacted mid-loop next-step narrations and nudges for an action block instead of terminating Codex prematurely",
+    async () => {
+      // Exact two premature-stop prose replies observed in production rollout 01a2b23c:
+      const stop1 =
+        "البناء المحلي خلص بنجاح. الخطوة الجاية هي مراجعة نتيجة فحص المتصفح لتوليد اليتي؛ آخر سجل بيقول إن الفحص كان لسه شغّال.";
+      const stop2 =
+        "حسب السجل، اختبار المتجر نجح. الخطوة الجاية نقارن صورة الكارت بعد تبديل السكن والكاش شغّال، وبعدين مع تعطيله، عشان نعرف هل المتصفح لسه بيعرض الصورة القديمة.\n\nوبالتوازي، نحصر ملفات موديلات كريم ومريم وعمر وأوزان TripoSG الموجودة محليًا عشان نعرف إيه اللي ممكن نكمّله من غير السيرفر المدفوع.";
+
+      NodeAssert.equal(isUnactedNextStepNarration(stop1, false), true);
+      NodeAssert.equal(isUnactedNextStepNarration(stop2, false), true);
+      NodeAssert.equal(
+        isUnactedNextStepNarration("Tests passed. Next step is to compare the screenshots.", false),
+        true,
+      );
+      // Must NOT false-positive on fresh user turns, genuine questions, or completed summaries.
+      NodeAssert.equal(isUnactedNextStepNarration(stop1, true), false);
+      NodeAssert.equal(
+        isUnactedNextStepNarration("الخطوة الجاية هي النشر. تحب أكمّل؟", false),
+        false,
+      );
+      NodeAssert.equal(
+        isUnactedNextStepNarration("خلصت كل التعديلات والاختبارات عدّت 100%.", false),
+        false,
+      );
+
+      // End-to-end HTTP test: PowerPoint refuses -> PowerPoint retry refuses -> Word failover narrates
+      // "الخطوة الجاية..." with zero action block -> bridge nudges Word once -> Word emits exec_command!
+      const nDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-nudge-test-"));
+      NodeFS.writeFileSync(
+        NodePath.join(nDir, "session_state.json"),
+        JSON.stringify({
+          logged_in: true,
+          email: null,
+          deckUrl: "https://powerpoint.cloud.microsoft/",
+          discoveredModels: [{ id: "Gpt63", group: "GPT", label: "GPT-6.3 Astra" }],
+        }),
+      );
+      const nTurns: CopilotSendTurnOptions[] = [];
+      let idx = 0;
+      const nEngine: CopilotTurnEngine = {
+        maxLanes: () => 2,
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        sendTurn: async (opts) => {
+          nTurns.push(opts);
+          idx += 1;
+          if (idx === 1 || idx === 2) {
+            return {
+              text: "I can only help with this PowerPoint presentation.",
+              deckUrl: "https://powerpoint.cloud.microsoft/",
+              modelUsed: "Gpt62Sol",
+            };
+          }
+          if (idx === 3) {
+            return {
+              text: stop2,
+              deckUrl: "https://word.cloud.microsoft/",
+              modelUsed: "Gpt5Slot12",
+            };
+          }
+          return {
+            text: '```action\n{"name":"exec_command","arguments":{"cmd":"ls -la"}}\n```',
+            deckUrl: "https://word.cloud.microsoft/",
+            modelUsed: "Gpt5Slot12",
+          };
+        },
+        recoverPage: async () => {},
+        close: async () => {},
+      };
+      const started = await startCopilotApiBridge(
+        { port: 0, profileDir: nDir, token: "t", log: () => {} },
+        () => nEngine,
+      );
+      try {
+        const res = await fetch(`http://127.0.0.1:${started.port}/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer t",
+            "content-type": "application/json",
+            "session-id": "codex-nudge-sess",
+          },
+          body: JSON.stringify({
+            model: "copilot-gpt-6.3-astra",
+            stream: false,
+            reasoning: { effort: "xhigh" },
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run command",
+                parameters: {
+                  type: "object",
+                  properties: { cmd: { type: "string" } },
+                  required: ["cmd"],
+                },
+              },
+            ],
+            input: [
+              { type: "message", role: "user", content: "كمّل فحص براعم" },
+              { type: "message", role: "assistant", content: "هشغّل اختبار المتجر." },
+              {
+                type: "function_call",
+                call_id: "c1",
+                name: "exec_command",
+                arguments: '{"cmd":"node --test shop.test.cjs"}',
+              },
+              { type: "function_call_output", call_id: "c1", output: "pass 5, fail 0" },
+            ],
+          }),
+        });
+        NodeAssert.equal(res.status, 200);
+        const body = (await res.json()) as { output: Array<{ type: string; name?: string }> };
+        NodeAssert.equal(
+          body.output.some((it) => it.type === "function_call" && it.name === "exec_command"),
+          true,
+          "must nudge unacted next-step narration and return the real exec_command tool call",
+        );
+        NodeAssert.equal(nTurns.length, 4);
+        // Attempt 1 & 2 stayed on PowerPoint; attempt 3 failed over to Word; attempt 4 nudged Word on same chat.
+        NodeAssert.equal(nTurns[0]!.model.backend ?? "powerpoint", "powerpoint");
+        NodeAssert.equal(nTurns[1]!.model.backend ?? "powerpoint", "powerpoint");
+        NodeAssert.equal(nTurns[2]!.model.backend, "word");
+        NodeAssert.equal(nTurns[3]!.model.backend, "word");
+        NodeAssert.equal(nTurns[3]!.newConversation, false);
+        NodeAssert.match(nTurns[3]!.prompt, /تنفيذ الخطوة المذكورة الآن/);
+      } finally {
+        await started.close();
+        NodeFS.rmSync(nDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "inherits full gpt-6.3-astra Codex autonomy harness when instructions_template ends English sentences with 'tools.'",
+    () => {
+      const fakeCodexHome = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "codex-home-63-"));
+      const prevCodexHome = process.env.CODEX_HOME;
+      try {
+        NodeFS.writeFileSync(
+          NodePath.join(fakeCodexHome, "models_cache.json"),
+          JSON.stringify({
+            models: [
+              {
+                slug: "gpt-6.3-astra",
+                model_messages: {
+                  instructions_template:
+                    "# Completing the user's task\nPersist until done when writing directly through tools.\nFilter `ALL_TOOLS` by name or description to find relevant tools.",
+                  persistent_instructions: "## Persistence\nKeep going autonomously.",
+                  persistent_turn_budget: {
+                    instructions:
+                      "Be extremely persistent. You can use clock.curr_time to check time.",
+                  },
+                  async_compaction: { before_suffix: "before", after_suffix: "after" },
+                  multi_agent: { role: { root: "uses tools.spawn_agent" } },
+                  token_budget: { enabled: true },
+                },
+              },
+              {
+                slug: "gpt-5.6-luna",
+                model_messages: {
+                  instructions_template: "Old fallback instructions",
+                },
+              },
+            ],
+          }),
+        );
+        process.env.CODEX_HOME = fakeCodexHome;
+        const catalog = buildCopilotCodexModelCatalog() as {
+          models: Array<{
+            slug: string;
+            model_messages?: {
+              instructions_template?: string;
+              persistent_instructions?: string;
+              persistent_turn_budget?: { instructions?: string };
+              multi_agent?: unknown;
+              token_budget?: { enabled?: boolean };
+            };
+          }>;
+        };
+        const model = catalog.models[0];
+        NodeAssert.ok(model?.model_messages);
+        NodeAssert.match(
+          model.model_messages.instructions_template ?? "",
+          /# Completing the user's task/,
+        );
+        NodeAssert.equal(
+          (model.model_messages.instructions_template ?? "").includes("ALL_TOOLS"),
+          false,
+        );
+        NodeAssert.match(model.model_messages.persistent_instructions ?? "", /Keep going/);
+        NodeAssert.equal(
+          (model.model_messages.persistent_turn_budget?.instructions ?? "").includes(
+            "clock.curr_time",
+          ),
+          false,
+        );
+        NodeAssert.equal(model.model_messages.multi_agent, null);
+        NodeAssert.equal(model.model_messages.token_budget?.enabled, false);
+      } finally {
+        if (prevCodexHome === undefined) {
+          delete process.env.CODEX_HOME;
+        } else {
+          process.env.CODEX_HOME = prevCodexHome;
+        }
+        NodeFS.rmSync(fakeCodexHome, { recursive: true, force: true });
       }
     },
   );

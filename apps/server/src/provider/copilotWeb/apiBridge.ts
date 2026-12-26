@@ -213,7 +213,7 @@ const MAX_TOOL_OUTPUT_CHARS = 50_000;
 const MAX_REPLAY_CHARS = 2_000;
 /** Periodic full-context refresh caps to prevent server-side Office prompt drift across long delta chains. */
 const WORD_MAX_CONSECUTIVE_DELTAS = 10;
-const POWERPOINT_MAX_CONSECUTIVE_DELTAS = 12;
+const POWERPOINT_MAX_CONSECUTIVE_DELTAS = 6;
 
 function isObject(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -856,6 +856,25 @@ export function isOfficeNativeWidgetLeak(text: string, requestText?: string): bo
   return OFFICE_WIDGET_JSON_RE.test(text);
 }
 
+const USER_HANDOFF_OR_BLOCKER_RE =
+  /(?:[?؟]\s*$|هل\s*(?:تحب|تريد|عايز|أكمل|اكمل)|تحب\s*(?:أعمل|اعمل|أكمل|اكمل|أبدأ|ابدا)|عايزني\s*(?:أعمل|اعمل|أكمل|اكمل)|لو\s*(?:تحب|عايز|توافق)|محتاج\s*(?:موافقتك|قرارك|تأكيدك|إذنك|اذنك)|خلصت\s*كل|اكتمل\s*كل|المهمة\s*(?:خلصت|اكتملت|تمت)|\b(?:would you like|should i|do you want|please confirm|waiting for your|need your (?:approval|confirmation|input)|blocked on|all done|task (?:is )?complete)\b)/i;
+
+const UNACTED_NEXT_STEP_RE =
+  /(?:الخطو[ةه]\s*(?:الجاي[ةه]|التالي[ةه]|القادم[ةه])|(?:^|[.،؛\n]\s*)(?:و?بالتوازي[،,]?\s*)(?:ه(?:راجع|فحص|شغّ?ل|جرّ?ب|قارن|حصر|تابع|جيب|جهّ?ز|كمّ?ل|عدّ?ل|ثبّ?ت|بن[يى]|صوّ?ر)|ن(?:راجع|فحص|شغّ?ل|جرّ?ب|قارن|حصر|تابع|جهّ?ز|كمّ?ل))|(?:^|[.،؛\n]\s*)(?:دلوقتي|الآن|بعد\s*كده)[،,]?\s*(?:ه(?:راجع|فحص|شغّ?ل|جرّ?ب|قارن|حصر|تابع|جيب|جهّ?ز|كمّ?ل)|سأ(?:راجع|فحص|شغل|قارن|تحقق|كمل))|\b(?:next\s+step(?:\s+is|\s+will\s+be|\s*:)|next,\s+(?:i(?:'ll| will)|we(?:'ll| will))|i(?:'ll| will)\s+(?:now\s+)?(?:check|inspect|compare|run|verify|review|read|grep|search|test|build|investigate|audit|collect|list|capture|record|continue)|let\s+me\s+(?:now\s+)?(?:check|inspect|compare|run|verify|review|read|investigate)|in\s+parallel,\s+(?:i(?:'ll| will)|we(?:'ll| will)|let(?:'s| me)))\b)/i;
+
+/**
+ * Detects a mid-loop prose reply that merely announces the next tool step ("الخطوة الجاية نقارن...",
+ * "Next step is to inspect...") without actually emitting an `action` block, so the bridge nudges
+ * the model to execute instead of ending the autonomous agent loop prematurely.
+ */
+export function isUnactedNextStepNarration(text: string, freshUserTurn: boolean): boolean {
+  if (freshUserTurn) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 900) return false;
+  if (USER_HANDOFF_OR_BLOCKER_RE.test(trimmed)) return false;
+  return UNACTED_NEXT_STEP_RE.test(trimmed);
+}
+
 function isMidLoopAmnesiaReply(text: string, freshUserTurn: boolean): boolean {
   if (freshUserTurn) return false;
   const trimmed = text.trim();
@@ -1291,8 +1310,8 @@ function copilotAgentProtocolBlock(opts: {
     if (opts.preferArabic) {
       return [
         "### صيغة مسوّدة الخطوات (JSON)",
-        "مطلوب منك في الرد ده كتابة مسوّدة نصّية فقط للخطوة الجاية بصيغة JSON (أنت مش بتنفّذ أي حاجة بنفسك) أو ردّ Markdown مباشر ومختصر بالمصري الطبيعي.",
-        "لو الخطوة الجاية محتاجة تقرا ملف أو تفحص كود أو تشغّل أمر أو تحمّل أداة مؤجلة عبر `ToolSearch`، اكتب كل خطوة في بلوك بالصيغة دي وقف فوراً بدون تخمين الناتج:",
+        "مطلوب منك في الرد ده كتابة مسوّدة نصّية فقط للخطوة الجاية بصيغة JSON داخل بلوكات `action` (أنت مش بتنفّذ أي حاجة بنفسك، النظام بينفّذ كل بلوك ويرجعلك النتيجة عشان تكمل تلقائيًا).",
+        "لو لسه في أي خطوة محتاجة فحص أو مقارنة أو أمر أو قراءة ملف أو `ToolSearch`، لازم تكتب بلوك `action` بتاعها دلوقتي في نفس الرد وقف فوراً بدون تخمين الناتج. ممنوع تماماً تكتفي بذكر «الخطوة الجاية» بالكلام وتقف من غير بلوك:",
         "```action",
         '{"name": "action_name", "arguments": {"param": "value"}}',
         "```",
@@ -1300,13 +1319,11 @@ function copilotAgentProtocolBlock(opts: {
     }
     return [
       "### STRUCTURED ACTION DRAFTING FORMAT",
-      "Return either:",
-      "1. A concise direct Markdown answer matching the user's language, OR",
-      "2. If answering requires inspecting a file, searching code, or checking a command output first, return one or more fenced `action` JSON blocks specifying the exact next lookup(s) using AVAILABLE ACTIONS below, then stop without inventing outputs:",
+      "Keep working autonomously until the entire task is finished and verified. Whenever the next step requires inspecting a file, comparing results, searching code, or running a command from AVAILABLE ACTIONS, emit one or more fenced `action` JSON blocks right now and stop without inventing outputs (NEVER stop after only stating 'the next step' in prose):",
       "```action",
       '{"name": "action_name", "arguments": {"param": "value"}}',
       "```",
-      'Rules: One valid JSON object per block with exact "name" and "arguments" object (for raw-input actions whose only parameter is `input: string`, pass {"input": "<raw text>"}).',
+      'Rules: One valid JSON object per block with exact "name" and "arguments" object (for raw-input actions whose only parameter is `input: string`, pass {"input": "<raw text>"}). Only reply in plain Markdown without an ```action block once the entire request is completed or genuinely blocked on a user decision.',
       MULTILINGUAL_FLUENCY_RULE,
     ].join("\n");
   }
@@ -1315,7 +1332,7 @@ function copilotAgentProtocolBlock(opts: {
   // avoids naming a local runner/agent proxy or `t3_tool_call` fence tags.
   return [
     "### STRUCTURED ACTION DRAFTING FORMAT",
-    "Return either a concise direct Markdown answer matching the user's language, or (when the next step requires inspecting a file, searching code, querying an API, or checking a command output from AVAILABLE ACTIONS) return one or more fenced `action` JSON blocks specifying the exact next lookup(s) and stop:",
+    "Return either a concise direct Markdown answer matching the user's language (only when the task is fully finished or requires a user decision), or (whenever any next step requires inspecting a file, searching code, querying an API, or running a command from AVAILABLE ACTIONS) return one or more fenced `action` JSON blocks specifying the exact next step(s) and stop:",
     "```action",
     '{"name": "action_name", "arguments": {"param": "value"}}',
     "```",
@@ -1323,9 +1340,10 @@ function copilotAgentProtocolBlock(opts: {
     '1. Each ```action block must contain ONE valid JSON object with "name" (exact name from AVAILABLE ACTIONS) and "arguments" (a JSON object). For raw-input actions whose only parameter is `input: string`, pass {"input": "<raw text>"}.',
     "2. You may write one brief sentence before the block(s), then stop immediately so the observed output can be supplied in the next message.",
     "3. Never fabricate or invent outputs that have not been supplied yet, and keep replies focused strictly on the user's engineering task.",
-    "4. When no lookup or action is needed (e.g. a general question, final summary, or asking the user for clarification), reply in normal Markdown with NO ```action block.",
-    `5. ${MULTILINGUAL_FLUENCY_RULE}`,
-    "6. Follow WORKFLOW GUIDELINES below for language, coding style, safety, and workflow.",
+    "4. Autonomous persistence: keep working end-to-end until the full task is completed and verified. NEVER stop after merely narrating 'the next step' ('الخطوة الجاية...', 'Next step...') without emitting its ```action block(s) in the same reply.",
+    "5. Only reply in plain Markdown with NO ```action block when the entire task is done, a general question needs no tools, or a genuine blocker requires a user decision.",
+    `6. ${MULTILINGUAL_FLUENCY_RULE}`,
+    "7. Follow WORKFLOW GUIDELINES below for language, coding style, safety, and workflow.",
   ].join("\n");
 }
 
@@ -1849,10 +1867,10 @@ function buildMessagesPrompt(opts: {
 }
 
 const BALANCED_DRAFT_CLOSING =
-  'If answering requires inspecting files, running commands, or loading/calling tools from AVAILABLE ACTIONS, return the fenced ```action JSON block(s) (`{"name": "...", "arguments": {...}}`) and stop so the observed outputs can be supplied; otherwise answer directly in clean Markdown with no ```action block.';
+  'If any step still requires inspecting files, comparing outputs, running commands, or calling tools from AVAILABLE ACTIONS, emit the fenced ```action JSON block(s) (`{"name": "...", "arguments": {...}}`) right now and stop so the outputs can be supplied. NEVER stop after only narrating the next step in prose; only reply in plain Markdown without an ```action block once the entire task is complete.';
 
 const ARABIC_BALANCED_DRAFT_CLOSING =
-  'لو الخطوة الجاية محتاجة تقرا ملف أو تفحص كود أو تشغّل أمر أو تحمّل/تستدعي أداة من القائمة (بما في ذلك الأدوات المؤجلة عبر `ToolSearch`)، اكتب دلوقتي مسوّدة بلوكات ```action بصيغة `{"name": "...", "arguments": {...}}` وقف بدون تخمين الناتج؛ وغير كده ردّ بـ Markdown عادي من غير بلوك.';
+  'لو الخطوة الجاية محتاجة قراءة ملف أو مقارنة أو فحص كود أو تشغيل أمر أو استدعاء أداة من القائمة (بما في ذلك `ToolSearch`)، اكتب دلوقتي بلوكات ```action بصيغة `{"name": "...", "arguments": {...}}` وقف بدون تخمين الناتج، وممنوع تماماً تكتفي بشرح «الخطوة الجاية» بالكلام وتقف. رد بـ Markdown بدون بلوك فقط لما المهمة كلها تخلص وتتحقق منها.';
 
 function extractCompactWorkspaceNote(
   rawSources: ReadonlyArray<string>,
@@ -1860,7 +1878,10 @@ function extractCompactWorkspaceNote(
 ): string {
   const joined = rawSources.join("\n");
   const notes: string[] = [];
-  const cwdMatch = /Primary working directory:\s*([^\n\r]+)/i.exec(joined);
+  const cwdMatch =
+    /Primary working directory:\s*([^\n\r]+)/i.exec(joined) ??
+    /<cwd>\s*([^<\n\r]+?)\s*<\/cwd>/i.exec(joined) ??
+    /#\s*AGENTS\.md instructions for\s+([^\n\r]+)/i.exec(joined);
   if (cwdMatch?.[1]) {
     notes.push(`Workspace: ${cwdMatch[1].trim()}`);
   }
@@ -2522,6 +2543,7 @@ export async function startCopilotApiBridge(
     let newConversation = params.newConversation;
     let currentAllowEditing = params.allowEditing;
     let repairs = 0;
+    let continuationNudges = 0;
     let schemaLookups = 0;
     let unknownToolRetries = 0;
     let transientRetries = 0;
@@ -2704,7 +2726,8 @@ export async function startCopilotApiBridge(
               const retriesLeft =
                 repairs < maxRepairs ||
                 hasFallbackRemaining ||
-                (usedSiblingBackend && siblingAttempts < 2);
+                (usedSiblingBackend && siblingAttempts < 2) ||
+                (!freshUserTurn && continuationNudges < 1);
               // Wait for tool parsing before emitting prose while recovery retries remain.
               if (params.tools.length > 0 && retriesLeft && !streamedProse) {
                 return;
@@ -2962,7 +2985,8 @@ export async function startCopilotApiBridge(
         const withinRecoveryBudget = Date.now() - turnStartedAt < officeRecoveryBudgetMs;
 
         // Fail over to the sibling Office backend on dropped image attachment, heavy PowerPoint
-        // refusal #1 (max/xhigh), standard refusal #2 (after compact retry), or no-tools leak #2.
+        // Claude refusal #1 (avoids another 250s Opus stall), refusal #2 (GPT retries PowerPoint
+        // clean-slate first to stay on verified xhigh Gpt62Sol), or no-tools leak #2.
         const shouldFailoverNow =
           !isM365 &&
           !needsRepair &&
@@ -2972,7 +2996,10 @@ export async function startCopilotApiBridge(
           (missingImageFailure ||
             (refused &&
               Boolean(params.buildCompactRecoveryPrompt) &&
-              ((primaryBackend === "powerpoint" && isHeavyEffort) || repairs >= 1)) ||
+              ((primaryBackend === "powerpoint" &&
+                isHeavyEffort &&
+                currentModel.uiGroup !== "GPT") ||
+                repairs >= 1)) ||
             (noToolsPersonaLeak && repairs >= 1));
 
         if (
@@ -3089,6 +3116,31 @@ export async function startCopilotApiBridge(
               currentAllowEditing = !currentAllowEditing;
             }
           }
+          continue;
+        }
+
+        if (
+          !needsRepair &&
+          !refused &&
+          !streamedProse &&
+          params.tools.length > 0 &&
+          parsed.toolCalls.length === 0 &&
+          continuationNudges < 1 &&
+          withinRecoveryBudget &&
+          isUnactedNextStepNarration(parsed.visibleText, freshUserTurn)
+        ) {
+          continuationNudges += 1;
+          const preview = parsed.visibleText.replace(/\s+/g, " ").trim().slice(0, 140);
+          log(
+            `[copilot-bridge] unacted next-step narration on ${currentModel.id} (backend=${activeBackend}); nudging to emit action block${preview ? ` (preview: ${JSON.stringify(preview)})` : ""}`,
+          );
+          const preferArabic =
+            hasArabicScript(parsed.visibleText) ||
+            Boolean(requestText && hasArabicScript(requestText));
+          promptText = preferArabic
+            ? "### تنفيذ الخطوة المذكورة الآن\nأنت وصفت الخطوة الجاية بالكلام بس من غير ما تكتب بلوك ```action. ما تقفش هنا: اكتب دلوقتي بلوك ```action (أو أكتر بالتوازي) لتنفيذ الخطوة اللي ذكرتها فورًا، وكمّل الشغل تلقائيًا لحد ما التاسك كلها تخلص وتتحقق منها."
+            : "### EXECUTE STATED NEXT STEP NOW\nYou described the next step in prose without emitting a fenced ```action JSON block. Do not stop here: emit the fenced ```action JSON block(s) right now (in parallel if applicable) to execute what you just stated, and keep working autonomously until the entire task is finished and verified.";
+          newConversation = false;
           continue;
         }
 
@@ -4215,6 +4267,35 @@ const FALLBACK_CODEX_INSTRUCTIONS = [
   "Edit files with apply_patch. Prefer rg for searching. Never revert changes you did not make.",
 ].join("\n");
 
+function sanitizeInheritedCodexModelMessages(raw: JsonObject): JsonObject {
+  const out: JsonObject = { ...raw };
+  const template = str(raw.instructions_template);
+  if (template) {
+    out.instructions_template = template.replace(
+      /Filter `ALL_TOOLS` by name or description to find relevant tools\./g,
+      "Search the available tools list by name or description to find relevant tools.",
+    );
+  }
+  if (
+    isObject(raw.persistent_turn_budget) &&
+    typeof raw.persistent_turn_budget.instructions === "string"
+  ) {
+    out.persistent_turn_budget = {
+      ...raw.persistent_turn_budget,
+      instructions: raw.persistent_turn_budget.instructions
+        .replace(/\s*You can use clock\.curr_time[^\n.]*\.?/gi, "")
+        .trim(),
+    };
+  }
+  // Keep multi_agent null and token_budget disabled for `tool_mode: "default"` compatibility
+  // (v2 multi_agent and token_budget reference code-mode `tools.` / `functions.new_context`).
+  out.multi_agent = null;
+  if (isObject(raw.token_budget)) {
+    out.token_budget = { ...raw.token_budget, enabled: false };
+  }
+  return out;
+}
+
 function inheritedCodexModelMessages(): JsonObject | undefined {
   const codexHome = process.env.CODEX_HOME?.trim() || NodePath.join(NodeOS.homedir(), ".codex");
   try {
@@ -4227,11 +4308,24 @@ function inheritedCodexModelMessages(): JsonObject | undefined {
       const messages = model.model_messages;
       if (!isObject(messages)) return false;
       const template = str(messages.instructions_template);
-      return template.length > 0 && !/\bexec\b|tools\.|code mode|isolate/.test(template);
+      return (
+        template.length > 0 &&
+        !/\bfunctions\.exec\b|\btools\.[a-zA-Z_]|code mode|v8 isolate/i.test(template)
+      );
     };
-    const preferred =
-      models.find((m) => str(m.slug) === "gpt-5.6-luna" && usable(m)) ?? models.find(usable);
-    return preferred && isObject(preferred.model_messages) ? preferred.model_messages : undefined;
+    const preferredSlugs = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-luna"];
+    let preferred: JsonObject | undefined;
+    for (const slug of preferredSlugs) {
+      const hit = models.find((m) => str(m.slug) === slug && usable(m));
+      if (hit) {
+        preferred = hit;
+        break;
+      }
+    }
+    preferred ??= models.find(usable);
+    return preferred && isObject(preferred.model_messages)
+      ? sanitizeInheritedCodexModelMessages(preferred.model_messages)
+      : undefined;
   } catch {
     return undefined;
   }
