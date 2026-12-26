@@ -670,7 +670,7 @@ const make = Effect.gen(function* () {
 
   if (Option.isSome(oauth) && oauth.value.onAutoCompleted !== undefined) {
     const client = oauth.value;
-    const unsubscribe = yield* client.onAutoCompleted((server) =>
+    const unsubscribe = yield* oauth.value.onAutoCompleted((server) =>
       Effect.gen(function* () {
         yield* mcpSessions.clearStartupFailures(
           (entry) => entry.name === server.name && entry.definedBy !== "agent",

@@ -835,8 +835,13 @@ it.live(
         Effect.provide(McpProviderSessions.layer),
       );
       yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment:gateway-test"),
         threadId: threadA,
         providerSessionId: "credential-a",
+        providerInstanceId: claude,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer session-a",
+        browserToolsAvailable: false,
         tools: agentTools(servers, []),
       });
       yield* mcpSessions.reportStartup(threadA, claude, "logs", { canDisable: true });
