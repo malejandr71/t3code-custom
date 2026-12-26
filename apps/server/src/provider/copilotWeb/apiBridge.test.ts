@@ -2146,6 +2146,55 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
   );
 
   NodeTest.it(
+    "caps tool schemas and tool results to what the bridge actually sends upstream",
+    () => {
+      const hugeSchemaTools = Array.from({ length: 139 }, (_, i) => ({
+        name: `mcp__plugin_${i}__tool`,
+        description: "d".repeat(2_000),
+        input_schema: {
+          type: "object",
+          properties: { path: { type: "string", description: "p".repeat(500) } },
+        },
+      }));
+      const payload = {
+        system: "You are Claude Code.",
+        tools: hugeSchemaTools,
+        messages: [
+          { role: "user", content: "Read the log." },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_big",
+                name: "Bash",
+                input: { command: "c".repeat(50_000) },
+              },
+            ],
+          },
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "toolu_big", content: "x".repeat(400_000) },
+            ],
+          },
+        ],
+      };
+      // tools <= 50K chars, tool_result <= 35K, replayed tool_use input <= 2K => ~21.8K tokens.
+      const tokens = estimateAnthropicRequestTokens(payload);
+      NodeAssert.ok(tokens < 25_000, `expected capped estimate < 25K tokens, got ${tokens}`);
+      NodeAssert.ok(tokens > 20_000, `expected capped parts to still count, got ${tokens}`);
+
+      // Plain conversation text is never capped, so Claude Code autocompact still fires on real growth.
+      const longChat = {
+        messages: Array.from({ length: 40 }, () => ({ role: "user", content: "m".repeat(20_000) })),
+      };
+      const chatTokens = estimateAnthropicRequestTokens(longChat);
+      NodeAssert.ok(chatTokens >= 200_000, `expected full conversation count, got ${chatTokens}`);
+    },
+  );
+
+  NodeTest.it(
     "passes Arabic progress status updates and flags ungrounded one-slide Arabic deck hallucinations",
     () => {
       const request = "راجع حالة تسجيل فيديو الدرس التالت";

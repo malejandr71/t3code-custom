@@ -257,43 +257,53 @@ function documentPageCount(block: Record<string, unknown>): number | undefined {
   return undefined;
 }
 
+const UNCOUNTED_REQUEST_KEYS = new Set([
+  "type",
+  "id",
+  "tool_use_id",
+  "cache_control",
+  "media_type",
+]);
+
 /**
- * Anthropic-shaped input token estimate shared by message_start, non-streaming usage and
- * count_tokens. Text counts chars / 4; images and documents count flat per-block costs so
- * base64 payloads (e.g. screenshots inside tool_result content) never inflate the estimate.
+ * Estimates prompt tokens as the bridge sends them (fitPrompt caps applied, JSON keys not counted);
+ * counting the raw request body made Claude Code's autocompact thrash.
  */
 export function estimateAnthropicRequestTokens(body: unknown): number {
-  let chars = 0;
   let fixedTokens = 0;
-  const walk = (node: unknown): void => {
-    if (node === null || node === undefined) return;
-    if (typeof node === "string") {
-      if (!isInlineBinaryString(node)) chars += node.length;
-      return;
-    }
-    if (typeof node === "number" || typeof node === "boolean") {
-      chars += String(node).length;
-      return;
-    }
+  const countChars = (node: unknown): number => {
+    if (node === null || node === undefined) return 0;
+    if (typeof node === "string") return isInlineBinaryString(node) ? 0 : node.length;
+    if (typeof node === "number" || typeof node === "boolean") return String(node).length;
     if (Array.isArray(node)) {
-      for (const item of node) walk(item);
-      return;
+      let sum = 0;
+      for (const item of node) sum += countChars(item);
+      return sum;
     }
-    if (typeof node !== "object") return;
+    if (typeof node !== "object") return 0;
     const obj = node as Record<string, unknown>;
     const type = typeof obj.type === "string" ? obj.type : undefined;
     if (type === "image") {
       fixedTokens += IMAGE_BLOCK_TOKENS;
-      return;
+      return 0;
     }
     if (type === "document") {
       const pages = documentPageCount(obj);
       fixedTokens += pages === undefined ? DOCUMENT_FALLBACK_TOKENS : DOCUMENT_PAGE_TOKENS * pages;
-      if (typeof obj.title === "string") chars += obj.title.length;
-      if (typeof obj.context === "string") chars += obj.context.length;
-      return;
+      return (
+        (typeof obj.title === "string" ? obj.title.length : 0) +
+        (typeof obj.context === "string" ? obj.context.length : 0)
+      );
     }
+    if (type === "tool_result") {
+      return Math.min(countChars(obj.content), MAX_TOOL_OUTPUT_CHARS);
+    }
+    if (type === "tool_use") {
+      return countChars(obj.name) + Math.min(countChars(obj.input), MAX_REPLAY_CHARS);
+    }
+    let sum = 0;
     for (const [key, value] of Object.entries(obj)) {
+      if (UNCOUNTED_REQUEST_KEYS.has(key)) continue;
       if (
         key === "data" &&
         type !== undefined &&
@@ -302,19 +312,17 @@ export function estimateAnthropicRequestTokens(body: unknown): number {
       ) {
         continue;
       }
-      chars += key.length + 4;
-      walk(value);
+      sum += countChars(value);
     }
+    return sum;
   };
   const root =
     typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined;
-  if (root) {
-    walk(root.system);
-    walk(root.messages);
-    walk(root.tools);
-  } else {
-    walk(body);
-  }
+  const chars = root
+    ? countChars(root.system) +
+      countChars(root.messages) +
+      Math.min(countChars(root.tools), Math.floor(MAX_PROMPT_CHARS * 0.5))
+    : countChars(body);
   return Math.max(1, Math.ceil(chars / 4) + fixedTokens);
 }
 
@@ -4222,6 +4230,9 @@ export async function startCopilotApiBridge(
         tools,
         prompt: built.text,
       });
+      log(
+        `[copilot-bridge] anthropic usage estimate (${backendKey}) on ${targetModel.id} (inputTokens=${approxInputTokens}, promptChars=${built.text.length}, newConversation=${built.newConversation})`,
+      );
       return built;
     };
 
