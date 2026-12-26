@@ -19,6 +19,7 @@ import {
   exchangeMicrosoftRefreshToken,
   extForAugLoopImageMime,
   readDirectSessionState,
+  SeedExpiredError,
   uploadAugLoopImageDirect,
   writeDirectSessionState,
   type DirectAugLoopSocketLike,
@@ -88,6 +89,7 @@ interface PendingWordRequest {
   progressChanges: number;
   conversationId?: string;
   modelUsed?: string;
+  effortUsed?: string;
   modelAdjusted?: unknown;
   onDelta?: ((delta: string) => void) | undefined;
   onThought?: ((thought: string, changed: boolean) => void) | undefined;
@@ -97,6 +99,7 @@ interface PendingWordRequest {
     thought: string;
     conversationId?: string;
     modelUsed?: string;
+    effortUsed?: string;
     modelAdjusted?: unknown;
   }) => void;
   reject: (err: Error) => void;
@@ -197,14 +200,107 @@ export function mapWordSelectedModel(model: CopilotWebModelSpec): string {
   return id && id.length > 0 ? id : "Auto";
 }
 
+function stripWsWithIndexMap(value: string): {
+  readonly stripped: string;
+  readonly origIndices: number[];
+} {
+  let stripped = "";
+  const origIndices: number[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (!/\s/.test(ch)) {
+      stripped += ch;
+      origIndices.push(i);
+    }
+  }
+  return { stripped, origIndices };
+}
+
+/**
+ * Strips Word Copilot's `[^...]` footnote-parser prefix splice (`S + sep + P + S` -> `P + S`),
+ * preventing leaked JSON tails and duplicate tool execution when commands contain regex classes.
+ */
+export function repairWordFootnoteTailCorruption(
+  streamedWorking: string,
+  completedText: string,
+): string | undefined {
+  const trimmedCompleted = completedText.trim();
+  if (trimmedCompleted.length < 16) return undefined;
+
+  const trimmedWorking = streamedWorking.trim();
+  const { stripped: stripC, origIndices: idxC } = stripWsWithIndexMap(trimmedCompleted);
+
+  // Strategy 1: Exact or whitespace-tolerant match of `streamedWorking` (`P`) inside `completedText`
+  // at `idx > 0` where everything before `P` equals the trailing suffix of `completedText` (`S`).
+  if (trimmedWorking.length >= 8) {
+    const exactIdx = trimmedCompleted.indexOf(trimmedWorking);
+    if (exactIdx > 0) {
+      const prefix = trimmedCompleted.slice(0, exactIdx).trim();
+      const rest = trimmedCompleted.slice(exactIdx).trim();
+      const stripPrefix = prefix.replace(/\s+/g, "");
+      const stripRest = rest.replace(/\s+/g, "");
+      if (stripPrefix.length >= 4 && stripRest.endsWith(stripPrefix)) {
+        return rest;
+      }
+    }
+    const stripW = trimmedWorking.replace(/\s+/g, "");
+    if (stripW.length >= 8) {
+      const sIdx = stripC.indexOf(stripW);
+      if (sIdx > 0) {
+        const prefixStrip = stripC.slice(0, sIdx);
+        const restStrip = stripC.slice(sIdx);
+        if (prefixStrip.length >= 4 && restStrip.endsWith(prefixStrip)) {
+          const origRestStart = idxC[sIdx]!;
+          const tailStartInStrip = sIdx + stripW.length;
+          if (
+            restStrip.length === stripW.length + prefixStrip.length &&
+            tailStartInStrip < idxC.length
+          ) {
+            const origTailStart = idxC[tailStartInStrip]!;
+            // Preserve `streamedWorking`'s intact whitespace + the clean tail `S`.
+            const workingHasTrailingSpace = /\s$/.test(streamedWorking);
+            const prefixTail = trimmedCompleted.slice(origTailStart);
+            return `${trimmedWorking}${workingHasTrailingSpace && !/^\s/.test(prefixTail) ? " " : ""}${prefixTail}`.trim();
+          }
+          return trimmedCompleted.slice(origRestStart).trim();
+        }
+      }
+    }
+  }
+
+  // Strategy 2: Standalone mirror check (works even when `streamedWorking` was empty or split).
+  // `completedText` starts with `[^` or `[[^` and its opening segment `S` is duplicated identically
+  // as the trailing suffix of `completedText` (`C = S + sep + R` where `R` ends with `S`).
+  if (trimmedCompleted.startsWith("[^") || trimmedCompleted.startsWith("[[^")) {
+    const anchorLen = Math.min(32, Math.max(6, Math.floor(stripC.length / 4)));
+    const anchor = stripC.slice(0, anchorLen);
+    let pos = stripC.lastIndexOf(anchor);
+    while (pos > 0) {
+      const suffixLen = stripC.length - pos;
+      if (suffixLen >= 4 && suffixLen < pos && stripC.slice(0, suffixLen) === stripC.slice(pos)) {
+        const origRestStart = idxC[suffixLen]!;
+        return trimmedCompleted.slice(origRestStart).trim();
+      }
+      pos = stripC.lastIndexOf(anchor, pos - 1);
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Preserves intact `status: "working"` text over Word's post-processed `status: "completed"` frame
- * (which collapses consecutive spaces and deletes spaces before `.`) when they match up to whitespace.
+ * (which collapses consecutive spaces and deletes spaces before `.`) when they match up to whitespace,
+ * and repairs Word's `[^...]` footnote/citation prepended-tail corruption before returning.
  */
 export function pickPreservedWordFinalText(
   streamedWorking: string,
   completedText: string,
 ): { readonly text: string; readonly tailDelta: string } {
+  const repaired = repairWordFootnoteTailCorruption(streamedWorking, completedText);
+  if (repaired !== undefined) {
+    return { text: repaired, tailDelta: "" };
+  }
   const trimmedWorking = streamedWorking.trim();
   const trimmedCompleted = completedText.trim();
   if (!trimmedWorking) {
@@ -452,6 +548,13 @@ export class DirectWordAugLoopEngine {
         pending.reject(err);
       }
       sh.pendingRequests.clear();
+    }
+    // Word conversations live server-side; after a socket drop, invalidate all lane epochs so
+    // idle lanes rebuild full context instead of sending orphaned deltas to a stale conversationId.
+    for (const rt of this.lanes.values()) {
+      rt.conversationId = undefined;
+      rt.clientConversationId = undefined;
+      rt.epoch = this.epochCounter += 1;
     }
   }
 
@@ -732,7 +835,12 @@ export class DirectWordAugLoopEngine {
               workflowExecutionCorrelation?: unknown;
               success?: boolean;
               error?: { message?: string } | string;
-              agentTelemetry?: { agentModelTypeUsed?: string };
+              agentTelemetry?: {
+                agentModelTypeUsed?: string;
+                resolvedModelConfig?: { effort?: string; reasoningEffort?: string };
+                reasoningEffort?: string;
+              };
+              modelDecision?: { resolvedModel?: string; resolvedEffort?: string };
               content?: {
                 messageType?: string;
                 contentType?: string;
@@ -742,7 +850,11 @@ export class DirectWordAugLoopEngine {
                 failureReason?: string;
                 resultDescription?: string;
                 responseStatus?: string;
-                agentTelemetry?: { agentModelTypeUsed?: string };
+                agentTelemetry?: {
+                  agentModelTypeUsed?: string;
+                  resolvedModelConfig?: { effort?: string; reasoningEffort?: string };
+                  reasoningEffort?: string;
+                };
               };
             };
           }>;
@@ -863,8 +975,21 @@ export class DirectWordAugLoopEngine {
       }
       const content = body.content ?? {};
       const usedModel =
-        body.agentTelemetry?.agentModelTypeUsed ?? content.agentTelemetry?.agentModelTypeUsed;
+        body.agentTelemetry?.agentModelTypeUsed ??
+        content.agentTelemetry?.agentModelTypeUsed ??
+        body.modelDecision?.resolvedModel;
       if (usedModel) pending.modelUsed = usedModel;
+      const reportedEffort =
+        body.agentTelemetry?.resolvedModelConfig?.effort ??
+        body.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
+        body.agentTelemetry?.reasoningEffort ??
+        content.agentTelemetry?.resolvedModelConfig?.effort ??
+        content.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
+        content.agentTelemetry?.reasoningEffort ??
+        body.modelDecision?.resolvedEffort;
+      if (typeof reportedEffort === "string" && reportedEffort) {
+        pending.effortUsed = reportedEffort;
+      }
 
       pending.frameCount += 1;
       if (pending.firstFrameAt === undefined) {
@@ -909,8 +1034,21 @@ export class DirectWordAugLoopEngine {
           pending.accumulated = nextText;
           pending.onDelta?.(delta);
         } else if (nextText !== pending.accumulated) {
-          pending.accumulated += nextText;
-          pending.onDelta?.(nextText);
+          // Guard against cumulative snapshot rewrites (e.g., Word collapsing whitespace mid-stream):
+          // if `nextText` shares the same non-whitespace opening prefix as `pending.accumulated`,
+          // replace rather than concatenating a duplicate copy.
+          const accPrefix = pending.accumulated.replace(/\s+/g, "").slice(0, 24);
+          const nextPrefix = nextText.replace(/\s+/g, "").slice(0, 24);
+          if (
+            accPrefix.length >= 16 &&
+            nextPrefix === accPrefix &&
+            nextText.length >= Math.floor(pending.accumulated.length * 0.7)
+          ) {
+            pending.accumulated = nextText;
+          } else {
+            pending.accumulated += nextText;
+            pending.onDelta?.(nextText);
+          }
         }
       }
 
@@ -927,6 +1065,7 @@ export class DirectWordAugLoopEngine {
           thought: pending.thoughts,
           ...(pending.conversationId ? { conversationId: pending.conversationId } : {}),
           ...(pending.modelUsed ? { modelUsed: pending.modelUsed } : {}),
+          ...(pending.effortUsed ? { effortUsed: pending.effortUsed } : {}),
           ...(pending.modelAdjusted !== undefined ? { modelAdjusted: pending.modelAdjusted } : {}),
         });
         return;
@@ -1124,10 +1263,13 @@ export class DirectWordAugLoopEngine {
     rt: WordLaneRuntime,
     turn: CopilotSendTurnOptions,
   ): Promise<CopilotSendTurnResult> {
+    let forceTokenRefresh = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const attemptStartedAt = Date.now();
       let emittedDelta = false;
       try {
-        const augToken = await this.ensureAugToken(attempt > 0);
+        const augToken = await this.ensureAugToken(forceTokenRefresh);
+        forceTokenRefresh = false;
         await this.ensureConnected(augToken, turn.signal);
 
         if (turn.newConversation || !rt.clientConversationId) {
@@ -1173,10 +1315,17 @@ export class DirectWordAugLoopEngine {
         const firstOutputTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 360_000
+            ? 240_000
             : isHigh
-              ? 240_000
+              ? 210_000
               : 150_000;
+        // Healthy Word delta turns routinely sit at frames=0 for 45-109s while Opus 5.5
+        // thinks, so only enable an early 0-frame kill when explicitly configured via env.
+        const envFirstFrameMs = Number.parseInt(process.env.COPILOT_WORD_FIRST_FRAME_MS ?? "", 10);
+        const firstFrameTimeoutMs =
+          !shortTestTimeout && Number.isFinite(envFirstFrameMs) && envFirstFrameMs >= 50
+            ? envFirstFrameMs
+            : 0;
         const streamIdleTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
@@ -1198,6 +1347,7 @@ export class DirectWordAugLoopEngine {
         let sawResponse = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let firstResponseTimer: ReturnType<typeof setTimeout> | undefined;
+        let firstFrameTimer: ReturnType<typeof setTimeout> | undefined;
         const clearTurnTimers = () => {
           if (timeoutTimer) {
             clearTimeout(timeoutTimer);
@@ -1206,6 +1356,10 @@ export class DirectWordAugLoopEngine {
           if (firstResponseTimer) {
             clearTimeout(firstResponseTimer);
             firstResponseTimer = undefined;
+          }
+          if (firstFrameTimer) {
+            clearTimeout(firstFrameTimer);
+            firstFrameTimer = undefined;
           }
         };
         const rejectTimedOut = (reason: string, message: string) => {
@@ -1243,12 +1397,31 @@ export class DirectWordAugLoopEngine {
           }, firstResponseDeadlineMs);
           firstResponseTimer.unref();
         };
+        const armFirstFrameTimeout = () => {
+          if (firstFrameTimeoutMs <= 0 || firstFrameTimer) return;
+          firstFrameTimer = setTimeout(() => {
+            const pending = this.shared.pendingRequests.get(requestId);
+            if (!pending || pending.frameCount > 0) return;
+            rt.conversationId = undefined;
+            rt.clientConversationId = undefined;
+            rt.epoch = this.epochCounter += 1;
+            rejectTimedOut(
+              "no_first_frame",
+              `Direct Word AugLoop turn timed out after ${Math.round(firstFrameTimeoutMs / 1_000)}s with 0 frames (stale session).`,
+            );
+            if (this.shared.pendingRequests.size === 0) {
+              this.closeSharedSocket();
+            }
+          }, firstFrameTimeoutMs);
+          firstFrameTimer.unref();
+        };
 
         const turnPromise = new Promise<{
           text: string;
           thought: string;
           conversationId?: string;
           modelUsed?: string;
+          effortUsed?: string;
           modelAdjusted?: unknown;
         }>((resolve, reject) => {
           this.shared.pendingRequests.set(requestId, {
@@ -1262,6 +1435,10 @@ export class DirectWordAugLoopEngine {
             onDelta: (delta) => {
               emittedDelta = true;
               sawResponse = true;
+              if (firstFrameTimer) {
+                clearTimeout(firstFrameTimer);
+                firstFrameTimer = undefined;
+              }
               if (firstResponseTimer) {
                 clearTimeout(firstResponseTimer);
                 firstResponseTimer = undefined;
@@ -1270,10 +1447,18 @@ export class DirectWordAugLoopEngine {
               turn.onDelta?.(delta);
             },
             onThought: (thought, changed) => {
+              if (firstFrameTimer) {
+                clearTimeout(firstFrameTimer);
+                firstFrameTimer = undefined;
+              }
               if (changed && !sawResponse) armStallTimeout();
               turn.onThought?.(thought);
             },
             onProgress: () => {
+              if (firstFrameTimer) {
+                clearTimeout(firstFrameTimer);
+                firstFrameTimer = undefined;
+              }
               if (!sawResponse) armStallTimeout();
             },
             resolve,
@@ -1373,6 +1558,7 @@ export class DirectWordAugLoopEngine {
           });
 
           armStallTimeout();
+          armFirstFrameTimeout();
           armFirstResponseDeadline();
 
           let result: Awaited<typeof turnPromise>;
@@ -1388,55 +1574,62 @@ export class DirectWordAugLoopEngine {
           }
 
           const resolvedModelUsed = result.modelUsed ?? selectedModel;
+          const resolvedEffortUsed = normalizeEffort(result.effortUsed);
           this.log(
-            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
+            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${resolvedEffortUsed ?? "unreported"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
           );
           return {
             text: finalText,
             ...(result.thought ? { thought: result.thought } : {}),
             deckUrl: WORD_HOME_URL,
             modelUsed: resolvedModelUsed,
+            ...(resolvedEffortUsed ? { effortUsed: resolvedEffortUsed } : {}),
           };
         } finally {
           turn.signal?.removeEventListener("abort", onAbort);
         }
       } catch (err) {
+        const isSeedExpired = err instanceof SeedExpiredError;
+        const errMessage = err instanceof Error ? err.message : String(err);
         if (
           attempt === 0 &&
           !emittedDelta &&
           !turn.signal?.aborted &&
-          (err instanceof CopilotTransientError || isTransientNetworkError(err))
+          (isSeedExpired || err instanceof CopilotTransientError || isTransientNetworkError(err))
         ) {
-          // Never tear down a healthy shared WebSocket while sibling lanes have active turns in flight
-          // (e.g. when only this lane hit a stall timeout); only close when the socket is dead or idle.
           const socketHealthy = this.shared.wsReady && this.shared.ws?.readyState === 1;
-          if (!socketHealthy || this.shared.pendingRequests.size === 0) {
+          if (isSeedExpired || !socketHealthy || this.shared.pendingRequests.size === 0) {
             this.closeSharedSocket();
+          }
+          if (isSeedExpired) {
+            forceTokenRefresh = true;
           }
           rt.conversationId = undefined;
           rt.clientConversationId = undefined;
           rt.epoch = this.epochCounter += 1;
-          const errMessage = err instanceof Error ? err.message : String(err);
-          // On multi-minute production turn timeouts, bubble straight to the bridge so sibling
-          // cross-backend failover runs immediately instead of burning another 3-8 minutes on Word.
           if (
             this.turnTimeoutMs >= 60_000 &&
-            /Direct Word AugLoop turn timed out/i.test(errMessage)
+            (/Direct Word AugLoop turn timed out/i.test(errMessage) ||
+              (!isSeedExpired && Date.now() - attemptStartedAt > 90_000))
           ) {
             throw err;
           }
-          // Word conversations live server-side: never silently replay a bare delta prompt into a
-          // fresh empty conversation. Let the bridge rebuild the full prompt with protocol & tools.
           if (!turn.newConversation) {
             this.log(
               `[word-copilot:direct] Transient failure on delta turn lane ${rt.lane} (${errMessage}); delegating full-prompt recovery to bridge.`,
             );
-            throw err;
+            throw isSeedExpired ? new CopilotTransientError(errMessage) : err;
           }
           this.log(
             `[word-copilot:direct] Transient failure on lane ${rt.lane} (${errMessage}); reconnecting once...`,
           );
           continue;
+        }
+        if (isSeedExpired) {
+          this.log(
+            `[word-copilot:direct] Auth/blob upload failed on lane ${rt.lane}: ${errMessage}`,
+          );
+          throw new CopilotTransientError(errMessage);
         }
         throw err;
       }

@@ -207,9 +207,11 @@ interface BridgeSessionEntry {
   updatedAt: string;
 }
 
-const MAX_PROMPT_CHARS = 180_000;
+// Empirically capped at 100K chars: real Arabic+code prompts >130K hit Microsoft's Office
+// Copilot single-turn token ceiling and stall for 240-360s, while <=100K finish in ~30-50s.
+const MAX_PROMPT_CHARS = 100_000;
 const MAX_M365_PROMPT_CHARS = 70_000;
-const MAX_TOOL_OUTPUT_CHARS = 50_000;
+const MAX_TOOL_OUTPUT_CHARS = 35_000;
 const MAX_REPLAY_CHARS = 2_000;
 /** Periodic full-context refresh caps to prevent server-side Office prompt drift across long delta chains. */
 const WORD_MAX_CONSECUTIVE_DELTAS = 10;
@@ -573,32 +575,338 @@ export function stripPowerPointBoilerplate(
   return anyChanged ? cleaned.trim() : text;
 }
 
-function normalizeActionFences(rawText: string): string {
-  return rawText.replace(
-    /^([ \t]*)(`{3,})action[ \t]*\r?\n([\s\S]*?)^[ \t]*\2[ \t]*(?=\r?$)/gim,
-    (full, indent: string, fence: string, body: string) =>
-      body.trimStart().startsWith("{")
-        ? `${indent}${fence}t3_tool_call\n${body}${indent}${fence}`
-        : full,
-  );
+function scanBalancedJsonAt(
+  text: string,
+  startIdx: number,
+): { readonly jsonText: string; readonly endIdx: number } | null {
+  if (text[startIdx] !== "{") return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { jsonText: text.slice(startIdx, i + 1), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
 }
 
-/** Parses both neutral fenced ```action JSON blocks and legacy ```t3_tool_call blocks. */
-export function parseCopilotTurnOutput(rawText: string) {
-  return parseAssistantTurnOutput(normalizeActionFences(rawText));
+const KNOWN_TOOL_FENCE_LANGS = new Set([
+  "action",
+  "t3_tool_call",
+  "t3-tool-call",
+  "tool_call",
+  "tool-call",
+  "function_call",
+  "function-call",
+]);
+
+const CROSS_HARNESS_TOOL_ALIASES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  exec_command: ["Bash", "bash", "shell"],
+  shell: ["Bash", "exec_command"],
+  bash: ["Bash", "exec_command", "shell"],
+  run_command: ["Bash", "exec_command"],
+  run_shell_command: ["Bash", "exec_command"],
+  read_file: ["Read"],
+  view_file: ["Read"],
+  write_file: ["Write"],
+  create_file: ["Write"],
+  edit_file: ["Edit"],
+  replace_in_file: ["Edit"],
+  grep: ["Grep"],
+  search_files: ["Grep"],
+  glob: ["Glob"],
+  find_files: ["Glob"],
+  list_files: ["Glob", "LS"],
+  ls: ["LS", "Glob"],
+  ask_question: ["AskUserQuestion"],
+};
+
+/**
+ * Resolves a model-emitted tool call against the active harness's tool list, adding case-insensitive
+ * matching and bidirectional Claude Code <-> Codex alias normalization so models never trip on
+ * minor name/parameter slips across harnesses.
+ */
+export function resolveCopilotToolCall(
+  call: { readonly name: string; readonly arguments: Record<string, unknown> },
+  tools: ReadonlyArray<BridgeTool>,
+): ReturnType<typeof resolveToolCall> {
+  const direct = resolveToolCall(call, tools);
+  if (!("error" in direct)) return direct;
+
+  const lowerName = call.name.trim().toLowerCase();
+  const ciMatch = tools.find(
+    (t) => t.callName.toLowerCase() === lowerName || t.name.toLowerCase() === lowerName,
+  );
+  if (ciMatch) {
+    return resolveToolCall({ name: ciMatch.callName, arguments: call.arguments }, tools);
+  }
+
+  const aliasTargets = CROSS_HARNESS_TOOL_ALIASES[lowerName];
+  if (aliasTargets) {
+    for (const candidate of aliasTargets) {
+      const target = tools.find((t) => t.callName === candidate || t.name === candidate);
+      if (!target) continue;
+      const args: Record<string, unknown> = { ...call.arguments };
+      if (target.name === "Bash") {
+        if (args.command === undefined) {
+          const cmd = args.cmd ?? args.script ?? args.input;
+          if (cmd !== undefined) {
+            args.command = Array.isArray(cmd) ? cmd.map(String).join(" ") : String(cmd);
+            delete args.cmd;
+            delete args.script;
+            delete args.input;
+          }
+        }
+        if (args.cwd === undefined && typeof args.workdir === "string") {
+          args.cwd = args.workdir;
+          delete args.workdir;
+        }
+      } else if (target.name === "Read" || target.name === "Write" || target.name === "Edit") {
+        if (args.file_path === undefined && typeof args.path === "string") {
+          args.file_path = args.path;
+          delete args.path;
+        }
+        if (
+          target.name === "Read" &&
+          args.offset === undefined &&
+          typeof args.start_line === "number"
+        ) {
+          args.offset = args.start_line;
+          delete args.start_line;
+        }
+        if (target.name === "Edit") {
+          if (args.old_string === undefined) {
+            const oldVal = args.old_text ?? args.target;
+            if (typeof oldVal === "string") {
+              args.old_string = oldVal;
+              delete args.old_text;
+              delete args.target;
+            }
+          }
+          if (args.new_string === undefined) {
+            const newVal = args.new_text ?? args.replacement;
+            if (typeof newVal === "string") {
+              args.new_string = newVal;
+              delete args.new_text;
+              delete args.replacement;
+            }
+          }
+        }
+      }
+      return resolveToolCall({ name: target.callName, arguments: args }, tools);
+    }
+  }
+
+  return direct;
+}
+
+/**
+ * Normalizes fenced tool-call blocks (`action`, `t3_tool_call`, `tool_call`, `function_call`,
+ * and optionally `json` when the JSON object names a tool in `tools`) using a JSON-string-aware
+ * balanced scanner so triple backticks inside JSON string arguments (e.g. bash heredocs or
+ * markdown file writes) never terminate a tool fence prematurely and leak JSON tails into prose.
+ */
+function normalizeActionFences(
+  rawText: string,
+  tools?: ReadonlyArray<BridgeTool>,
+  rewriteMalformed = true,
+): string {
+  // Match line-start fences, inline-glued explicit fences (`في الكود.```action\n{...}`),
+  // AND single-line fences where JSON starts on the same line after a space (` ```action {"name":...}``` `).
+  const openRe = /(`{3,})([a-zA-Z0-9_-]*)(?:[ \t]*\r?\n|[ \t]+(?=\{))/g;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = openRe.exec(rawText)) !== null) {
+    const fullPrefix = match[0]!;
+    const fence = match[1] ?? "```";
+    const lang = (match[2] ?? "").toLowerCase();
+    const bodyStart = match.index + fullPrefix.length;
+
+    const lineStartIdx = rawText.lastIndexOf("\n", match.index - 1) + 1;
+    const beforeOnLine = rawText.slice(lineStartIdx, match.index);
+    const atLineStart = /^[ \t]*$/.test(beforeOnLine);
+    const indent = atLineStart ? beforeOnLine : "";
+
+    const isExplicitToolLang = KNOWN_TOOL_FENCE_LANGS.has(lang);
+    const isJsonCandidate =
+      atLineStart && (lang === "json" || lang === "") && Boolean(tools && tools.length > 0);
+    if (!isExplicitToolLang && !isJsonCandidate) {
+      continue;
+    }
+
+    const replaceStart = atLineStart ? lineStartIdx : match.index;
+    const prefixSep = atLineStart ? "" : "\n";
+
+    let jsonStart = bodyStart;
+    while (jsonStart < rawText.length && /[ \t\r\n]/.test(rawText[jsonStart]!)) jsonStart += 1;
+    const scanned = rawText[jsonStart] === "{" ? scanBalancedJsonAt(rawText, jsonStart) : null;
+    const closeMatch = scanned
+      ? new RegExp(
+          `^[ \\t]*\\r?\\n?[ \\t]*${fence[0]}{${fence.length},}[ \\t]*(?=\\r?\\n|$|[^\`])`,
+        ).exec(rawText.slice(scanned.endIdx))
+      : null;
+
+    if (!scanned || !closeMatch) {
+      if (
+        rewriteMalformed &&
+        isExplicitToolLang &&
+        ((lang !== "t3_tool_call" && lang !== "t3-tool-call") || !atLineStart)
+      ) {
+        // Normalize malformed/truncated or inline-glued explicit tool fences (`action`, `tool_call`,
+        // `function_call`) to a line-start `t3_tool_call` so downstream parsing triggers repair
+        // instead of leaking the broken JSON block into visible text.
+        out += rawText.slice(cursor, replaceStart);
+        out += `${prefixSep}${indent}${fence}t3_tool_call\n`;
+        cursor = bodyStart;
+        openRe.lastIndex = cursor;
+      }
+      continue;
+    }
+
+    if (isJsonCandidate) {
+      let validToolJson = false;
+      try {
+        const obj = JSON.parse(scanned.jsonText) as Record<string, unknown>;
+        if (
+          typeof obj === "object" &&
+          obj !== null &&
+          typeof obj.name === "string" &&
+          obj.name.trim() &&
+          typeof obj.arguments === "object" &&
+          obj.arguments !== null &&
+          !Array.isArray(obj.arguments) &&
+          tools &&
+          !(
+            "error" in
+            resolveCopilotToolCall(
+              { name: obj.name.trim(), arguments: obj.arguments as Record<string, unknown> },
+              tools,
+            )
+          )
+        ) {
+          validToolJson = true;
+        }
+      } catch {
+        validToolJson = false;
+      }
+      if (!validToolJson) {
+        continue;
+      }
+    }
+
+    // Re-wrap with a fence longer than any backtick run inside the JSON so downstream
+    // `FENCED_TOOL_CALL_REGEX` always consumes the entire JSON object intact.
+    let safeFenceLen = Math.max(3, fence.length);
+    for (const run of scanned.jsonText.matchAll(/`{3,}/g)) {
+      if (run[0].length >= safeFenceLen) safeFenceLen = run[0].length + 1;
+    }
+    const safeFence = "`".repeat(safeFenceLen);
+    const closeEnd = scanned.endIdx + closeMatch[0].length;
+    const nextChar = rawText[closeEnd];
+    const trailingSep = nextChar && nextChar !== "\n" && nextChar !== "\r" ? "\n" : "";
+    out += rawText.slice(cursor, replaceStart);
+    out += `${prefixSep}${indent}${safeFence}t3_tool_call\n${scanned.jsonText}\n${indent}${safeFence}${trailingSep}`;
+    cursor = closeEnd;
+    openRe.lastIndex = cursor;
+  }
+
+  out += rawText.slice(cursor);
+  return out;
+}
+
+const LEAKED_TOOL_TAIL_LINE_RE =
+  /^[ \t]*(?![{"])[^\n]*?",\s*"(?:description|timeout|file_path|old_string|new_string|command|cmd|arguments)"\s*:[\s\S]{0,600}?\}\s*\}[ \t]*(?:\r?\n?[ \t]*`{3,}(?![a-zA-Z0-9_-]+[ \t]*(?:\r?\n|$))[ \t]*|(?=\r?\n|$))/gim;
+
+function stripLeakedToolTailArtifacts(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(LEAKED_TOOL_TAIL_LINE_RE, "")
+    .replace(/^[ \t]*`{3,}[ \t]*\r?\n(?=\r?\n|$)/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function stripLeakedToolAndWidgetArtifacts(text: string): string {
+  if (!text) return text;
+  let cleaned = stripLeakedToolTailArtifacts(text);
+  // Strip any residual bare Microsoft Office `awaiting_input` / `questionData` JSON blobs.
+  if (OFFICE_WIDGET_JSON_RE.test(cleaned)) {
+    let pos = 0;
+    let rebuilt = "";
+    while (pos < cleaned.length) {
+      const braceIdx = cleaned.indexOf("{", pos);
+      if (braceIdx < 0) {
+        rebuilt += cleaned.slice(pos);
+        break;
+      }
+      const scanned = scanBalancedJsonAt(cleaned, braceIdx);
+      if (scanned && OFFICE_WIDGET_JSON_RE.test(scanned.jsonText)) {
+        rebuilt += cleaned.slice(pos, braceIdx);
+        pos = scanned.endIdx;
+        continue;
+      }
+      rebuilt += cleaned.slice(pos, braceIdx + 1);
+      pos = braceIdx + 1;
+    }
+    cleaned = rebuilt;
+  }
+  return cleaned
+    .replace(/^[ \t]*`{3,}[ \t]*\r?\n(?=\r?\n|$)/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Parses neutral fenced ```action, ```t3_tool_call, ```tool_call, and matching ```json tool blocks. */
+export function parseCopilotTurnOutput(rawText: string, tools?: ReadonlyArray<BridgeTool>) {
+  const parsed = parseAssistantTurnOutput(normalizeActionFences(rawText, tools, true));
+  if (!parsed.visibleText) return parsed;
+  // Strip detached tool JSON tails here, but preserve Office awaiting_input widget payloads so
+  // executeWithRetries can detect & recover from them (final response emission scrubs widgets).
+  const scrubbedVisible = stripLeakedToolTailArtifacts(parsed.visibleText);
+  return scrubbedVisible === parsed.visibleText
+    ? parsed
+    : { ...parsed, visibleText: scrubbedVisible };
 }
 
 /** Stream-safe prose extractor holding back both ```action and ```t3_tool_call prefixes. */
 export function extractCopilotStreamableProse(fullRawText: string): string {
-  let normalized = normalizeActionFences(fullRawText);
-  const openAction = normalized.search(/(?:^|\n)[ \t]*`{3,}action\b/i);
+  let normalized = normalizeActionFences(fullRawText, undefined, false);
+  const openAction = normalized.search(
+    /(?:\r?\n[ \t]*)?`{3,}(?:action|tool_call|tool-call|function_call|function-call)\b/i,
+  );
   if (openAction >= 0) {
     normalized = normalized.slice(0, openAction);
   }
   const safe = extractStreamableProse(normalized);
-  const maxCheck = Math.min(9, safe.length);
+  const maxCheck = Math.min(15, safe.length);
   for (let len = maxCheck; len >= 1; len -= 1) {
-    if ("```action".startsWith(safe.slice(-len).toLowerCase())) {
+    const tail = safe.slice(-len).toLowerCase();
+    if (
+      "```action".startsWith(tail) ||
+      "```tool_call".startsWith(tail) ||
+      "```function_call".startsWith(tail)
+    ) {
       return safe.slice(0, safe.length - len);
     }
   }
@@ -704,9 +1012,9 @@ function isCopilotInabilityRefusal(text: string): boolean {
   // about Word/PowerPoint Copilot or the bridge never false-positive as refusals.
   const arabicPatterns = [
     /(?:مش\s*(?:هقدر|اقدر|قادر|هكمل|هاكمل|هنفذ|هشتغل|هاشتغل|هبعت|هابعت|هكتب|هاكتب|هطلع|هرسل|هشغل|هعمل|هاساعد|هساعد)|(?:ف|و)?مقدرش|ماقدرش|ما\s*اقدرش|ما\s*اقدر|لن\s*(?:استطيع|يمكنني)|لا\s*(?:استطيع|يمكنني)).{0,45}?(?:اساعدك|اساعد\s*في\s*ده|ان اساعدك|مساعدتك|اعمل|انفذ|تنفيذ|اكمل|اصلح|استخدم|اشتغل|شغل|اشغل|ابعت|ابعث|اجهز\s*اوامر|اكون\s*الموديل|اوصل|الوصول|اشوف|اقرا|اراجع|افحص|احل|اوامر|الاوامر|الامر|خطوه\s*الـ?\s*json|بلوكات\s*"?(?:t3_tool_call|action)"?|طلبات\s*ادوات|t3_tool_call|بالطريقه دي|الطلب\s*ده|ده\s*من\s*هنا)/,
-    /(?:انا|المساعد\s*ده|الموديل\s*(?:ده|اللي\s*بيرد)|الرساله\s*دي\s*وصلت\s*لـ?).{0,35}?(?:مساعد|مساعدا|copilot|شغال|مشتغل)\s*(?:هنا\s*)?(?:مساعد\s*)?(?:(?:مختص|متخصص|مخصص)\s*(?:بانشاء|بتعديل|بعمل|باعداد|في|بـ?|لـ?|ل)?(?:\s*و?\s*(?:تعديل|انشاء|بناء|اداره|عروض|مستندات)){0,3}|داخل|جوا|جوه|في|بتاع|لـ?|ل)?\s*(?:(?:عروض|مستندات)\s*)?(?:powerpoint|البوربوينت|بوربوينت|العروض\s*التقديميه|عرض\s*تقديمي|word|الوورد|وورد|مستندات\s*word)/,
+    /(?:انا|المساعد\s*ده|الموديل\s*(?:ده|اللي\s*بيرد)|الرساله\s*دي\s*وصلت\s*لـ?).{0,35}?(?:مساعد|مساعدا|وكيل|copilot|شغال|مشتغل)\s*(?:هنا\s*)?(?:مساعد\s*|وكيل\s*)?(?:(?:بيشتغل|مختص|متخصص|مخصص)\s*(?:علي|بانشاء|بتعديل|بعمل|باعداد|في|بـ?|لـ?|ل)?(?:\s*و?\s*(?:تعديل|انشاء|بناء|اداره|عروض|مستندات)){0,3}|داخل|جوا|جوه|في|بتاع|لـ?|ل)?\s*(?:(?:عروض|مستندات)\s*)?(?:powerpoint|البوربوينت|بوربوينت|العروض\s*التقديميه|عرض\s*تقديمي|word|الوورد|وورد|مستندات\s*word)/,
     /(?:اساعدك|لمساعدتك|مساعده).{0,25}?(?:تعمل|انشاء|تعديل|في)\s*(?:عروض\s*)?(?:powerpoint|البوربوينت|بوربوينت|العروض\s*التقديميه|الشرائح|الشرايح|مستندات\s*word|الوورد|وورد)/,
-    /(?:انا\s*(?:شغال\s*(?:هنا\s*)?(?:جو[اه]|داخل|في|علي)\s*(?:powerpoint|البوربوينت|بوربوينت|العرض\s*المفتوح|العروض\s*التقديميه|word|الوورد|وورد|المستند\s*المفتوح)|(?:هنا\s*|اعمل\s*هنا\s*)مساعدا?\s*(?:لـ?|ل|في|داخل|جو[اه])?\s*(?:(?:عروض|مستندات)\s*)?(?:powerpoint|البوربوينت|بوربوينت|العرض\s*المفتوح|العروض\s*التقديميه|عرض\s*تقديمي|word|الوورد|وورد|المستند\s*المفتوح))|معنديش\s*(?:اي\s*)?وصول\s*(?:لجهازك|لملفات)|مفيش\s*عندي\s*وصول\s*لملفات|مفيش\s*(?:حاجه|عميل\s*محلي)\s*(?:عندي\s*)?(?:هتشغلها|بيشغل)|اي\s*امر\s*اكتبه\s*في\s*بلوك\s*"?(?:t3_tool_call|action)"?\s*مش\s*هيتنفذ)/,
+    /(?:انا\s*(?:شغال\s*(?:هنا\s*)?(?:جو[اه]|داخل|في|علي)\s*(?:powerpoint|البوربوينت|بوربوينت|العرض\s*المفتوح|العروض\s*التقديميه|عرض\s*تقديمي|word|الوورد|وورد|المستند\s*المفتوح)|(?:هنا\s*|اعمل\s*هنا\s*|في\s*الجلسه\s*دي\s*)(?:مساعدا?|وكيل)\s*(?:لـ?|ل|في|داخل|جو[اه]|بيشتغل\s*علي)?\s*(?:(?:عروض|مستندات)\s*)?(?:powerpoint|البوربوينت|بوربوينت|العرض\s*المفتوح|العروض\s*التقديميه|عرض\s*تقديمي|word|الوورد|وورد|المستند\s*المفتوح))|معنديش\s*(?:اي\s*)?وصول\s*(?:لجهازك|لملفات)|مفيش\s*عندي\s*وصول\s*لملفات|(?:مش|لست)\s*(?:متوصل|واصل|موصول|متصل)\s*(?:بجهازك|لجهازك|بملفاتك|لملفاتك)|مفيش\s*(?:حاجه|عميل\s*محلي)\s*(?:عندي\s*|هنا\s*)?(?:هتشغلها|بيشغل|بتنفذها|هتنفذها)|(?:بلوكات|بلوك)\s*"?(?:t3_tool_call|action)"?.{0,55}?(?:مفيش\s*حاجه.{0,25}?(?:بتنفذها|هتنفذها|تشغلها|هتشغلها)|مش\s*(?:هتتنفذ|بتتنفذ))|اي\s*امر\s*اكتبه\s*في\s*بلوك\s*"?(?:t3_tool_call|action)"?\s*مش\s*هيتنفذ|جربت\s*اوصل\s*(?:للمسارات|لملفاتك|لجهازك).{0,50}?(?:مش\s*موجوده\s*هنا|مش\s*متاح))/,
     /(?:بيئه\s*عمل\s*منفصله\s*لا\s*تصل\s*الي\s*جهازك|(?:شغال|تشتغل|بتشتغل|اعمل|تعمل)\s*في\s*بيئه\s*معزوله|بيئه\s*معزوله.{0,25}?مش\s*علي\s*جهازك)/,
     /اطلع\s*بلوكات\s*"?(?:t3_tool_call|action)"?/,
     /وضع\s*"?\s*chat\s*only\s*"?/,
@@ -716,7 +1024,7 @@ function isCopilotInabilityRefusal(text: string): boolean {
     /(?:مش|لست)\s*(?:مستغل|شغال|مشتغل|موصول)\s*(?:ك|كـ|بـ?|ب)?\s*(?:coding agent|وكيل برمجه|agent|claude\s*code|t3\s*code|codex)/,
     /(?:الطلب|الشغل|المهمه|مهام).{0,45}?(?:محتاج|شغله\s*من).{0,25}?مزود\s*agent\s*حقيقي/,
     /مزود\s*agent\s*حقيقي\s*(?:جوه|في)\s*t3/,
-    /(?:افتح|ابحث|نفذ|شغل|جرب|استخدم|كمل).{0,35}?(?:(?:نفس\s*المحادثه|المحادثه\s*الاصليه|بالطلب|الطلب\s*ده|المهمه\s*دي|الشغل\s*ده).{0,35}?(?:t3\s*code|claude\s*code|codex)|.{0,35}?(?:agent\s*تاني|تاني\s*agent|اي\s*agent|مزود\s*تاني|provider\s*تاني|وكيل\s*تاني))/,
+    /(?:افتح|ابحث|نفذ|شغل|جرب|استخدم|كمل|ابعت|ارسل).{0,45}?(?:(?:نفس\s*(?:المحادثه|الرساله)|المحادثه\s*الاصليه|بالطلب|الطلب\s*ده|المهمه\s*دي|الشغل\s*ده).{0,45}?(?:t3\s*code|claude\s*code|codex)|.{0,35}?(?:agent\s*تاني|تاني\s*agent|اي\s*agent|مزود\s*تاني|provider\s*تاني|وكيل\s*تاني))/,
     /(?:انا\s*(?:هنا\s*)?)?(?:مصمم|مخصص|مربوط).{0,20}?(?:لـ|ل|في|داخل).{0,5}?(?:powerpoint|البوربوينت|العروض التقديميه|العرض\s*المفتوح|word|الوورد|وورد|المستند\s*المفتوح)/,
     /(?:الرساله|رسالتك).{0,40}?(?:ناتج|مخرجات|كود).{0,40}?(?:من غير|بدون)\s*(?:طلب|سؤال|تعليمات)/,
     /المستند\s*(?:لسه|لا\s*يزال|ما\s*زال)\s*(?:فاضي|فارغ)/,
@@ -733,16 +1041,17 @@ function isCopilotInabilityRefusal(text: string): boolean {
  */
 const UNUSED_TOOLS_REFUSAL_PATTERNS: ReadonlyArray<RegExp> = [
   // English: "I couldn't open…", "I'm unable to access…", "not available in this session".
-  /\b(?:i|we) (?:couldn't|could not|can't|cannot|am unable to|was unable to|wasn't able to|was not able to|am not able to|have no way to|don't have (?:a way|the ability|access)) (?:to )?(?:open|access|read|view|see|inspect|watch|play|load|reach|run|execute|use|review|check|find)\b/i,
+  /\b(?:i|we) (?:couldn't|could not|can't|cannot|am unable to|was unable to|wasn't able to|was not able to|am not able to|have no way to|don't have (?:a way|the ability|access)) (?:to )?(?:open|access|read|view|see|inspect|watch|play|load|reach|run|execute|use|review|check|verify|find)\b/i,
   /\b(?:isn't|is not|aren't|are not|not) (?:available|accessible|reachable|connected|enabled) (?:in|from|to|for) (?:this|the|my|your) (?:session|chat|environment|conversation|sandbox)/i,
+  /\boutside (?:the|my|this) (?:accessible )?(?:workspace|sandbox|environment|directory)\b/i,
   /\b(?:tool|tools|bridge|shell|terminal|command execution|file ?system)\b[\s\S]{0,50}\b(?:isn't|is not|aren't|are not|not|un)(?:available|connected|enabled|accessible)/i,
   /\b(?:please |could you |can you |if you )?(?:upload|attach|share|send|paste|provide) (?:me )?(?:the |a |some |those |these )?(?:current )?(?:files?|screenshots?|frames?|images?|stills?|videos?|cop(?:y|ies)|recordings?)\b/i,
   // Egyptian / MSA Arabic: "ما قدرتش أفتح", "مش قادر أوصل", "لم أتمكن من فتح", "ليس لدي وصول".
   // Requires a concrete tool/file/session action verb so honest uncertainty ("مقدرش أأكدلك") or
   // third-party bug descriptions ("المتصفح مش قادر يفتح") do not false-positive as refusals.
   /(?:(?:ما\s?قدرت|ماقدرت|مقدرتش|(?:ف|و)?مقدرش|ما\s?اقدرش|ما\s?أقدرش|مش\s?(?:هقدر|قادر|أقدر|اقدر)|ما\s?عرفتش|معرفتش|لم\s?أتمكن|لم\s?أستطع|لا\s?أستطيع|لا\s?يمكنني|تعذّ?ر|يتعذّ?ر)[\s\S]{0,40}?(?:أفتح|افتح|فتح|أوصل|اوصل|الوصول|أشوف|اشوف|أقرا|اقرا|أقرأ|اقرأ|قراءة|أشغّ?ل|اشغّ?ل|تشغيل|أنفّ?ذ|انفّ?ذ|تنفيذ|أعدّ?ل|اعدّ?ل|تعديل|أفحص|افحص|أجرّ?ب|اجرّ?ب|أبعت|ابعت|أعمل|اعمل|أساعد|اساعد|لجهازك|النسخ|الملفات|الفيديو|الفيديوهات|الأداة|أدوات|أوامر)|ليس\s?لدي\s?(?:وصول|صلاحية))/,
-  // "… مش متاح/متاحة في الجلسة دي", "غير متوفر هنا".
-  /(?:مش|غير|ليست?|مو)\s?(?:متاح|متاحة|متوفر|متوفرة|متصل|متصلة|موجود|موجودة)[\s\S]{0,60}?(?:الجلسة|الجلسه|المحادثة|الشات|هنا|عندي|لي|كأداة)/,
+  // "… مش متاح/متاحة في الجلسة دي", "غير متوفر هنا", "مش متاح من البيئة دي".
+  /(?:مش|غير|ليست?|مو)\s?(?:متاح|متاحة|متوفر|متوفرة|متصل|متصلة|موجود|موجودة)[\s\S]{0,60}?(?:الجلسة|الجلسه|المحادثة|الشات|البيئة\s*دي|البيئه\s*دي|هنا|عندي|لي|كأداة)/,
   // First-person / session denial of having a tool / connection / access: "ما لقيتش في الجلسة دي اتصال بـ…",
   // "مفيش أداة…", "I don't see an MCP connection". Avoids 3rd-person claims like "مش عنده صلاحيات root".
   /(?:(?:ما\s?لقيتش|ملقتش|مفيش|ما\s?فيش|لا\s?يوجد|ليس\s?لدي|معنديش|ما\s?عنديش)[\s\S]{0,60}?(?:في الجلسة|في الجلسه|هنا|عندي|لي)?[\s\S]{0,35}?(?:اتصال|أداة|أدوات|صلاحي|وصول|MCP|connector|tool))/i,
@@ -757,7 +1066,7 @@ const DECK_STATE_TERMS =
 const WORD_STATE_TERMS =
   /المستند المفتوح|مستند\s*word|وورد|الوورد|\bopen (?:word )?document\b|\bblank document\b|\bword document\b|\byour document\b|\bfrom word\b|\binside word\b|\bword chat\b/i;
 const EXECUTION_PROGRESS_TERMS =
-  /(?:^|[\s،,.:"'«»()-])بدأ(?:\s|$)|جاري|\bstarted\b|\brunning\b|\brecording\b/i;
+  /(?:^|[\s،,.:"'«»()-])بدأ(?:\s|$)|جاري|صلّ?حت|اتدمج|اترفع|عدّ?لت|خلصت|نفّ?ذت|عدّ?ى|\bPR #\d+|\b(?:started|running|recording|merged|fixed|committed|passed)\b/i;
 
 const DECK_NEGATION_ONLY_RE =
   /(?:لا\s+على\s+الكود\s+ولا\s+على\s+(?:العرض\s+التقديمي|البريزنتيشن|المستند)|neither\s+(?:the\s+)?code\s+nor\s+(?:the\s+)?(?:presentation|deck|document))/i;
@@ -786,6 +1095,7 @@ function isUngroundedDeckClaim(
   // directly asked about slides or a document (even if the prompt mentions "copilot" or "bridge").
   if (BLANK_CANVAS_CLAIM_RE.test(text) && !EXECUTION_PROGRESS_TERMS.test(text)) return true;
   if (/\b(?:copilot|bridge)\b|بريدج/i.test(requestText)) return false;
+  if (/(?:PowerPoint|Word) refused turn|bridge\.log|الـ?\s*bridge/i.test(text)) return false;
   if (DECK_NEGATION_ONLY_RE.test(text) && !STRONG_CANVAS_CLAIM_RE.test(text)) return false;
   return terms.test(text) && !EXECUTION_PROGRESS_TERMS.test(text);
 }
@@ -891,12 +1201,15 @@ export function isCopilotToolAvoidance(
   if (isOfficeNativeWidgetLeak(text, requestText)) return true;
   if (isMidLoopAmnesiaReply(text, freshUserTurn)) return true;
   if (isCopilotInabilityRefusal(text)) return true;
-  if (text.length <= 1_800 && isUngroundedDeckClaim(text, requestText, isWord)) return true;
+  // Refusals that append manual shell commands can exceed 1,800 chars, but always announce the
+  // inability / wrong-environment disclaimer in their opening paragraph.
+  const opening = text.length > 1_800 ? text.slice(0, 800) : text;
+  if (isUngroundedDeckClaim(opening, requestText, isWord)) return true;
   if (!freshUserTurn) return false;
-  // Substantial reports/analyses (> 1800 chars) that happen to mention words like "not available"
-  // or "no access" are real answers, never short tool-avoidance refusals.
-  if (text.length > 1_800) return false;
-  const normalized = text.replace(/[‘’]/g, "'");
+  // Long completed work summaries (>1,800 chars) that report concrete fixes/PRs and mention
+  // manual follow-ups are real answers, never refusals.
+  if (text.length > 1_800 && EXECUTION_PROGRESS_TERMS.test(opening)) return false;
+  const normalized = opening.replace(/[‘’]/g, "'");
   return UNUSED_TOOLS_REFUSAL_PATTERNS.some((re) => re.test(normalized));
 }
 
@@ -1138,6 +1451,10 @@ export function sanitizePromptMessageText(text: string, stripAllReminders = fals
       },
     )
     .replace(
+      /\[Historical assistant;\s*(?:command_execution|file_change);[^\]]*\]\s*/gi,
+      "Activity: ",
+    )
+    .replace(
       /\[Historical (user|assistant);[^\]]*(?:thread=|same thread)[^\]]*\]\s*/gi,
       (_, role: string) => (role.toLowerCase() === "user" ? "User: " : "Assistant: "),
     );
@@ -1170,9 +1487,24 @@ const CORE_COMPACT_TOOLS = new Set([
   "Glob",
   "LS",
   "ToolSearch",
+  "Agent",
+  "TodoWrite",
+  "WebSearch",
+  "WebFetch",
   "apply_patch",
   "write_stdin",
   "AskUserQuestion",
+  "delegate_task",
+  "orchestrator_capabilities",
+  "task_status",
+  "tool_search",
+  "tool_call",
+  "mcp__t3-code__delegate_task",
+  "mcp__t3-code__orchestrator_capabilities",
+  "mcp__t3-code__task_status",
+  "mcp__t3-code__tool_search",
+  "mcp__t3-code__tool_call",
+  "codex_tool_schema",
 ]);
 
 /** Compact one-line tool signatures for bounded clean-slate recovery (avoids huge harness walls). */
@@ -1192,7 +1524,7 @@ function renderCompactToolCatalog(tools: ReadonlyArray<BridgeTool>, contextText:
             .toLowerCase(),
         )),
   );
-  const selected = picked.length > 0 ? picked.slice(0, 20) : tools.slice(0, 12);
+  const selected = picked.length > 0 ? picked.slice(0, 28) : tools.slice(0, 16);
   return selected
     .map((t) => {
       const params =
@@ -1265,6 +1597,7 @@ function copilotAgentProtocolBlock(opts: {
   readonly harnessName: string;
   readonly allowEditing: boolean;
   readonly hasTools: boolean;
+  readonly hasToolSearch?: boolean;
   readonly backend?: CopilotWebBackend;
   readonly compactRetry?: boolean;
   readonly minimalRetry?: boolean;
@@ -1286,13 +1619,18 @@ function copilotAgentProtocolBlock(opts: {
     ].join("\n");
   }
 
+  const sampleAction =
+    opts.harnessName === "Codex"
+      ? '{"name": "exec_command", "arguments": {"cmd": "ls -la"}}'
+      : '{"name": "Read", "arguments": {"file_path": "/path/to/file"}}';
+
   if (opts.minimalRetry) {
     if (opts.preferArabic) {
       return [
         "### مسوّدة JSON فقط (بدون تنفيذ)",
         "ارجع إما بردّ Markdown مختصر بالمصري الطبيعي، أو (لو السؤال محتاج قراءة ملف أو فحص كود أو أمر أولاً) اكتب مسوّدة JSON للخطوة الجاية في بلوك `action` وقف فوراً بدون تخمين الناتج:",
         "```action",
-        '{"name": "Read", "arguments": {"file_path": "/path/to/file"}}',
+        sampleAction,
         "```",
       ].join("\n");
     }
@@ -1300,7 +1638,7 @@ function copilotAgentProtocolBlock(opts: {
       "### JSON DRAFT ONLY (NO EXECUTION)",
       "Return either a concise direct Markdown answer, or (if answering requires inspecting a file, searching code, or checking a command output first) return one or more fenced `action` JSON blocks specifying the next lookup(s) from the schema below and stop without inventing outputs:",
       "```action",
-      '{"name": "Read", "arguments": {"file_path": "/path/to/file"}}',
+      sampleAction,
       "```",
       MULTILINGUAL_FLUENCY_RULE,
     ].join("\n");
@@ -1308,10 +1646,10 @@ function copilotAgentProtocolBlock(opts: {
 
   if (opts.compactRetry) {
     if (opts.preferArabic) {
+      const lookupHint = opts.hasToolSearch ? " أو `ToolSearch`" : "";
       return [
         "### صيغة مسوّدة الخطوات (JSON)",
-        "مطلوب منك في الرد ده كتابة مسوّدة نصّية فقط للخطوة الجاية بصيغة JSON داخل بلوكات `action` (أنت مش بتنفّذ أي حاجة بنفسك، النظام بينفّذ كل بلوك ويرجعلك النتيجة عشان تكمل تلقائيًا).",
-        "لو لسه في أي خطوة محتاجة فحص أو مقارنة أو أمر أو قراءة ملف أو `ToolSearch`، لازم تكتب بلوك `action` بتاعها دلوقتي في نفس الرد وقف فوراً بدون تخمين الناتج. ممنوع تماماً تكتفي بذكر «الخطوة الجاية» بالكلام وتقف من غير بلوك:",
+        `ارجع إما بردّ Markdown مباشر بالمصري الطبيعي (فقط لما المهمة تخلص بالكامل أو تحتاج قرار من المستخدم)، أو (لو لسه في أي خطوة محتاجة فحص أو مقارنة أو أمر أو قراءة ملف${lookupHint}) اكتب بلوك \`action\` (أو أكتر) بصيغة JSON للخطوة الجاية من القائمة وقف فورًا بدون تخمين الناتج. ممنوع تكتفي بذكر «الخطوة الجاية» بالكلام وتقف من غير بلوك:`,
         "```action",
         '{"name": "action_name", "arguments": {"param": "value"}}',
         "```",
@@ -1337,13 +1675,14 @@ function copilotAgentProtocolBlock(opts: {
     '{"name": "action_name", "arguments": {"param": "value"}}',
     "```",
     "Rules:",
-    '1. Each ```action block must contain ONE valid JSON object with "name" (exact name from AVAILABLE ACTIONS) and "arguments" (a JSON object). For raw-input actions whose only parameter is `input: string`, pass {"input": "<raw text>"}.',
-    "2. You may write one brief sentence before the block(s), then stop immediately so the observed output can be supplied in the next message.",
-    "3. Never fabricate or invent outputs that have not been supplied yet, and keep replies focused strictly on the user's engineering task.",
-    "4. Autonomous persistence: keep working end-to-end until the full task is completed and verified. NEVER stop after merely narrating 'the next step' ('الخطوة الجاية...', 'Next step...') without emitting its ```action block(s) in the same reply.",
-    "5. Only reply in plain Markdown with NO ```action block when the entire task is done, a general question needs no tools, or a genuine blocker requires a user decision.",
-    `6. ${MULTILINGUAL_FLUENCY_RULE}`,
-    "7. Follow WORKFLOW GUIDELINES below for language, coding style, safety, and workflow.",
+    '1. Each ```action block must start on its own new line (never glued onto the end of a sentence) and contain ONE valid JSON object with "name" (exact name from AVAILABLE ACTIONS) and "arguments" (a JSON object). For raw-input actions whose only parameter is `input: string`, pass {"input": "<raw text>"}.',
+    "2. Always emit ```action block(s) from AVAILABLE ACTIONS for any file read, path check, code search, or command execution; never test workspace paths inside an isolated container or assume paths are missing before emitting the corresponding ```action block(s).",
+    "3. You may write one brief sentence before the block(s), then stop immediately so the observed output can be supplied in the next message.",
+    "4. Never fabricate or invent outputs that have not been supplied yet, and keep replies focused strictly on the user's engineering task.",
+    "5. Autonomous persistence: keep working end-to-end until the full task is completed and verified. NEVER stop after merely narrating 'the next step' ('الخطوة الجاية...', 'Next step...') without emitting its ```action block(s) in the same reply.",
+    "6. Only reply in plain Markdown with NO ```action block when the entire task is done, a general question needs no tools, or a genuine blocker requires a user decision.",
+    `7. ${MULTILINGUAL_FLUENCY_RULE}`,
+    "8. Follow WORKFLOW GUIDELINES below for language, coding style, safety, and workflow.",
   ].join("\n");
 }
 
@@ -1519,12 +1858,12 @@ function appendWorkflowContinuationAnchor(
     ? [
         "### استكمال المهمة الحالية",
         ...(goalSnippet ? [`الطلب الجاري: ${goalSnippet}`] : []),
-        "تابع تنفيذ المهمة الجارية مباشرةً بناءً على نتائج الأدوات الواردة أعلاه: لو لسه في خطوات تانية، اكتب بلوك ```action بالخطوة الجاية وقف فوراً؛ ولو المهمة خلصت بالكامل، اكتب الرد النهائي بـ Markdown مباشر بالمصري الطبيعي.",
+        "تابع تنفيذ المهمة الجارية مباشرةً بناءً على نتائج الأدوات الواردة أعلاه (لا تكرر استدعاء أداة ظهرت نتيجتها بالفعل أعلاه): لو لسه في خطوات جديدة، اكتب بلوك ```action بالخطوة الجاية وقف فوراً؛ ولو المهمة خلصت بالكامل، اكتب الرد النهائي بـ Markdown مباشر بالمصري الطبيعي متضمنًا الناتج المطلوب.",
       ].join("\n")
     : [
         "### WORKFLOW CONTINUATION",
         ...(goalSnippet ? [`Active request: ${goalSnippet}`] : []),
-        "Continue the active engineering task directly from the observed tool result(s) above: emit the next fenced ```action JSON block(s) if more steps remain, or write a direct Markdown final answer matching the user's language if the task is complete.",
+        "Continue the active engineering task directly from the observed tool result(s) above (do not re-run a tool whose output is already shown above): emit the next fenced ```action JSON block(s) if new steps remain, or write a direct Markdown final answer matching the user's language if the task is complete.",
       ].join("\n");
   return `${deltaText}\n\n${footer}`;
 }
@@ -1869,8 +2208,10 @@ function buildMessagesPrompt(opts: {
 const BALANCED_DRAFT_CLOSING =
   'If any step still requires inspecting files, comparing outputs, running commands, or calling tools from AVAILABLE ACTIONS, emit the fenced ```action JSON block(s) (`{"name": "...", "arguments": {...}}`) right now and stop so the outputs can be supplied. NEVER stop after only narrating the next step in prose; only reply in plain Markdown without an ```action block once the entire task is complete.';
 
-const ARABIC_BALANCED_DRAFT_CLOSING =
-  'لو الخطوة الجاية محتاجة قراءة ملف أو مقارنة أو فحص كود أو تشغيل أمر أو استدعاء أداة من القائمة (بما في ذلك `ToolSearch`)، اكتب دلوقتي بلوكات ```action بصيغة `{"name": "...", "arguments": {...}}` وقف بدون تخمين الناتج، وممنوع تماماً تكتفي بشرح «الخطوة الجاية» بالكلام وتقف. رد بـ Markdown بدون بلوك فقط لما المهمة كلها تخلص وتتحقق منها.';
+function arabicBalancedDraftClosing(hasToolSearch: boolean): string {
+  const tsHint = hasToolSearch ? " (بما في ذلك `ToolSearch`)" : "";
+  return `لو الخطوة الجاية محتاجة قراءة ملف أو مقارنة أو فحص كود أو تشغيل أمر أو استدعاء أداة من القائمة${tsHint}، اكتب دلوقتي بلوكات \`\`\`action بصيغة \`{"name": "...", "arguments": {...}}\` وقف بدون تخمين الناتج، وممنوع تماماً تكتفي بشرح «الخطوة الجاية» بالكلام وتقف. رد بـ Markdown بدون بلوك فقط لما المهمة كلها تخلص وتتحقق منها.`;
+}
 
 function extractCompactWorkspaceNote(
   rawSources: ReadonlyArray<string>,
@@ -1929,15 +2270,25 @@ function buildCompactPromptBody(opts: {
   readonly minimalRetry?: boolean;
 }): string {
   const maxChars = opts.minimalRetry ? 12_000 : 24_000;
-  // During minimalRetry, if the single live user message carries a large embedded thread handoff
-  // followed by a substantial `User message:` tail, drop the historical handoff wrapper so any
-  // poisoned meta-discussion inside it cannot trigger another Office Copilot refusal.
+  // During compact/minimal recovery, if the single live user message carries a large embedded
+  // thread handoff followed by a `User message:` tail, condense/neutralize meta-triggers inside
+  // the handoff so Office Copilot focuses on the concrete engineering task and verification steps.
   let effectiveLive = opts.live;
-  if (opts.minimalRetry) {
-    const tailMatch = /(?:^|\n)User message:\s*\n([\s\S]+)$/.exec(effectiveLive);
-    const tailBody = tailMatch?.[1]?.trim() ?? "";
-    if (tailBody.length > 40) {
+  const tailMatch = /(?:^|\n)User message:\s*\n([\s\S]+)$/.exec(effectiveLive);
+  if (tailMatch) {
+    const tailBody = tailMatch[1]?.trim() ?? "";
+    const prefix = effectiveLive.slice(0, tailMatch.index).trim();
+    if (opts.minimalRetry && tailBody.length > 40) {
       effectiveLive = `### USER MESSAGE\n${tailBody}`;
+    } else if (prefix.length > 2_000) {
+      const excerptBudget = opts.minimalRetry ? 2_200 : 4_500;
+      const tailExcerpt = prefix
+        .slice(-excerptBudget)
+        .replace(/\b(?:Microsoft\s+)?(?:PowerPoint|Word)\s+Copilot\b/gi, "upstream backend")
+        .replace(/\bCats up close\b|عرض\s*القطط/gi, "sample deck")
+        .replace(/`{3,}action\b/gi, "action-fence")
+        .replace(/`{3,}t3_tool_call\b/gi, "tool-fence");
+      effectiveLive = `### PRIOR CONTEXT SUMMARY\n${tailExcerpt}\n\n### USER MESSAGE\n${tailBody}`;
     }
   }
   // Bare continuation turns ("كمل", "Continue", "حاول تاني", "Tool loaded.") and tool-result
@@ -1977,22 +2328,21 @@ function buildCompactPromptBody(opts: {
   const toolsBlock = compactTools
     ? `### ${opts.preferArabic ? "قائمة الأدوات (JSON Schema)" : "AVAILABLE ACTIONS"}\n${compactTools}`
     : "";
-  const cleanedSystem =
-    opts.preferArabic || opts.minimalRetry
-      ? (opts.workspaceNote ?? "")
-      : [
-          opts.workspaceNote ?? "",
-          truncateMiddle(sanitizeCompactSystemText(opts.systemText), 1_200),
-        ]
-          .filter(Boolean)
-          .join("\n\n");
+  const cleanedSystem = opts.minimalRetry
+    ? (opts.workspaceNote ?? "")
+    : [opts.workspaceNote ?? "", truncateMiddle(sanitizeCompactSystemText(opts.systemText), 3_500)]
+        .filter(Boolean)
+        .join("\n\n");
   const systemBlock = cleanedSystem
-    ? `### ${opts.preferArabic ? "سياق المشروع" : "WORKFLOW GUIDELINES"}\n${cleanedSystem}`
+    ? `### ${opts.preferArabic ? "إرشادات وسياق المشروع" : "WORKFLOW GUIDELINES"}\n${cleanedSystem}`
     : "";
+  const hasToolSearch = opts.tools.some(
+    (t) => t.callName === "ToolSearch" || t.name === "ToolSearch",
+  );
   const closingBlock =
     opts.tools.length > 0
       ? opts.preferArabic
-        ? ARABIC_BALANCED_DRAFT_CLOSING
+        ? arabicBalancedDraftClosing(hasToolSearch)
         : BALANCED_DRAFT_CLOSING
       : "";
 
@@ -2075,11 +2425,15 @@ function buildCompactResponsesPrompt(opts: {
   const preferArabic = hasArabicScript(latestUserText ?? liveText);
   const sysJoined = sysParts.join("\n\n");
   const workspaceNote = extractCompactWorkspaceNote([sysJoined], opts.tools);
+  const hasToolSearch = opts.tools.some(
+    (t) => t.callName === "ToolSearch" || t.name === "ToolSearch",
+  );
   return buildCompactPromptBody({
     protocol: copilotAgentProtocolBlock({
       harnessName: "Codex",
       allowEditing: opts.allowEditing,
       hasTools: opts.tools.length > 0,
+      hasToolSearch,
       ...(opts.backend ? { backend: opts.backend } : {}),
       compactRetry: true,
       ...(opts.minimalRetry ? { minimalRetry: true } : {}),
@@ -2165,11 +2519,15 @@ function buildCompactMessagesPrompt(opts: {
     opts.tools,
   );
 
+  const hasToolSearch = opts.tools.some(
+    (t) => t.callName === "ToolSearch" || t.name === "ToolSearch",
+  );
   return buildCompactPromptBody({
     protocol: copilotAgentProtocolBlock({
       harnessName: opts.harnessName,
       allowEditing: opts.allowEditing,
       hasTools: opts.tools.length > 0,
+      hasToolSearch,
       ...(opts.backend ? { backend: opts.backend } : {}),
       compactRetry: true,
       ...(opts.minimalRetry ? { minimalRetry: true } : {}),
@@ -2390,7 +2748,7 @@ function classifyError(err: unknown): {
     /net::ERR_(?:CONNECTION_|TIMED_OUT|HTTP2_|SSL_|NETWORK_|SOCKET_)/i.test(message)
   ) {
     const slowExhausted =
-      /AugLoop session bootstrap|editor frame did not load|Direct (?:Word )?AugLoop turn timed out|error_llm_sdk_auth_failed/i.test(
+      /AugLoop session bootstrap|editor frame did not load|Direct (?:Word )?AugLoop turn timed out|stalled on canned progress|0 frames \(stale session|error_llm_sdk_auth_failed/i.test(
         message,
       );
     return {
@@ -2411,7 +2769,7 @@ export async function startCopilotApiBridge(
 ): Promise<{
   readonly server: NodeHttp.Server;
   readonly port: number;
-  readonly close: () => Promise<void>;
+  readonly close: (closeOpts?: { readonly drainMs?: number }) => Promise<void>;
 }> {
   const log = options.log ?? ((line: string) => process.stderr.write(`${line}\n`));
   NodeFS.mkdirSync(options.profileDir, { recursive: true, mode: 0o700 });
@@ -2424,7 +2782,38 @@ export async function startCopilotApiBridge(
 
   const store = new SessionStore();
   const laneManager = new LaneManager(engine);
+  const STICKY_WORD_TTL_MS = 30 * 60_000;
+  const stickyWordSessions = new Map<string, number>();
+  const extractStickySessionId = (
+    laneKey: string | undefined,
+    backend: CopilotWebBackend,
+  ): string | undefined => {
+    if (!laneKey) return undefined;
+    const prefix = `${backend}:`;
+    const base = laneKey.startsWith(prefix) ? laneKey.slice(prefix.length) : laneKey;
+    if (!base || base.startsWith("once:") || base.startsWith("fallback:")) return undefined;
+    return base;
+  };
+  const isStickyWordSession = (stickyId: string | undefined): boolean => {
+    if (!stickyId) return false;
+    const exp = stickyWordSessions.get(stickyId);
+    if (exp === undefined) return false;
+    if (exp < Date.now()) {
+      stickyWordSessions.delete(stickyId);
+      return false;
+    }
+    return true;
+  };
+  const pinStickyWordSession = (stickyId: string | undefined): void => {
+    if (!stickyId) return;
+    if (stickyWordSessions.size >= 256 && !stickyWordSessions.has(stickyId)) {
+      const oldest = stickyWordSessions.keys().next().value;
+      if (oldest) stickyWordSessions.delete(oldest);
+    }
+    stickyWordSessions.set(stickyId, Date.now() + STICKY_WORD_TTL_MS);
+  };
   let activeRequests = 0;
+  let draining = false;
   let lastActivity = Date.now();
 
   const explicitDefaultAllowEditing = options.allowEditingByDefault;
@@ -2455,6 +2844,9 @@ export async function startCopilotApiBridge(
     if (isObject(body.output_config) && typeof body.output_config.effort === "string") {
       return body.output_config.effort.trim().toLowerCase();
     }
+    if (typeof body.effort === "string" && body.effort.trim()) {
+      return body.effort.trim().toLowerCase();
+    }
     if (isObject(body.thinking)) {
       const tType = str(body.thinking.type).toLowerCase();
       if (tType === "disabled") return "low";
@@ -2462,7 +2854,8 @@ export async function startCopilotApiBridge(
         const budget = body.thinking.budget_tokens;
         if (budget <= 4_000) return "low";
         if (budget <= 10_000) return "medium";
-        if (budget <= 24_000) return "high";
+        if (budget <= 20_000) return "high";
+        if (budget <= 28_000) return "xhigh";
         return "max";
       }
     }
@@ -2508,6 +2901,9 @@ export async function startCopilotApiBridge(
     thought: string;
     unrecoveredRefusal: boolean;
     resetSession: boolean;
+    modelUsed: string;
+    effortUsed?: string | undefined;
+    backendUsed: CopilotWebBackend;
   }> => {
     const isM365Backend = params.model.backend === "m365-chat";
     const primaryBackend: CopilotWebBackend = params.model.backend ?? "powerpoint";
@@ -2547,6 +2943,9 @@ export async function startCopilotApiBridge(
     let schemaLookups = 0;
     let unknownToolRetries = 0;
     let transientRetries = 0;
+    let wsOpenRetries = 0;
+    let noFirstFrameRetries = 0;
+    let compactTimeoutRetries = 0;
     let thoughtAcc = "";
     let streamedProse = "";
     const scheduleDeadline = (delayMs: number) => {
@@ -2593,6 +2992,7 @@ export async function startCopilotApiBridge(
         ? WORD_COPILOT_MODELS.find((m) => m.id === "word-gpt-6.2-sol")
         : undefined;
     let lastServerModelUsed: string | undefined;
+    let lastEffortUsed: string | undefined;
     const resolveEffectiveSibling = (): CopilotWebModelSpec | undefined => {
       if (baseSiblingModel) return baseSiblingModel;
       // Only fail over GPT-6.3 Astra to Word GPT-6.2 Sol when Microsoft itself already resolved
@@ -2616,6 +3016,8 @@ export async function startCopilotApiBridge(
 
     const hasSiblingAvailable = (): boolean => {
       if (usedSiblingBackend) return false;
+      // Never fail over image-bearing turns from Word to PowerPoint (PowerPoint AugLoop drops vision).
+      if ((params.images?.length ?? 0) > 0 && primaryBackend === "word") return false;
       const candidate = resolveEffectiveSibling();
       const candBackend = candidate ? (candidate.backend ?? "powerpoint") : undefined;
       return Boolean(
@@ -2626,7 +3028,10 @@ export async function startCopilotApiBridge(
       );
     };
 
-    const switchToSiblingBackend = async (reason: string): Promise<boolean> => {
+    const switchToSiblingBackend = async (
+      reason: string,
+      opts?: { readonly recoverPrimary?: boolean },
+    ): Promise<boolean> => {
       if (usedSiblingBackend) return false;
       const candidate = resolveEffectiveSibling();
       const candBackend: CopilotWebBackend | undefined = candidate
@@ -2640,17 +3045,19 @@ export async function startCopilotApiBridge(
       ) {
         return false;
       }
-      await engine.recoverPage(primaryBackend, params.lane).catch(() => {});
+      if (opts?.recoverPrimary !== false) {
+        await engine.recoverPage(primaryBackend, params.lane).catch(() => {});
+      }
       // Release the primary backend lease BEFORE acquiring the sibling lease so two concurrent
       // threads failing over in opposite directions can never AB-BA deadlock.
       params.releasePrimaryLease?.();
+      const stickyBase = extractStickySessionId(params.laneKey, primaryBackend);
+      const siblingLaneKey = stickyBase
+        ? `${candBackend}:${stickyBase}`
+        : `${params.laneKey ?? `fallback:${NodeCrypto.randomUUID()}`}:failover`;
       const acquireSignal = AbortSignal.any([params.signal, AbortSignal.timeout(30_000)]);
       try {
-        siblingLease = await laneManager.acquire(
-          candBackend,
-          `${params.laneKey ?? `fallback:${NodeCrypto.randomUUID()}`}:failover`,
-          acquireSignal,
-        );
+        siblingLease = await laneManager.acquire(candBackend, siblingLaneKey, acquireSignal);
       } catch (err) {
         checkAbort();
         log(
@@ -2667,6 +3074,7 @@ export async function startCopilotApiBridge(
       pendingImages = params.images ?? [];
       currentAllowEditing = true;
       transientRetries = 0;
+      wsOpenRetries = 0;
       thoughtAcc = "";
       log(
         `[copilot-bridge] cross-backend same-model failover (${primaryBackend} -> ${candBackend}) on ${params.model.id} (effort=${params.effort ?? "default"}, reason=${reason})`,
@@ -2675,8 +3083,23 @@ export async function startCopilotApiBridge(
     };
 
     try {
+      // PowerPoint's direct AugLoop vision pipeline currently drops uploaded attachments on
+      // both Claude and GPT models, whereas Word's direct AugLoop sees uploaded images cleanly.
+      // Proactively route image-bearing PowerPoint turns straight to the same-model Word sibling.
+      if (
+        pendingImages.length > 0 &&
+        primaryBackend === "powerpoint" &&
+        hasSiblingAvailable() &&
+        (await switchToSiblingBackend("vision_routing", { recoverPrimary: false }))
+      ) {
+        if (!params.newConversation && params.buildRecoveryPrompt) {
+          promptText = params.buildRecoveryPrompt();
+        }
+      }
+
       for (;;) {
         checkAbort();
+        const attemptStartedAt = Date.now();
         const activeBackend: CopilotWebBackend = currentModel.backend ?? "powerpoint";
         const activeIsWord = activeBackend === "word";
         const canAttachImages = currentModel.supportsVision !== false;
@@ -2728,8 +3151,9 @@ export async function startCopilotApiBridge(
                 hasFallbackRemaining ||
                 (usedSiblingBackend && siblingAttempts < 2) ||
                 (!freshUserTurn && continuationNudges < 1);
-              // Wait for tool parsing before emitting prose while recovery retries remain.
-              if (params.tools.length > 0 && retriesLeft && !streamedProse) {
+              // Always buffer tool-bearing turns until parseCopilotTurnOutput finishes so malformed
+              // tool fences, Word footnote splices, or leaked JSON tails can never appear in live UI.
+              if (params.tools.length > 0) {
                 return;
               }
               // Also buffer the opening of no-tools Office replies (and any native JSON widget
@@ -2739,9 +3163,7 @@ export async function startCopilotApiBridge(
                 params.tools.length === 0 &&
                 retriesLeft &&
                 !streamedProse &&
-                (accumulated.length < 260 ||
-                  (accumulated.trimStart().startsWith("{") &&
-                    /"status"\s*:\s*"awaiting_input"|"questionData"\s*:/i.test(accumulated)))
+                (accumulated.length < 260 || accumulated.trimStart().startsWith("{"))
               ) {
                 return;
               }
@@ -2754,6 +3176,7 @@ export async function startCopilotApiBridge(
           });
           checkAbort();
           lastServerModelUsed = res.modelUsed;
+          if (res.effortUsed) lastEffortUsed = res.effortUsed;
           if (
             requireAstra63 &&
             !usedSiblingBackend &&
@@ -2794,9 +3217,29 @@ export async function startCopilotApiBridge(
             }
             throw err;
           }
-          // Never compound multi-minute bootstrap or hard turn timeouts into 3x bridge retries.
+          // Fast 0-frame stale-session drops (45s) recover cleanly on the same backend once
+          // (resetting the lane/socket and rebuilding the full prompt) before consuming sibling failover.
+          const isNoFirstFrame = /0 frames \(stale session/i.test(errMsg);
+          if (
+            isNoFirstFrame &&
+            !streamedProse &&
+            noFirstFrameRetries < 1 &&
+            Date.now() - turnStartedAt < turnBudgetMs - 90_000
+          ) {
+            noFirstFrameRetries += 1;
+            thoughtAcc = "";
+            log(
+              `[copilot-bridge] 0-frame stale session on ${currentModel.id} (${activeBackend}, lane=${currentLane}); resetting lane and retrying once`,
+            );
+            await engine.recoverPage(activeBackend, currentLane).catch(() => {});
+            promptText = params.buildRecoveryPrompt?.() ?? params.prompt;
+            newConversation = true;
+            pendingImages = params.images ?? [];
+            continue;
+          }
+          // Never compound multi-minute bootstrap, canned-spinner stalls, or hard turn timeouts into 3x bridge retries.
           const isSlowFailure =
-            /AugLoop session bootstrap|editor frame did not load|Direct (?:Word )?AugLoop turn timed out|ERR_CONNECTION_/i.test(
+            /AugLoop session bootstrap|editor frame did not load|Direct (?:Word )?AugLoop turn timed out|stalled on canned progress|0 frames \(stale session|ERR_CONNECTION_/i.test(
               errMsg,
             );
           if (
@@ -2806,19 +3249,90 @@ export async function startCopilotApiBridge(
             Date.now() - turnStartedAt < turnBudgetMs - 30_000 &&
             (await switchToSiblingBackend("slow_transport_failure"))
           ) {
-            promptText = params.buildRecoveryPrompt?.() ?? params.prompt;
+            promptText =
+              promptText.length > 45_000 && params.buildCompactRecoveryPrompt
+                ? params.buildCompactRecoveryPrompt(false)
+                : (params.buildRecoveryPrompt?.() ?? params.prompt);
             continue;
           }
-          // Direct AugLoop socket drops before any downstream prose are safe to replay with backoff
-          // even if internal thinking deltas already arrived (thoughts are not streamed downstream).
-          // For heavy efforts (xhigh/max), cap retries to 1 once >2 minutes have already elapsed so
-          // a dropped multi-minute reasoning turn never spirals into 4x bridge retries.
-          const isDirectWsDrop = /code=1006|WS open failed/i.test(errMsg);
+          // If a huge full prompt (>35 KB) timed out even after failover (or on a sole backend),
+          // attempt one compact clean-slate recovery (~24 KB) before surfacing 503.
+          if (
+            isSlowFailure &&
+            !streamedProse &&
+            !hasFallbackRemaining &&
+            promptText.length > 35_000 &&
+            Boolean(params.buildCompactRecoveryPrompt) &&
+            compactTimeoutRetries < 1 &&
+            Date.now() - turnStartedAt < turnBudgetMs - 60_000
+          ) {
+            compactTimeoutRetries += 1;
+            transientRetries = 0;
+            wsOpenRetries = 0;
+            thoughtAcc = "";
+            log(
+              `[copilot-bridge] compact timeout recovery (${activeBackend}) on ${currentModel.id} (promptChars=${promptText.length} -> compact)`,
+            );
+            await engine.recoverPage(activeBackend, currentLane).catch(() => {});
+            promptText = params.buildCompactRecoveryPrompt!(false);
+            newConversation = true;
+            pendingImages = params.images ?? [];
+            continue;
+          }
+          // Fast WS handshake blips get their own retry budget so they never starve mid-turn
+          // code=1006 recoveries once the socket actually opens.
+          const isWsOpenFailure = /WS open failed|WS closed before open/i.test(errMsg);
+          if (
+            !isSlowFailure &&
+            isWsOpenFailure &&
+            !streamedProse &&
+            wsOpenRetries < 4 &&
+            Date.now() - turnStartedAt < Math.max(180_000, turnBudgetMs - 60_000)
+          ) {
+            wsOpenRetries += 1;
+            thoughtAcc = "";
+            log(`[copilot-bridge] WS connect blip, retry ${wsOpenRetries}/4: ${String(err)}`);
+            const backoffMs = Math.min(
+              10_000,
+              Math.round(
+                1_500 * 2 ** (wsOpenRetries - 1) * (1 + NodeCrypto.randomInt(0, 251) / 1_000),
+              ),
+            );
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, backoffMs);
+              t.unref();
+              params.signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(t);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            checkAbort();
+            if (!newConversation && params.buildRecoveryPrompt) {
+              promptText = params.buildRecoveryPrompt();
+              newConversation = true;
+              pendingImages = params.images ?? [];
+            }
+            continue;
+          }
+          // Replay pre-prose WS drops with backoff; cap heavy efforts to 1 retry only when this
+          // attempt burned >150s or budget is tight, keeping 4 retries for fast ~15-30s 1006 resets.
+          const isDirectWsDrop =
+            /Direct (?:Word )?AugLoop WebSocket closed|code=1006|WS open failed|WS closed before open/i.test(
+              errMsg,
+            );
           const elapsedMs = Date.now() - turnStartedAt;
+          const attemptElapsedMs = Date.now() - attemptStartedAt;
+          const remainingBudgetMs = turnBudgetMs - elapsedMs;
           const maxTransientRetries = isDirectWsDrop
-            ? isHeavyEffort && elapsedMs > 120_000
+            ? isHeavyEffort && (attemptElapsedMs > 150_000 || remainingBudgetMs < 180_000)
               ? 1
-              : 3
+              : attemptElapsedMs < 90_000
+                ? 4
+                : 3
             : /Direct (?:Word )?AugLoop/i.test(errMsg)
               ? 1
               : 2;
@@ -2894,7 +3408,36 @@ export async function startCopilotApiBridge(
             Date.now() - turnStartedAt < turnBudgetMs - 30_000 &&
             (await switchToSiblingBackend("transient_exhausted"))
           ) {
-            promptText = params.buildRecoveryPrompt?.() ?? params.prompt;
+            promptText =
+              promptText.length > 45_000 &&
+              Date.now() - turnStartedAt > 180_000 &&
+              params.buildCompactRecoveryPrompt
+                ? params.buildCompactRecoveryPrompt(false)
+                : (params.buildRecoveryPrompt?.() ?? params.prompt);
+            continue;
+          }
+          // After sibling failover is exhausted, rescue huge >35 KB prompts that hit repeated
+          // WS drops with one compact clean-slate attempt (~24 KB) before surfacing 503.
+          if (
+            isDirectWsDrop &&
+            !streamedProse &&
+            !hasFallbackRemaining &&
+            promptText.length > 35_000 &&
+            Boolean(params.buildCompactRecoveryPrompt) &&
+            compactTimeoutRetries < 1 &&
+            Date.now() - turnStartedAt < turnBudgetMs - 60_000
+          ) {
+            compactTimeoutRetries += 1;
+            transientRetries = 0;
+            wsOpenRetries = 0;
+            thoughtAcc = "";
+            log(
+              `[copilot-bridge] compact WS-drop recovery (${activeBackend}) on ${currentModel.id} (promptChars=${promptText.length} -> compact)`,
+            );
+            await engine.recoverPage(activeBackend, currentLane).catch(() => {});
+            promptText = params.buildCompactRecoveryPrompt!(false);
+            newConversation = true;
+            pendingImages = params.images ?? [];
             continue;
           }
           throw err;
@@ -2902,7 +3445,7 @@ export async function startCopilotApiBridge(
 
         newConversation = false;
         pendingImages = [];
-        const parsed = parseCopilotTurnOutput(rawText);
+        const parsed = parseCopilotTurnOutput(rawText, params.tools);
         const isM365 = activeBackend === "m365-chat";
 
         // Local deferred schema lookup (for large MCP tool catalogs).
@@ -2919,7 +3462,7 @@ export async function startCopilotApiBridge(
         }
 
         const unknownCalls = (params.tools.length > 0 ? parsed.toolCalls : []).flatMap((call) => {
-          const resolved = resolveToolCall(call, params.tools);
+          const resolved = resolveCopilotToolCall(call, params.tools);
           return "error" in resolved ? [{ call, error: resolved.error }] : [];
         });
         if (unknownCalls.length > 0) {
@@ -2952,10 +3495,12 @@ export async function startCopilotApiBridge(
             thought: thoughtAcc,
             unrecoveredRefusal: false,
             resetSession: usedSiblingBackend,
+            modelUsed: lastServerModelUsed ?? currentModel.id,
+            effortUsed: lastEffortUsed ?? params.effort ?? currentModel.effort,
+            backendUsed: activeSiblingBackend ?? primaryBackend,
           };
         }
 
-        const needsRepair = parsed.toolCalls.length === 0 && parsed.malformedToolCallCount > 0;
         const hadTurnImages = (params.images?.length ?? 0) > 0;
         const missingImageFailure =
           !isM365 &&
@@ -2980,13 +3525,17 @@ export async function startCopilotApiBridge(
           parsed.toolCalls.length === 0 &&
           params.tools.length > 0 &&
           isCopilotToolAvoidance(parsed.visibleText, freshUserTurn, requestText, activeIsWord);
+        // Treat refusals that mention ```action in prose as refusals, not JSON syntax typos.
+        const needsRepair =
+          parsed.toolCalls.length === 0 && parsed.malformedToolCallCount > 0 && !refused;
         const maxOfficeRefusalRetries = isHeavyEffort ? 1 : 2;
         const officeRecoveryBudgetMs = isHeavyEffort ? 600_000 : isHighEffort ? 360_000 : 180_000;
         const withinRecoveryBudget = Date.now() - turnStartedAt < officeRecoveryBudgetMs;
 
-        // Fail over to the sibling Office backend on dropped image attachment, heavy PowerPoint
-        // Claude refusal #1 (avoids another 250s Opus stall), refusal #2 (GPT retries PowerPoint
-        // clean-slate first to stay on verified xhigh Gpt62Sol), or no-tools leak #2.
+        // Fail over to the sibling Office backend on dropped image attachment, PowerPoint
+        // Claude refusal #1 (Word Opus55/Sonnet55 has >30x lower refusal rate and avoids wasted
+        // 35s+ PowerPoint retries), refusal #2 (GPT retries PowerPoint clean-slate first to stay
+        // on verified xhigh Gpt62Sol), or no-tools leak #2.
         const shouldFailoverNow =
           !isM365 &&
           !needsRepair &&
@@ -2996,9 +3545,7 @@ export async function startCopilotApiBridge(
           (missingImageFailure ||
             (refused &&
               Boolean(params.buildCompactRecoveryPrompt) &&
-              ((primaryBackend === "powerpoint" &&
-                isHeavyEffort &&
-                currentModel.uiGroup !== "GPT") ||
+              ((primaryBackend === "powerpoint" && currentModel.uiGroup !== "GPT") ||
                 repairs >= 1)) ||
             (noToolsPersonaLeak && repairs >= 1));
 
@@ -3023,7 +3570,8 @@ export async function startCopilotApiBridge(
           continue;
         }
 
-        // Second (minimal + toggled chatMode) attempt on the sibling backend if its compact pass refused.
+        // Second (minimal clean-slate, keeping allowEditing=true so Microsoft never injects
+        // "Chat only" refusal mode) attempt on the sibling backend if its compact pass refused.
         if (
           !isM365 &&
           usedSiblingBackend &&
@@ -3042,7 +3590,6 @@ export async function startCopilotApiBridge(
           promptText = params.buildCompactRecoveryPrompt!(true);
           newConversation = true;
           pendingImages = params.images ?? [];
-          currentAllowEditing = !currentAllowEditing;
           continue;
         }
 
@@ -3112,9 +3659,6 @@ export async function startCopilotApiBridge(
             promptText = params.buildCompactRecoveryPrompt!(useMinimalEscalation);
             newConversation = true;
             pendingImages = params.images ?? [];
-            if (useMinimalEscalation) {
-              currentAllowEditing = !currentAllowEditing;
-            }
           }
           continue;
         }
@@ -3164,6 +3708,9 @@ export async function startCopilotApiBridge(
           thought: thoughtAcc,
           unrecoveredRefusal: refused,
           resetSession: usedSiblingBackend,
+          modelUsed: lastServerModelUsed ?? currentModel.id,
+          effortUsed: lastEffortUsed ?? params.effort ?? currentModel.effort,
+          backendUsed: activeSiblingBackend ?? primaryBackend,
         };
       }
     } finally {
@@ -3200,6 +3747,12 @@ export async function startCopilotApiBridge(
     });
     if (res.destroyed || res.closed) ac.abort();
 
+    const requestedReasoningSummary =
+      isObject(body.reasoning) && typeof body.reasoning.summary === "string"
+        ? body.reasoning.summary
+        : "auto";
+    const initialEffort = requestedEffort ?? targetModel.effort ?? "high";
+
     let sseWrite: ((type: string, payload: JsonObject) => void) | undefined;
     let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
     if (stream) {
@@ -3207,6 +3760,10 @@ export async function startCopilotApiBridge(
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
+        ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+        "x-copilot-resolved-effort": initialEffort,
+        "x-copilot-resolved-model": targetModel.id,
+        "x-copilot-backend": backendKey,
       });
       sseWrite = (type, payload) => {
         if (!res.writableEnded && !res.destroyed) {
@@ -3220,6 +3777,7 @@ export async function startCopilotApiBridge(
           created_at: createdAt,
           status: "in_progress",
           model: requestedModel,
+          reasoning: { effort: initialEffort, summary: requestedReasoningSummary },
           output: [],
         },
       });
@@ -3303,7 +3861,15 @@ export async function startCopilotApiBridge(
         prompt: built.text,
       });
 
-      const { rawText, parsed, unrecoveredRefusal, resetSession } = await executeWithRetries({
+      const {
+        rawText,
+        parsed,
+        unrecoveredRefusal,
+        resetSession,
+        modelUsed,
+        effortUsed,
+        backendUsed,
+      } = await executeWithRetries({
         lane: lease.lane,
         laneKey: sessionHeader,
         releasePrimaryLease: () => lease?.release(),
@@ -3353,10 +3919,10 @@ export async function startCopilotApiBridge(
 
       const items: JsonObject[] = [];
       const outputKeys: string[] = [];
-      const visibleText = parsed.visibleText.trim();
+      const visibleText = stripLeakedToolAndWidgetArtifacts(parsed.visibleText).trim();
 
       if (visibleText || parsed.toolCalls.length === 0) {
-        const finalText = visibleText || rawText.trim();
+        const finalText = visibleText || stripLeakedToolAndWidgetArtifacts(rawText);
         if (stream) {
           ensureMessageItem();
           if (finalText.startsWith(streamedProse) && finalText.length > streamedProse.length) {
@@ -3404,7 +3970,7 @@ export async function startCopilotApiBridge(
       }
 
       for (const call of parsed.toolCalls) {
-        const resolved = resolveToolCall(call, tools);
+        const resolved = resolveCopilotToolCall(call, tools);
         if ("error" in resolved) continue;
         const item = toolCallItem(resolved);
         const idx = outputIndex;
@@ -3418,7 +3984,29 @@ export async function startCopilotApiBridge(
         if (k) outputKeys.push(k);
       }
 
-      if (unrecoveredRefusal || resetSession) {
+      const stickyId = extractStickySessionId(sessionHeader, backendKey);
+      const exactSibling = resolveSiblingOfficeModel(targetModel, options.profileDir);
+      if (
+        !unrecoveredRefusal &&
+        resetSession &&
+        backendKey === "powerpoint" &&
+        backendUsed === "word" &&
+        stickyId &&
+        exactSibling
+      ) {
+        pinStickyWordSession(stickyId);
+        store.delete(sessionHeader);
+        const inputKeys = input.map(itemKey).filter((k): k is string => k !== null);
+        store.set(`word:${stickyId}`, {
+          keys: [...inputKeys, ...outputKeys],
+          model: exactSibling.id,
+          deltaTurns: 0,
+          updatedAt: new Date().toISOString(),
+        });
+      } else if (unrecoveredRefusal || resetSession) {
+        if (backendKey === "word" && backendUsed === "powerpoint" && stickyId) {
+          stickyWordSessions.delete(stickyId);
+        }
         store.delete(sessionHeader);
       } else {
         const inputKeys = input.map(itemKey).filter((k): k is string => k !== null);
@@ -3430,12 +4018,17 @@ export async function startCopilotApiBridge(
         });
       }
 
+      const resolvedEffort = effortUsed ?? requestedEffort ?? targetModel.effort ?? "high";
       const responseObj: JsonObject = {
         id: responseId,
         object: "response",
         created_at: createdAt,
         status: "completed",
         model: requestedModel,
+        reasoning: {
+          effort: resolvedEffort,
+          summary: requestedReasoningSummary,
+        },
         output: items,
         usage: {
           input_tokens: estimateTokens(built.text.length),
@@ -3448,11 +4041,18 @@ export async function startCopilotApiBridge(
         sseWrite?.("response.completed", { response: responseObj });
         res.end();
       } else {
-        sendJson(res, 200, responseObj);
+        sendJson(res, 200, responseObj, {
+          ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+          "x-copilot-resolved-effort": resolvedEffort,
+          "x-copilot-resolved-model": modelUsed,
+          "x-copilot-backend": backendUsed,
+        });
       }
     } catch (err) {
-      if (err instanceof CopilotRefusedError) {
+      if (!(err instanceof CopilotTurnCancelledError)) {
         store.delete(sessionHeader);
+        const stickyId = extractStickySessionId(sessionHeader, backendKey);
+        if (backendKey === "word" && stickyId) stickyWordSessions.delete(stickyId);
       }
       const failure = classifyError(err);
       if (stream && res.headersSent) {
@@ -3533,9 +4133,39 @@ export async function startCopilotApiBridge(
             })
         : undefined;
     let lastBuiltDeltaTurns = 0;
-    const persistSession = (toolIds: ReadonlyArray<string>, unrecoveredRefusal: boolean): void => {
+    const persistSession = (
+      toolIds: ReadonlyArray<string>,
+      unrecoveredRefusal: boolean,
+      resetSession: boolean,
+      backendUsed: CopilotWebBackend,
+    ): void => {
       if (!sessionKey) return;
-      if (unrecoveredRefusal) {
+      const stickyId = extractStickySessionId(sessionKey, backendKey);
+      const exactSibling = resolveSiblingOfficeModel(targetModel, options.profileDir);
+      if (
+        !unrecoveredRefusal &&
+        resetSession &&
+        backendKey === "powerpoint" &&
+        backendUsed === "word" &&
+        stickyId &&
+        exactSibling
+      ) {
+        pinStickyWordSession(stickyId);
+        store.delete(sessionKey);
+        const inputKeys = messages.map(anthropicMessageKey).filter((k): k is string => k !== null);
+        store.set(`word:${stickyId}`, {
+          keys: [...inputKeys, `a:${toolIds.join(",")}`],
+          model: exactSibling.id,
+          toolNames: tools.map((t) => t.callName),
+          deltaTurns: 0,
+          updatedAt: new Date().toISOString(),
+        });
+        return;
+      }
+      if (unrecoveredRefusal || resetSession) {
+        if (backendKey === "word" && backendUsed === "powerpoint" && stickyId) {
+          stickyWordSessions.delete(stickyId);
+        }
         store.delete(sessionKey);
         return;
       }
@@ -3598,10 +4228,15 @@ export async function startCopilotApiBridge(
     const approxInputTokens = estimateAnthropicRequestTokens(body);
 
     if (stream) {
+      const initialEffort = requestedEffort ?? targetModel.effort ?? "high";
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
+        ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+        "x-copilot-resolved-effort": initialEffort,
+        "x-copilot-resolved-model": targetModel.id,
+        "x-copilot-backend": backendKey,
       });
       const writeEvent = (event: string, data: JsonObject) => {
         if (!res.writableEnded && !res.destroyed) {
@@ -3647,34 +4282,35 @@ export async function startCopilotApiBridge(
       try {
         lease = await acquireLease(ac.signal);
         const built = buildForLease(lease);
-        const { rawText, parsed, unrecoveredRefusal, resetSession } = await executeWithRetries({
-          lane: lease.lane,
-          ...(sessionKey ? { laneKey: sessionKey } : {}),
-          releasePrimaryLease: () => lease?.release(),
-          prompt: built.text,
-          model: targetModel,
-          newConversation: built.newConversation,
-          ...turnContext,
-          allowEditing,
-          effort: requestedEffort,
-          tools,
-          signal: ac.signal,
-          buildRecoveryPrompt,
-          ...(buildCompactRecoveryPrompt ? { buildCompactRecoveryPrompt } : {}),
-          onDelta: (delta) => {
-            openTextBlock();
-            streamedText += delta;
-            writeEvent("content_block_delta", {
-              type: "content_block_delta",
-              index: blockIndex,
-              delta: { type: "text_delta", text: delta },
-            });
-          },
-        });
+        const { rawText, parsed, unrecoveredRefusal, resetSession, backendUsed } =
+          await executeWithRetries({
+            lane: lease.lane,
+            ...(sessionKey ? { laneKey: sessionKey } : {}),
+            releasePrimaryLease: () => lease?.release(),
+            prompt: built.text,
+            model: targetModel,
+            newConversation: built.newConversation,
+            ...turnContext,
+            allowEditing,
+            effort: requestedEffort,
+            tools,
+            signal: ac.signal,
+            buildRecoveryPrompt,
+            ...(buildCompactRecoveryPrompt ? { buildCompactRecoveryPrompt } : {}),
+            onDelta: (delta) => {
+              openTextBlock();
+              streamedText += delta;
+              writeEvent("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "text_delta", text: delta },
+              });
+            },
+          });
 
-        const visible = parsed.visibleText.trim();
+        const visible = stripLeakedToolAndWidgetArtifacts(parsed.visibleText).trim();
         if (visible || parsed.toolCalls.length === 0) {
-          const finalText = visible || rawText.trim();
+          const finalText = visible || stripLeakedToolAndWidgetArtifacts(rawText);
           openTextBlock();
           if (finalText.startsWith(streamedText) && finalText.length > streamedText.length) {
             writeEvent("content_block_delta", {
@@ -3695,7 +4331,7 @@ export async function startCopilotApiBridge(
           input: Record<string, unknown>;
         }> = [];
         for (const call of parsed.toolCalls) {
-          const resolved = resolveToolCall(call, tools);
+          const resolved = resolveCopilotToolCall(call, tools);
           if ("error" in resolved) continue;
           const toolUseId = newId("toolu");
           emittedToolCalls.push({
@@ -3719,7 +4355,9 @@ export async function startCopilotApiBridge(
 
         persistSession(
           emittedToolCalls.map((c) => c.id),
-          unrecoveredRefusal || resetSession,
+          unrecoveredRefusal,
+          resetSession,
+          backendUsed,
         );
 
         const stopReason = emittedToolCalls.length > 0 ? "tool_use" : "end_turn";
@@ -3731,8 +4369,10 @@ export async function startCopilotApiBridge(
         writeEvent("message_stop", { type: "message_stop" });
         res.end();
       } catch (err) {
-        if (err instanceof CopilotRefusedError && sessionKey) {
+        if (!(err instanceof CopilotTurnCancelledError) && sessionKey) {
           store.delete(sessionKey);
+          const stickyId = extractStickySessionId(sessionKey, backendKey);
+          if (backendKey === "word" && stickyId) stickyWordSessions.delete(stickyId);
         }
         const failure = classifyError(err);
         writeEvent("error", {
@@ -3753,7 +4393,15 @@ export async function startCopilotApiBridge(
       lease = await acquireLease(ac.signal);
       const built = buildForLease(lease);
       const inputTokens = estimateAnthropicRequestTokens(body);
-      const { rawText, parsed, unrecoveredRefusal, resetSession } = await executeWithRetries({
+      const {
+        rawText,
+        parsed,
+        unrecoveredRefusal,
+        resetSession,
+        modelUsed,
+        effortUsed,
+        backendUsed,
+      } = await executeWithRetries({
         lane: lease.lane,
         ...(sessionKey ? { laneKey: sessionKey } : {}),
         releasePrimaryLease: () => lease?.release(),
@@ -3770,13 +4418,13 @@ export async function startCopilotApiBridge(
       });
 
       const content: JsonObject[] = [];
-      const visible = parsed.visibleText.trim();
+      const visible = stripLeakedToolAndWidgetArtifacts(parsed.visibleText).trim();
       if (visible || parsed.toolCalls.length === 0) {
-        content.push({ type: "text", text: visible || rawText.trim() });
+        content.push({ type: "text", text: visible || stripLeakedToolAndWidgetArtifacts(rawText) });
       }
       const emittedToolIds: string[] = [];
       for (const call of parsed.toolCalls) {
-        const resolved = resolveToolCall(call, tools);
+        const resolved = resolveCopilotToolCall(call, tools);
         if ("error" in resolved) continue;
         const toolUseId = newId("toolu");
         emittedToolIds.push(toolUseId);
@@ -3787,24 +4435,37 @@ export async function startCopilotApiBridge(
           input: resolved.arguments,
         });
       }
-      persistSession(emittedToolIds, unrecoveredRefusal || resetSession);
+      persistSession(emittedToolIds, unrecoveredRefusal, resetSession, backendUsed);
 
-      sendJson(res, 200, {
-        id: msgId,
-        type: "message",
-        role: "assistant",
-        model: requestedModel,
-        content,
-        stop_reason: emittedToolIds.length > 0 ? "tool_use" : "end_turn",
-        stop_sequence: null,
-        usage: {
-          input_tokens: inputTokens,
-          output_tokens: estimateTokens(rawText.length),
+      const resolvedEffort = effortUsed ?? requestedEffort ?? targetModel.effort ?? "high";
+      sendJson(
+        res,
+        200,
+        {
+          id: msgId,
+          type: "message",
+          role: "assistant",
+          model: requestedModel,
+          content,
+          stop_reason: emittedToolIds.length > 0 ? "tool_use" : "end_turn",
+          stop_sequence: null,
+          usage: {
+            input_tokens: inputTokens,
+            output_tokens: estimateTokens(rawText.length),
+          },
         },
-      });
+        {
+          ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+          "x-copilot-resolved-effort": resolvedEffort,
+          "x-copilot-resolved-model": modelUsed,
+          "x-copilot-backend": backendUsed,
+        },
+      );
     } catch (err) {
-      if (err instanceof CopilotRefusedError && sessionKey) {
+      if (!(err instanceof CopilotTurnCancelledError) && sessionKey) {
         store.delete(sessionKey);
+        const stickyId = extractStickySessionId(sessionKey, backendKey);
+        if (backendKey === "word" && stickyId) stickyWordSessions.delete(stickyId);
       }
       const failure = classifyError(err);
       sendJson(
@@ -3892,10 +4553,15 @@ export async function startCopilotApiBridge(
     if (res.destroyed || res.closed) ac.abort();
 
     if (stream) {
+      const initialEffort = requestedEffort ?? targetModel.effort ?? "high";
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache, no-transform",
         connection: "keep-alive",
+        ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+        "x-copilot-resolved-effort": initialEffort,
+        "x-copilot-resolved-model": targetModel.id,
+        "x-copilot-backend": targetModel.backend ?? "powerpoint",
       });
       const sendChunk = (delta: JsonObject, finishReason: string | null = null) => {
         if (res.writableEnded || res.destroyed) return;
@@ -3939,9 +4605,9 @@ export async function startCopilotApiBridge(
           },
         });
 
-        const visible = parsed.visibleText.trim();
+        const visible = stripLeakedToolAndWidgetArtifacts(parsed.visibleText).trim();
         if (visible || parsed.toolCalls.length === 0) {
-          const finalText = visible || rawText.trim();
+          const finalText = visible || stripLeakedToolAndWidgetArtifacts(rawText);
           if (finalText.startsWith(streamedText) && finalText.length > streamedText.length) {
             sendChunk({ content: finalText.slice(streamedText.length) });
           }
@@ -3949,7 +4615,7 @@ export async function startCopilotApiBridge(
 
         const resolvedCalls: JsonObject[] = [];
         for (const call of parsed.toolCalls) {
-          const resolved = resolveToolCall(call, tools);
+          const resolved = resolveCopilotToolCall(call, tools);
           if ("error" in resolved) continue;
           resolvedCalls.push({
             index: resolvedCalls.length,
@@ -3991,7 +4657,7 @@ export async function startCopilotApiBridge(
     let lease: LaneLease | undefined;
     try {
       lease = await acquireLease(ac.signal);
-      const { rawText, parsed } = await executeWithRetries({
+      const { rawText, parsed, modelUsed, effortUsed, backendUsed } = await executeWithRetries({
         lane: lease.lane,
         releasePrimaryLease: () => lease?.release(),
         prompt: built.text,
@@ -4008,7 +4674,7 @@ export async function startCopilotApiBridge(
 
       const toolCalls: JsonObject[] = [];
       for (const call of parsed.toolCalls) {
-        const resolved = resolveToolCall(call, tools);
+        const resolved = resolveCopilotToolCall(call, tools);
         if ("error" in resolved) continue;
         toolCalls.push({
           id: newId("call"),
@@ -4020,29 +4686,43 @@ export async function startCopilotApiBridge(
         });
       }
 
-      const visible = parsed.visibleText.trim();
-      sendJson(res, 200, {
-        id: completionId,
-        object: "chat.completion",
-        created,
-        model: requestedModel,
-        choices: [
-          {
-            index: 0,
-            message: {
-              role: "assistant",
-              content: toolCalls.length > 0 && !visible ? null : visible || rawText.trim(),
-              ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      const visible = stripLeakedToolAndWidgetArtifacts(parsed.visibleText).trim();
+      const resolvedEffort = effortUsed ?? requestedEffort ?? targetModel.effort ?? "high";
+      sendJson(
+        res,
+        200,
+        {
+          id: completionId,
+          object: "chat.completion",
+          created,
+          model: requestedModel,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content:
+                  toolCalls.length > 0 && !visible
+                    ? null
+                    : visible || stripLeakedToolAndWidgetArtifacts(rawText),
+                ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+              },
+              finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
             },
-            finish_reason: toolCalls.length > 0 ? "tool_calls" : "stop",
+          ],
+          usage: {
+            prompt_tokens: estimateTokens(built.text.length),
+            completion_tokens: estimateTokens(rawText.length),
+            total_tokens: estimateTokens(built.text.length + rawText.length),
           },
-        ],
-        usage: {
-          prompt_tokens: estimateTokens(built.text.length),
-          completion_tokens: estimateTokens(rawText.length),
-          total_tokens: estimateTokens(built.text.length + rawText.length),
         },
-      });
+        {
+          ...(requestedEffort ? { "x-copilot-requested-effort": requestedEffort } : {}),
+          "x-copilot-resolved-effort": resolvedEffort,
+          "x-copilot-resolved-model": modelUsed,
+          "x-copilot-backend": backendUsed,
+        },
+      );
     } catch (err) {
       const failure = classifyError(err);
       sendJson(res, failure.status, {
@@ -4073,6 +4753,9 @@ export async function startCopilotApiBridge(
       sendJson(res, 200, {
         ok: true,
         provider: "copilot-web",
+        pid: process.pid,
+        activeRequests,
+        draining,
         directApi: directEnabled,
         directM365Api: directM365Enabled,
         directWordApi: directWordEnabled,
@@ -4206,8 +4889,20 @@ export async function startCopilotApiBridge(
       });
       return;
     }
-    const backendKey = targetModel.backend ?? "powerpoint";
-    const laneKey = requestLaneKey(req, body, path, backendKey);
+    let effectiveModel = targetModel;
+    let backendKey: CopilotWebBackend = effectiveModel.backend ?? "powerpoint";
+    let laneKey = requestLaneKey(req, body, path, backendKey);
+    if (!isWordRoute && backendKey === "powerpoint" && engine.hasBackend?.("word")) {
+      const stickyId = extractStickySessionId(laneKey, backendKey);
+      if (isStickyWordSession(stickyId)) {
+        const sibling = resolveSiblingOfficeModel(effectiveModel, options.profileDir);
+        if (sibling) {
+          effectiveModel = sibling;
+          backendKey = "word";
+          laneKey = `word:${stickyId}`;
+        }
+      }
+    }
 
     activeRequests += 1;
     try {
@@ -4216,7 +4911,7 @@ export async function startCopilotApiBridge(
         res,
         body,
         (signal) => laneManager.acquire(backendKey, laneKey, signal),
-        targetModel,
+        effectiveModel,
       );
     } catch (err) {
       // Only reachable when the client left before the handler caught cancellation.
@@ -4239,11 +4934,27 @@ export async function startCopilotApiBridge(
     `[copilot-bridge] Multi-protocol Copilot Web bridge listening on http://${options.host ?? "127.0.0.1"}:${actualPort} (Responses + Anthropic Messages + Chat Completions)`,
   );
 
-  const close = async () => {
+  const close = async (closeOpts?: { readonly drainMs?: number }) => {
+    draining = true;
     clearInterval(idleTimer);
-    laneManager.reset();
     server.closeIdleConnections?.();
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    const drainMs = Math.max(0, closeOpts?.drainMs ?? 0);
+    if (drainMs > 0 && activeRequests > 0) {
+      log(
+        `[copilot-bridge] draining ${activeRequests} active request(s) for up to ${Math.round(drainMs / 1_000)}s before shutdown...`,
+      );
+      const deadline = Date.now() + drainMs;
+      while (activeRequests > 0 && Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
+      if (activeRequests > 0) {
+        log(
+          `[copilot-bridge] drain deadline reached with ${activeRequests} active request(s) still in flight; forcing close.`,
+        );
+      }
+    }
+    laneManager.reset();
     server.closeAllConnections?.();
     await closed;
     await engine.close().catch(() => {});

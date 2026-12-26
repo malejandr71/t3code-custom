@@ -153,8 +153,17 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
     idleExitMs: Math.max(0, idleMinutes) * 60_000,
   });
 
+  let shuttingDown = false;
+  const drainMs = Number(process.env.COPILOT_WEB_DRAIN_MS ?? 60_000);
   const shutdown = () => {
-    void bridge.close().finally(() => process.exit(0));
+    if (shuttingDown) {
+      // Second signal forces immediate exit.
+      process.exit(0);
+    }
+    shuttingDown = true;
+    void bridge
+      .close({ drainMs: Number.isFinite(drainMs) && drainMs > 0 ? drainMs : 0 })
+      .finally(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

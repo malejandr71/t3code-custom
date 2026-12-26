@@ -145,7 +145,7 @@ export interface DirectAugLoopEngineOptions {
   }) => Promise<DirectAugLoopUploadedImage>;
 }
 
-class SeedExpiredError extends Error {
+export class SeedExpiredError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "SeedExpiredError";
@@ -2542,10 +2542,23 @@ export class DirectAugLoopEngine {
         const firstOutputTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 300_000
+            ? 360_000
             : isHigh
-              ? 180_000
+              ? 240_000
               : 120_000;
+        // PowerPoint Opus 5.5 max/xhigh emits only `thoughts_hardcoded` while thinking for
+        // 155-350s (p50=169s, p90=316s); only enable canned-spinner early kill when opted in.
+        const envSpinnerMs = Number.parseInt(process.env.COPILOT_WEB_SPINNER_STALL_MS ?? "", 10);
+        const hardcodedSpinnerTimeoutMs =
+          !shortTestTimeout && Number.isFinite(envSpinnerMs) && envSpinnerMs >= 50
+            ? envSpinnerMs
+            : 0;
+        const envFirstFrameMs = Number.parseInt(process.env.COPILOT_WEB_FIRST_FRAME_MS ?? "", 10);
+        const firstFrameTimeoutMs = shortTestTimeout
+          ? 0
+          : Number.isFinite(envFirstFrameMs) && envFirstFrameMs >= 50
+            ? envFirstFrameMs
+            : 45_000;
         const streamIdleTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
@@ -2563,6 +2576,8 @@ export class DirectAugLoopEngine {
         let sawResponse = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
         let firstResponseTimer: ReturnType<typeof setTimeout> | undefined;
+        let spinnerStallTimer: ReturnType<typeof setTimeout> | undefined;
+        let firstFrameTimer: ReturnType<typeof setTimeout> | undefined;
         const clearTurnTimers = () => {
           if (timeoutTimer) {
             clearTimeout(timeoutTimer);
@@ -2571,6 +2586,14 @@ export class DirectAugLoopEngine {
           if (firstResponseTimer) {
             clearTimeout(firstResponseTimer);
             firstResponseTimer = undefined;
+          }
+          if (spinnerStallTimer) {
+            clearTimeout(spinnerStallTimer);
+            spinnerStallTimer = undefined;
+          }
+          if (firstFrameTimer) {
+            clearTimeout(firstFrameTimer);
+            firstFrameTimer = undefined;
           }
         };
         const rejectTimedOut = (reason: string, message: string) => {
@@ -2595,6 +2618,37 @@ export class DirectAugLoopEngine {
             );
           }, waitMs);
           timeoutTimer.unref();
+        };
+        const armSpinnerStallTimeout = () => {
+          if (hardcodedSpinnerTimeoutMs <= 0 || spinnerStallTimer || sawResponse) return;
+          spinnerStallTimer = setTimeout(() => {
+            const pending = this.shared.pendingQueries.get(queryId);
+            if (!pending || sawResponse || pending.realThoughtChunks > 0) return;
+            rejectTimedOut(
+              "hardcoded_spinner_stall",
+              `Direct AugLoop turn timed out after ${Math.round(hardcodedSpinnerTimeoutMs / 1_000)}s stalled on canned progress (0 real thoughts, 0 chars).`,
+            );
+          }, hardcodedSpinnerTimeoutMs);
+          spinnerStallTimer.unref();
+        };
+        const armFirstFrameTimeout = () => {
+          if (firstFrameTimeoutMs <= 0 || firstFrameTimer) return;
+          firstFrameTimer = setTimeout(() => {
+            const pending = this.shared.pendingQueries.get(queryId);
+            if (!pending || pending.frameCount > 0) return;
+            rt.conversationId = undefined;
+            rt.previousResponseId = undefined;
+            rt.history = [];
+            rt.epoch = this.epochCounter += 1;
+            rejectTimedOut(
+              "no_first_frame",
+              `Direct AugLoop turn timed out after ${Math.round(firstFrameTimeoutMs / 1_000)}s with 0 frames (stale sessionKey).`,
+            );
+            if (this.shared.pendingQueries.size === 0) {
+              this.closeSharedSocket();
+            }
+          }, firstFrameTimeoutMs);
+          firstFrameTimer.unref();
         };
         const armFirstResponseDeadline = () => {
           if (firstResponseTimer) clearTimeout(firstResponseTimer);
@@ -2625,15 +2679,38 @@ export class DirectAugLoopEngine {
             onDelta: (delta) => {
               emittedDelta = true;
               sawResponse = true;
+              if (firstFrameTimer) {
+                clearTimeout(firstFrameTimer);
+                firstFrameTimer = undefined;
+              }
               if (firstResponseTimer) {
                 clearTimeout(firstResponseTimer);
                 firstResponseTimer = undefined;
+              }
+              if (spinnerStallTimer) {
+                clearTimeout(spinnerStallTimer);
+                spinnerStallTimer = undefined;
               }
               armStallTimeout();
               turn.onDelta?.(delta);
             },
             onThought: (thought, hardcoded) => {
-              if (!hardcoded && !sawResponse) armStallTimeout();
+              if (firstFrameTimer) {
+                clearTimeout(firstFrameTimer);
+                firstFrameTimer = undefined;
+              }
+              if (!hardcoded) {
+                if (spinnerStallTimer) {
+                  clearTimeout(spinnerStallTimer);
+                  spinnerStallTimer = undefined;
+                }
+                if (!sawResponse) armStallTimeout();
+              } else if (!sawResponse) {
+                const pending = this.shared.pendingQueries.get(queryId);
+                if (pending && pending.realThoughtChunks === 0 && pending.thoughtChunks >= 2) {
+                  armSpinnerStallTimeout();
+                }
+              }
               turn.onThought?.(thought);
             },
             onProgress: () => {
@@ -2733,6 +2810,7 @@ export class DirectAugLoopEngine {
           });
 
           armStallTimeout();
+          armFirstFrameTimeout();
           armFirstResponseDeadline();
 
           let result: Awaited<typeof turnPromise>;
@@ -2785,6 +2863,7 @@ export class DirectAugLoopEngine {
             ...(result.thought ? { thought: result.thought } : {}),
             deckUrl: seed.fileUrl,
             modelUsed: resolvedModelUsed,
+            ...(resolvedEffort ? { effortUsed: resolvedEffort } : {}),
           };
         } finally {
           turn.signal?.removeEventListener("abort", onAbort);

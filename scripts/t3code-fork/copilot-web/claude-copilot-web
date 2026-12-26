@@ -57,17 +57,34 @@ export CLAUDE_STREAM_IDLE_TIMEOUT_MS="${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-900000}"
 export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="${CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS:-900000}"
 export CLAUDE_CODE_MAX_RETRIES="${CLAUDE_CODE_MAX_RETRIES:-2}"
 
-# This provider has its own Claude home, which starts without the user's skills: link them in.
+# This provider has its own Claude home, which starts without the user's skills/settings: link/bootstrap them in.
 CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-}"
 if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
-  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
-    [ -f "$skill" ] || continue
-    dir="$(dirname "$skill")"
-    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+  mkdir -p "$CLAUDE_HOME/skills" "$CLAUDE_HOME/plugins" 2>/dev/null || true
+  for entry in "$HOME"/.claude/skills/*; do
+    [ -e "$entry" ] || continue
+    base="$(basename "$entry")"
+    case "$base" in .*) continue ;; esac
+    link="$CLAUDE_HOME/skills/$base"
     if [ ! -e "$link" ] && [ ! -L "$link" ]; then
-      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+      ln -s "$entry" "$link" || true
     fi
   done
+  if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
+    node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
+    if [ -x "$node_bin" ]; then
+      "$node_bin" -e '
+        const fs = require("fs");
+        try {
+          const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const out = {};
+          if (src.enabledPlugins) out.enabledPlugins = src.enabledPlugins;
+          if (src.extraKnownMarketplaces) out.extraKnownMarketplaces = src.extraKnownMarketplaces;
+          if (Object.keys(out).length > 0) fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\n");
+        } catch {}
+      ' "$HOME/.claude/settings.json" "$CLAUDE_HOME/settings.json" 2>/dev/null || true
+    fi
+  fi
 fi
 
 exec "$CLAUDE_BIN" "$@"

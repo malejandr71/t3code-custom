@@ -174,6 +174,7 @@ launch_detached_bridge() {
       --unit="$unit"
       --collect
       --property=KillMode=process
+      --property=TimeoutStopSec=75s
       --working-directory="$STATE_DIR"
       --property="StandardOutput=append:$LOG_FILE"
       --property="StandardError=append:$LOG_FILE"
@@ -310,16 +311,20 @@ case "\${1:-}" in
     exit 0
     ;;
   --bridge-stop)
+    active_reqs="$(curl -fsS -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | sed -n 's/.*"activeRequests":\\([0-9]\\+\\).*/\\1/p' || true)"
+    if [ -n "$active_reqs" ] && [ "$active_reqs" -gt 0 ] 2>/dev/null; then
+      echo "codex-copilot-web: draining $active_reqs active request(s) cleanly before stopping bridge on port $PORT..." >&2
+    fi
     if systemd_user_available; then
       systemctl --user stop "copilot-web-bridge-\${PORT}.service" 2>/dev/null || true
       systemctl --user reset-failed "copilot-web-bridge-\${PORT}.service" 2>/dev/null || true
     fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      kill -TERM "$(cat "$PID_FILE")" 2>/dev/null || true
     else
       listener_pid="$(ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\\([0-9]\\+\\).*/\\1/p' | head -n 1 || true)"
       if [ -n "$listener_pid" ] && ps -p "$listener_pid" -o args= 2>/dev/null | grep -Eq 'copilotWeb/bridgeMain\\.ts|__copilot-web-bridge'; then
-        kill "$listener_pid" 2>/dev/null || true
+        kill -TERM "$listener_pid" 2>/dev/null || true
       fi
     fi
     rm -f "$PID_FILE"
@@ -397,14 +402,31 @@ export CLAUDE_CODE_MAX_RETRIES="\${CLAUDE_CODE_MAX_RETRIES:-2}"
 
 CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
 if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
-  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
-    [ -f "$skill" ] || continue
-    dir="$(dirname "$skill")"
-    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+  mkdir -p "$CLAUDE_HOME/skills" "$CLAUDE_HOME/plugins" 2>/dev/null || true
+  for entry in "$HOME"/.claude/skills/*; do
+    [ -e "$entry" ] || continue
+    base="$(basename "$entry")"
+    case "$base" in .*) continue ;; esac
+    link="$CLAUDE_HOME/skills/$base"
     if [ ! -e "$link" ] && [ ! -L "$link" ]; then
-      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+      ln -s "$entry" "$link" || true
     fi
   done
+  if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
+    node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
+    if [ -x "$node_bin" ]; then
+      "$node_bin" -e '
+        const fs = require("fs");
+        try {
+          const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const out = {};
+          if (src.enabledPlugins) out.enabledPlugins = src.enabledPlugins;
+          if (src.extraKnownMarketplaces) out.extraKnownMarketplaces = src.extraKnownMarketplaces;
+          if (Object.keys(out).length > 0) fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\\n");
+        } catch {}
+      ' "$HOME/.claude/settings.json" "$CLAUDE_HOME/settings.json" 2>/dev/null || true
+    fi
+  fi
 fi
 
 exec "$CLAUDE_BIN" "$@"
@@ -559,14 +581,31 @@ export CLAUDE_CODE_MAX_RETRIES="\${CLAUDE_CODE_MAX_RETRIES:-2}"
 
 CLAUDE_HOME="\${CLAUDE_CONFIG_DIR:-}"
 if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
-  for skill in "$HOME"/.claude/skills/*/SKILL.md; do
-    [ -f "$skill" ] || continue
-    dir="$(dirname "$skill")"
-    link="$CLAUDE_HOME/skills/$(basename "$dir")"
+  mkdir -p "$CLAUDE_HOME/skills" "$CLAUDE_HOME/plugins" 2>/dev/null || true
+  for entry in "$HOME"/.claude/skills/*; do
+    [ -e "$entry" ] || continue
+    base="$(basename "$entry")"
+    case "$base" in .*) continue ;; esac
+    link="$CLAUDE_HOME/skills/$base"
     if [ ! -e "$link" ] && [ ! -L "$link" ]; then
-      mkdir -p "$CLAUDE_HOME/skills" && ln -s "$dir" "$link" || true
+      ln -s "$entry" "$link" || true
     fi
   done
+  if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
+    node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
+    if [ -x "$node_bin" ]; then
+      "$node_bin" -e '
+        const fs = require("fs");
+        try {
+          const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const out = {};
+          if (src.enabledPlugins) out.enabledPlugins = src.enabledPlugins;
+          if (src.extraKnownMarketplaces) out.extraKnownMarketplaces = src.extraKnownMarketplaces;
+          if (Object.keys(out).length > 0) fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\\n");
+        } catch {}
+      ' "$HOME/.claude/settings.json" "$CLAUDE_HOME/settings.json" 2>/dev/null || true
+    fi
+  fi
 fi
 
 exec "$CLAUDE_BIN" "$@"

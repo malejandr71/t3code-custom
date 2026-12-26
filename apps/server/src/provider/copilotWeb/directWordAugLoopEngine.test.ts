@@ -9,6 +9,7 @@ import {
   DirectWordAugLoopEngine,
   mapWordSelectedModel,
   pickPreservedWordFinalText,
+  repairWordFootnoteTailCorruption,
 } from "./directWordAugLoopEngine.ts";
 import { WORD_COPILOT_MODELS, resolveWordCopilotModel } from "./wordModelCatalog.ts";
 
@@ -62,10 +63,10 @@ class MockWordSocket implements DirectAugLoopSocketLike {
     this.emit("message", { data: JSON.stringify(frame) });
   }
 
-  close(): void {
+  close(code = 1000): void {
     if (this.readyState === 3) return;
     this.readyState = 3;
-    this.emit("close", { code: 1000 });
+    this.emit("close", { code });
   }
 
   private emit(type: string, ev: { data?: unknown; code?: number }): void {
@@ -95,6 +96,7 @@ function makeStandardMockSocket(
       requestId: string;
       conversationId: string;
       clientConversationId: string;
+      isNewConversation?: boolean;
       content: {
         query: string;
         messageAnnotations: Array<{
@@ -727,6 +729,343 @@ describe("DirectWordAugLoopEngine", () => {
       expect(logs.some((l) => l.includes("reason=first_response_deadline"))).toBe(true);
     } finally {
       for (const iv of timers) clearInterval(iv);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs Word's [^...] footnote-parser prefix splice corruption without duplicating tool calls or leaking JSON", () => {
+    // 1) Exact wire capture pattern (Screenshot 2 / task-79): completed = S + "\n\n" + P + S
+    const P1 = [
+      "هفحص اللوجات دلوقتي.",
+      "```action",
+      '{"name": "Bash", "arguments": {"command": "sed -E \'s/([0-9]+): ',
+    ].join("\n");
+    const S1 =
+      '[^ ]+ /\\\\1 /\' /var/log/app.log", "description": "Check live server", "timeout": 300000}}\n```';
+    const corrupted1 = `${S1}\n\n${P1}${S1}`;
+    expect(repairWordFootnoteTailCorruption(P1, corrupted1)).toBe(`${P1}${S1}`);
+    expect(pickPreservedWordFinalText(P1, corrupted1).text).toBe(`${P1}${S1}`);
+
+    // 2) Zero-separator pattern (L314 real JSONL capture): completed = S + P + S
+    const P2 =
+      'هقرا دلوقتي من السيرفر:\n```action\n{"name": "Bash", "arguments": {"command": "git grep -nE \'^(ts|mjs).+';
+    const S2 = '[^/]+\' src/", "description": "Read error handler", "timeout": 120000}}\n```';
+    const corrupted2 = `${S2}${P2}${S2}`;
+    expect(repairWordFootnoteTailCorruption(P2, corrupted2)).toBe(`${P2}${S2}`);
+
+    // 3) Multiple [^...] in a single response where working stopped before the LAST [^ and Word collapsed spaces.
+    const P3 =
+      'Check both patterns:\n```action\n{"name": "Bash", "arguments": {"command": "grep -E \'[^ ]+\' a && grep -E \'';
+    const S3 = '[^/]+\' b", "description": "Two regexes"}}\n```';
+    const corrupted3 = `${S3}\n\n${P3.replace(/  +/g, " ")}${S3}`;
+    expect(repairWordFootnoteTailCorruption(P3, corrupted3)).toBe(`${P3}${S3}`);
+
+    // 4) Even when streamedWorking is empty (single completed frame), standalone suffix-mirror detection repairs it!
+    expect(repairWordFootnoteTailCorruption("", corrupted1)).toBe(`${P1}${S1}`);
+    expect(repairWordFootnoteTailCorruption("", corrupted2)).toBe(`${P2}${S2}`);
+
+    // 5) Normal uncorrupted responses (including legitimate [^...] regexes!) are NEVER altered.
+    const normal = `${P1}${S1}`;
+    expect(repairWordFootnoteTailCorruption(normal, normal)).toBeUndefined();
+    expect(repairWordFootnoteTailCorruption("", normal)).toBeUndefined();
+    expect(pickPreservedWordFinalText(normal, normal).text).toBe(normal);
+  });
+
+  it("deduplicates cumulative revised working frames on Word and reports server effort telemetry when present", async () => {
+    const profileDir = makeTempProfile();
+    const P = 'هفحص الملف.\n```action\n{"name": "Bash", "arguments": {"command": "grep \'';
+    const S = '[^ ]+\' app.log", "description": "grep log"}}\n```';
+    const mock = makeStandardMockSocket((body, s) => {
+      setTimeout(() => {
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-footnote",
+                    content: { messageType: "Chat", status: "working", text: P.slice(0, 30) },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-footnote",
+                    content: { messageType: "Chat", status: "working", text: P },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-footnote",
+                    agentTelemetry: {
+                      agentModelTypeUsed: "Opus55",
+                      resolvedModelConfig: { reasoningEffort: "max" },
+                    },
+                    content: {
+                      messageType: "Chat",
+                      status: "completed",
+                      text: `${S}\n\n${P}${S}`,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }, 5);
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const res = await engine.sendTurn({
+        prompt: "grep",
+        model: resolveWordCopilotModel("claude-opus-5.5"),
+        effort: "max",
+        newConversation: true,
+      });
+      expect(res.text).toBe(`${P}${S}`);
+      expect(res.effortUsed).toBe("max");
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs multi-tool, no-prose glued-backtick, and multi-[^ Word footnote splices", () => {
+    // 1) Multi-tool where Tool 1 contains [^ and Tool 2 follows it.
+    const p1 =
+      'هراجع الملفين دلوقتي:\n```action\n{"name": "Bash", "arguments": {"command": "grep -nE \'';
+    const s1 =
+      '[^\\" ]+\' package.json | head -5", "description": "Check package keys"}}\n```\n```action\n{"name": "Bash", "arguments": {"command": "echo SECOND_TOOL_OK", "description": "Run second tool"}}\n```';
+    expect(repairWordFootnoteTailCorruption(p1, `${s1}\n\n${p1}${s1}\n\n`)).toBe(`${p1}${s1}`);
+    expect(repairWordFootnoteTailCorruption("", `${s1}\n\n${p1}${s1}\n\n`)).toBe(`${p1}${s1}`);
+
+    // 2) No prose at all, 6 glued backticks between spliced tail and opening ```action.
+    const p2 = '```action\n{"name": "Bash", "arguments": {"command": "grep -o \'';
+    const s2 =
+      '[^\\"_]+\' file.txt | head -5", "description": "Check tokens", "timeout": 60000}}\n```\n```action\n{"name": "Bash", "arguments": {"command": "echo AFTER_TOKENS", "description": "After tokens"}}\n```';
+    expect(repairWordFootnoteTailCorruption(p2, `${s2}${p2}${s2}`)).toBe(`${p2}${s2}`);
+    expect(repairWordFootnoteTailCorruption("", `${s2}${p2}${s2}`)).toBe(`${p2}${s2}`);
+
+    // 3) Multiple [^ occurrences across two tools (Word slices at the last [^).
+    const p3 =
+      'هفحص النمطين دلوقتي:\n```action\n{"name": "Bash", "arguments": {"command": "sed -E \'s/[^ ]+/X/g\' a.txt && grep -E \'[^/]+\\.ts$\' b.txt", "description": "Check two regexes"}}\n```\n```action\n{"name": "Bash", "arguments": {"command": "grep -E \'';
+    const s3 = '[^0-9]+\' c.txt", "description": "Third regex"}}\n```';
+    expect(repairWordFootnoteTailCorruption(p3, `${s3}\n\n${p3}${s3}\n\n`)).toBe(`${p3}${s3}`);
+    expect(repairWordFootnoteTailCorruption("", `${s3}\n\n${p3}${s3}\n\n`)).toBe(`${p3}${s3}`);
+  });
+
+  it("invalidates conversationId and advances laneEpoch on idle sibling lanes when shared Word WS closes", async () => {
+    const profileDir = makeTempProfile();
+    const seenSignals: Array<{ conversationId: string; isNewConversation: boolean }> = [];
+    let turnCount = 0;
+    const mock = makeStandardMockSocket((body, s) => {
+      turnCount += 1;
+      seenSignals.push({
+        conversationId: body.conversationId,
+        isNewConversation: Boolean(body.isNewConversation),
+      });
+      if (turnCount === 1) {
+        setTimeout(() => {
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: body.requestId,
+                      conversationId: "srv-conv-lane0",
+                      content: { messageType: "Chat", status: "completed", text: "lane0 ok" },
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }, 5);
+        return;
+      }
+      if (turnCount === 2) {
+        // Drop shared socket while lane 1 is pending and lane 0 is idle.
+        setTimeout(() => s.close(1006), 5);
+        return;
+      }
+      setTimeout(() => {
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-fresh",
+                    content: { messageType: "Chat", status: "completed", text: "fresh ok" },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }, 5);
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      const r0 = await engine.sendTurn({
+        lane: 0,
+        prompt: "lane0 turn 1",
+        model: opus,
+        newConversation: true,
+      });
+      expect(r0.text).toBe("lane0 ok");
+      const epochBeforeDrop = engine.laneEpoch(0);
+
+      // Lane 1 triggers WS code=1006 drop and auto-reconnects cleanly on retry.
+      const r1 = await engine.sendTurn({
+        lane: 1,
+        prompt: "lane1 turn 1",
+        model: opus,
+        newConversation: true,
+      });
+      expect(r1.text).toBe("fresh ok");
+
+      // Idle lane 0 MUST have had its epoch bumped and its stale server conversationId cleared.
+      expect(engine.laneEpoch(0)).toBeGreaterThan(epochBeforeDrop);
+
+      const r0After = await engine.sendTurn({
+        lane: 0,
+        prompt: "lane0 after drop",
+        model: opus,
+        newConversation: false,
+      });
+      expect(r0After.text).toBe("fresh ok");
+      expect(seenSignals[seenSignals.length - 1]).toEqual({
+        conversationId: "",
+        isNewConversation: true,
+      });
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows quiet 0-frame Word thinking by default and enforces COPILOT_WORD_FIRST_FRAME_MS when set", async () => {
+    const profileDir = makeTempProfile();
+    const prevFirstFrameEnv = process.env.COPILOT_WORD_FIRST_FRAME_MS;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let mode: "quiet_ok" | "hung_zero_frames" = "quiet_ok";
+    const mock = makeStandardMockSocket((body, s) => {
+      if (mode === "quiet_ok") {
+        // Emit no frames at all for 140ms, then complete cleanly.
+        const t = setTimeout(() => {
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: body.requestId,
+                      conversationId: "srv-quiet",
+                      content: { messageType: "Chat", status: "completed", text: "quiet ok" },
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }, 140);
+        timers.push(t);
+      }
+      // In hung_zero_frames mode, send nothing at all.
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 120_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      delete process.env.COPILOT_WORD_FIRST_FRAME_MS;
+      mode = "quiet_ok";
+      const ok = await engine.sendTurn({
+        lane: 0,
+        prompt: "quiet delta",
+        model: opus,
+        effort: "max",
+        newConversation: true,
+      });
+      expect(ok.text).toBe("quiet ok");
+
+      process.env.COPILOT_WORD_FIRST_FRAME_MS = "100";
+      mode = "hung_zero_frames";
+      const epochBefore = engine.laneEpoch(0);
+      await expect(
+        engine.sendTurn({
+          lane: 0,
+          prompt: "stale silent",
+          model: opus,
+          effort: "max",
+          newConversation: true,
+        }),
+      ).rejects.toThrow(/0 frames \(stale session\)/i);
+      expect(engine.laneEpoch(0)).toBeGreaterThan(epochBefore);
+    } finally {
+      if (prevFirstFrameEnv === undefined) delete process.env.COPILOT_WORD_FIRST_FRAME_MS;
+      else process.env.COPILOT_WORD_FIRST_FRAME_MS = prevFirstFrameEnv;
+      for (const t of timers) clearTimeout(t);
       await engine.close();
       NodeFS.rmSync(profileDir, { recursive: true, force: true });
     }

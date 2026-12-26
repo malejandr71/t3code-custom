@@ -1351,4 +1351,277 @@ NodeTest.describe("DirectAugLoopEngine", () => {
       }
     },
   );
+
+  NodeTest.it(
+    "fails fast on PowerPoint canned hardcoded-spinner deadlocks via COPILOT_WEB_SPINNER_STALL_MS and returns server effortUsed",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-spinner-stall-"));
+      const prevSpinnerEnv = process.env.COPILOT_WEB_SPINNER_STALL_MS;
+      const timers: Array<ReturnType<typeof setInterval>> = [];
+      try {
+        process.env.COPILOT_WEB_SPINNER_STALL_MS = "120";
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-spin",
+          augToken: "aug-spin",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        let mode: "spinner_deadlock" | "real_thought_ok" = "spinner_deadlock";
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          turnTimeoutMs: 120_000,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                const qid = String(body.queryId);
+                let tick = 0;
+                const iv = setInterval(() => {
+                  tick += 1;
+                  if (mode === "spinner_deadlock") {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "thoughts_hardcoded",
+                                chunkContent: `<|im_sep|>Thinking... ${tick}`,
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else if (tick === 1) {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "thoughts",
+                                chunkContent: "<|im_sep|>Real reasoning step",
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else if (tick === 8) {
+                    clearInterval(iv);
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "complete",
+                                finalResponse: {
+                                  assistantResponse: "Done after real thought",
+                                  agentTelemetry: {
+                                    agentModelTypeUsed: "Opus55Med",
+                                    resolvedModelConfig: { effort: "max" },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }
+                }, 25);
+                timers.push(iv);
+              }
+            };
+            return sock;
+          },
+        });
+        const opus = resolveCopilotWebModel("claude-opus-5.5");
+        try {
+          mode = "spinner_deadlock";
+          await NodeAssert.rejects(
+            engine.sendTurn({ model: opus, lane: 0, prompt: "deadlock", effort: "max" }),
+            (err: unknown) =>
+              err instanceof CopilotTransientError &&
+              /stalled on canned progress/i.test(err.message),
+          );
+
+          mode = "real_thought_ok";
+          const res = await engine.sendTurn({
+            model: opus,
+            lane: 0,
+            prompt: "real thought",
+            effort: "max",
+          });
+          NodeAssert.equal(res.text, "Done after real thought");
+          NodeAssert.equal(res.effortUsed, "max");
+        } finally {
+          for (const iv of timers) clearInterval(iv);
+          await engine.close();
+        }
+      } finally {
+        if (prevSpinnerEnv === undefined) delete process.env.COPILOT_WEB_SPINNER_STALL_MS;
+        else process.env.COPILOT_WEB_SPINNER_STALL_MS = prevSpinnerEnv;
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "allows PowerPoint canned thoughts_hardcoded by default and resets lane epoch on COPILOT_WEB_FIRST_FRAME_MS",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-first-frame-"));
+      const prevSpinnerEnv = process.env.COPILOT_WEB_SPINNER_STALL_MS;
+      const prevFirstFrameEnv = process.env.COPILOT_WEB_FIRST_FRAME_MS;
+      const timers: Array<ReturnType<typeof setInterval>> = [];
+      try {
+        delete process.env.COPILOT_WEB_SPINNER_STALL_MS;
+        delete process.env.COPILOT_WEB_FIRST_FRAME_MS;
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-ff",
+          augToken: "aug-ff",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        let mode: "canned_then_done" | "zero_frames" = "canned_then_done";
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          turnTimeoutMs: 120_000,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                if (mode === "zero_frames") return;
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                const qid = String(body.queryId);
+                let tick = 0;
+                const iv = setInterval(() => {
+                  tick += 1;
+                  if (tick <= 6) {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "thoughts_hardcoded",
+                                chunkContent: `<|im_sep|>Thinking... ${tick}`,
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else {
+                    clearInterval(iv);
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "complete",
+                                finalResponse: {
+                                  assistantResponse: "Done after canned spinners",
+                                  agentTelemetry: {
+                                    agentModelTypeUsed: "Opus55Med",
+                                    resolvedModelConfig: { effort: "max" },
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }
+                }, 25);
+                timers.push(iv);
+              }
+            };
+            return sock;
+          },
+        });
+        const opus = resolveCopilotWebModel("claude-opus-5.5");
+        try {
+          mode = "canned_then_done";
+          const res = await engine.sendTurn({
+            model: opus,
+            lane: 0,
+            prompt: "heavy max turn",
+            effort: "max",
+          });
+          NodeAssert.equal(res.text, "Done after canned spinners");
+          NodeAssert.equal(res.effortUsed, "max");
+
+          process.env.COPILOT_WEB_FIRST_FRAME_MS = "100";
+          mode = "zero_frames";
+          const epochBefore = engine.laneEpoch(0);
+          await NodeAssert.rejects(
+            engine.sendTurn({ model: opus, lane: 0, prompt: "silent stale", effort: "max" }),
+            (err: unknown) =>
+              err instanceof CopilotTransientError &&
+              /0 frames \(stale sessionKey\)/i.test(err.message),
+          );
+          NodeAssert.ok(engine.laneEpoch(0) > epochBefore);
+        } finally {
+          for (const iv of timers) clearInterval(iv);
+          await engine.close();
+        }
+      } finally {
+        if (prevSpinnerEnv === undefined) delete process.env.COPILOT_WEB_SPINNER_STALL_MS;
+        else process.env.COPILOT_WEB_SPINNER_STALL_MS = prevSpinnerEnv;
+        if (prevFirstFrameEnv === undefined) delete process.env.COPILOT_WEB_FIRST_FRAME_MS;
+        else process.env.COPILOT_WEB_FIRST_FRAME_MS = prevFirstFrameEnv;
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

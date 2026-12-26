@@ -19,6 +19,7 @@ import {
   isUnactedNextStepNarration,
   LaneManager,
   parseCopilotTurnOutput,
+  resolveCopilotToolCall,
   sanitizePromptMessageText,
   startCopilotApiBridge,
   stripPowerPointBoilerplate,
@@ -714,7 +715,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
       NodeAssert.equal(recordedTurns.length, 3);
       NodeAssert.equal(recordedTurns[1]?.newConversation, true);
       NodeAssert.equal(recordedTurns[2]?.newConversation, true);
-      NodeAssert.equal(recordedTurns[2]?.allowEditing, false);
+      // Minimal retry keeps allowEditing=true so Microsoft never flips to "Chat only" refusal mode.
+      NodeAssert.equal(recordedTurns[2]?.allowEditing, true);
       NodeAssert.ok(sse.includes("copilot_web_refused"));
       NodeAssert.ok(!sse.includes('"type":"function_call"'));
       NodeAssert.ok(!sse.includes('"type":"tool_use"'));
@@ -1144,7 +1146,8 @@ NodeTest.describe("Copilot Web Multi-Protocol API Bridge", () => {
         );
         NodeAssert.ok(recordedTurns[1]!.prompt.includes("mcp__t3-code__delegate_task"));
         NodeAssert.ok(recordedTurns[1]!.prompt.includes("لو الخطوة الجاية محتاجة"));
-        NodeAssert.ok(recordedTurns[1]!.prompt.includes("مسوّدة نصّية فقط"));
+        NodeAssert.ok(recordedTurns[1]!.prompt.includes("صيغة مسوّدة الخطوات (JSON)"));
+        NodeAssert.ok(!recordedTurns[1]!.prompt.includes("النظام بينفّذ كل بلوك"));
         NodeAssert.ok(!recordedTurns[1]!.prompt.includes("سكريبت محلي"));
         NodeAssert.equal(json.stop_reason, "tool_use");
         NodeAssert.ok(json.content.some((b) => b.type === "tool_use" && b.name === "Bash"));
@@ -2930,11 +2933,12 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
       };
 
       try {
-        // 1) PowerPoint high refusal -> compact retry -> Word Opus55 failover -> HTTP 200 tool_use.
+        // 1) PowerPoint high refusal -> IMMEDIATE fast failover to Word Opus55 (avoids wasted
+        // PowerPoint retry), AND Turn 2 stays sticky on Word Opus55 with warm delta continuity!
         fbTurns.length = 0;
         script = async (opts) => {
           if ((opts.model.backend ?? "powerpoint") === "powerpoint") {
-            return "أنا هنا مساعد PowerPoint، ومش هكتب بلوكات action لجهازك.";
+            return "مقدرش أأكدلك إن ده اتعمل فعلًا. أنا وكيل PowerPoint وشغال على عرض تقديمي عن القطط، ومش متوصل بجهازك. كمان بلوكات `action` اللي بصيغة JSON مفيش حاجة هنا بتنفذها.";
           }
           return '```action\n{"name":"Bash","arguments":{"command":"git status"}}\n```';
         };
@@ -2956,21 +2960,80 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         NodeAssert.equal(rHigh.status, 200);
         const jHigh = (await rHigh.json()) as {
           stop_reason: string;
-          content: Array<{ type: string; name?: string }>;
+          content: Array<{ type: string; id?: string; name?: string }>;
         };
         NodeAssert.equal(jHigh.stop_reason, "tool_use");
-        NodeAssert.equal(jHigh.content.find((b) => b.type === "tool_use")?.name, "Bash");
+        const toolUseBlock = jHigh.content.find((b) => b.type === "tool_use");
+        NodeAssert.equal(toolUseBlock?.name, "Bash");
         NodeAssert.deepEqual(
           fbTurns.map((t) => [t.model.backend ?? "powerpoint", t.model.xavierModelId, t.effort]),
           [
-            ["powerpoint", "Opus55Med", "high"],
             ["powerpoint", "Opus55Med", "high"],
             ["word", "Opus55", "high"],
           ],
         );
 
+        // 1b) Turn 2 of the same Claude Code session stays sticky on Word Opus55 as a warm delta
+        // without wasting another turn on PowerPoint.
+        fbTurns.length = 0;
+        script = async (opts) => {
+          NodeAssert.equal(opts.model.backend, "word");
+          NodeAssert.equal(opts.newConversation, false);
+          return "الريبو نظيف.";
+        };
+        const rHighTurn2 = await fetch(`${fbUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "content-type": "application/json",
+            "x-claude-code-session-id": "failover-high-sess",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            output_config: { effort: "high" },
+            tools: [bash],
+            messages: [
+              { role: "user", content: "افحص حالة الجت" },
+              {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: toolUseBlock?.id ?? "toolu_1",
+                    name: "Bash",
+                    input: { command: "git status" },
+                  },
+                ],
+              },
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "tool_result",
+                    tool_use_id: toolUseBlock?.id ?? "toolu_1",
+                    content: "nothing to commit",
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        NodeAssert.equal(rHighTurn2.status, 200);
+        NodeAssert.equal(rHighTurn2.headers.get("x-copilot-backend"), "word");
+        NodeAssert.deepEqual(
+          fbTurns.map((t) => [t.model.backend, t.newConversation]),
+          [["word", false]],
+        );
+
         // 2) PowerPoint max refusal -> IMMEDIATE fast failover to Word Opus55 at exact same max effort.
         fbTurns.length = 0;
+        script = async (opts) => {
+          if ((opts.model.backend ?? "powerpoint") === "powerpoint") {
+            return "أنا هنا مساعد PowerPoint، ومش هكتب بلوكات action لجهازك.";
+          }
+          return '```action\n{"name":"Bash","arguments":{"command":"git status"}}\n```';
+        };
         const rMax = await fetch(`${fbUrl}/v1/messages`, {
           method: "POST",
           headers: { "x-api-key": "t", "content-type": "application/json" },
@@ -3089,7 +3152,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           ],
         );
 
-        // 6) Vision attachment drop on PowerPoint -> immediate same-model failover to Word WITH image bytes preserved.
+        // 6) PowerPoint image turns proactively route straight to same-model Word sibling WITH image bytes preserved.
         fbTurns.length = 0;
         script = async (opts) => {
           if ((opts.model.backend ?? "powerpoint") === "powerpoint") {
@@ -3122,15 +3185,13 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         NodeAssert.equal(rVision.status, 200);
         const jVision = (await rVision.json()) as { content: Array<{ text?: string }> };
         NodeAssert.equal(jVision.content[0]?.text, "Red");
+        NodeAssert.equal(rVision.headers.get("x-copilot-backend"), "word");
         NodeAssert.deepEqual(
           fbTurns.map((t) => [t.model.backend ?? "powerpoint", t.images?.length ?? 0]),
-          [
-            ["powerpoint", 1],
-            ["word", 1],
-          ],
+          [["word", 1]],
         );
 
-        // 7) Sibling minimalRetry strips poisoned embedded handoff before `User message:` tail.
+        // 7) Sibling minimalRetry strips poisoned embedded handoff before `User message:` tail and keeps allowEditing=true.
         fbTurns.length = 0;
         script = async (opts) => {
           if (opts.prompt.includes("POISONED_HANDOFF_SENTINEL")) {
@@ -3157,7 +3218,7 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         NodeAssert.equal(rHandoff.status, 200);
         const lastTurn = fbTurns.at(-1)!;
         NodeAssert.equal(lastTurn.model.backend, "word");
-        NodeAssert.equal(lastTurn.allowEditing, false);
+        NodeAssert.equal(lastTurn.allowEditing, true);
         NodeAssert.ok(!lastTurn.prompt.includes("POISONED_HANDOFF_SENTINEL"));
         NodeAssert.ok(lastTurn.prompt.includes("Inspect /home/okaab/t3code-fork"));
 
@@ -3867,6 +3928,721 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
           process.env.CODEX_HOME = prevCodexHome;
         }
         NodeFS.rmSync(fakeCodexHome, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "parses embedded triple backticks inside JSON tool calls, resolves cross-harness aliases, strips detached tails, and echoes effort headers & reasoning",
+    async () => {
+      // 1) Embedded triple backticks inside JSON arguments never break tool fence parsing.
+      const withBackticks = [
+        "هكتب ملف الماركداون دلوقتي.",
+        "```action",
+        JSON.stringify({
+          name: "Write",
+          arguments: {
+            file_path: "/tmp/doc.md",
+            content: "# Title\n```bash\necho hi\n```\nDone.",
+          },
+        }),
+        "```",
+      ].join("\n");
+      const parsedBt = parseCopilotTurnOutput(withBackticks);
+      NodeAssert.equal(parsedBt.toolCalls.length, 1);
+      NodeAssert.equal(parsedBt.toolCalls[0]?.name, "Write");
+      NodeAssert.match(String(parsedBt.toolCalls[0]?.arguments.content), /```bash/);
+      NodeAssert.equal(parsedBt.visibleText, "هكتب ملف الماركداون دلوقتي.");
+
+      // 1b) Inline glued ```action fence immediately after Arabic/English prose (both newline and same-line space forms).
+      const gluedReply =
+        'هستخدم دليل تشخيص الأعطال عشان أربط رسالة الخطأ في الكود.```action\n{"name":"exec_command","arguments":{"cmd":"cat logs/app.log"}}\n```';
+      const parsedGlued = parseCopilotTurnOutput(gluedReply);
+      NodeAssert.equal(parsedGlued.toolCalls.length, 1);
+      NodeAssert.equal(parsedGlued.toolCalls[0]?.name, "exec_command");
+      NodeAssert.equal(
+        parsedGlued.visibleText,
+        "هستخدم دليل تشخيص الأعطال عشان أربط رسالة الخطأ في الكود.",
+      );
+      const sameLineGlued =
+        'هستخدم دليل تشخيص الأعطال في الكود.```action {"name":"exec_command","arguments":{"cmd":"sed -n 1,5p logs/app.log"}}```';
+      const parsedSameLine = parseCopilotTurnOutput(sameLineGlued);
+      NodeAssert.equal(parsedSameLine.toolCalls.length, 1);
+      NodeAssert.equal(parsedSameLine.toolCalls[0]?.name, "exec_command");
+      NodeAssert.equal(parsedSameLine.visibleText, "هستخدم دليل تشخيص الأعطال في الكود.");
+      NodeAssert.equal(
+        extractCopilotStreamableProse('في الكود.```action\n{"name":"exec_command"'),
+        "في الكود.",
+      );
+
+      // 2) ```json tool block parses when matching an available harness tool; unrelated json stays prose.
+      const claudeTools = [
+        {
+          name: "Bash",
+          callName: "Bash",
+          kind: "function" as const,
+          description: "Run bash command",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+        },
+        {
+          name: "Read",
+          callName: "Read",
+          kind: "function" as const,
+          description: "Read file",
+          parameters: { type: "object", properties: { file_path: { type: "string" } } },
+        },
+      ];
+      const jsonToolReply = '```json\n{"name":"exec_command","arguments":{"cmd":"ls -la"}}\n```';
+      const parsedJsonTool = parseCopilotTurnOutput(jsonToolReply, claudeTools);
+      NodeAssert.equal(parsedJsonTool.toolCalls.length, 1);
+      const resolvedAlias = resolveCopilotToolCall(parsedJsonTool.toolCalls[0]!, claudeTools);
+      NodeAssert.ok(!("error" in resolvedAlias));
+      NodeAssert.equal(resolvedAlias.tool.name, "Bash");
+      NodeAssert.equal(resolvedAlias.arguments.command, "ls -la");
+
+      const readAlias = resolveCopilotToolCall(
+        { name: "read_file", arguments: { path: "/tmp/a.ts", start_line: 10 } },
+        claudeTools,
+      );
+      NodeAssert.ok(!("error" in readAlias));
+      NodeAssert.equal(readAlias.tool.name, "Read");
+      NodeAssert.equal(readAlias.arguments.file_path, "/tmp/a.ts");
+      NodeAssert.equal(readAlias.arguments.offset, 10);
+
+      // Unrelated ```json data block stays intact in visibleText.
+      const plainJson = 'النتيجة:\n```json\n{"status":"ok","count":3}\n```';
+      const parsedPlain = parseCopilotTurnOutput(plainJson, claudeTools);
+      NodeAssert.equal(parsedPlain.toolCalls.length, 0);
+      NodeAssert.match(parsedPlain.visibleText, /"status":"ok"/);
+
+      // 3) Detached Word regex tool-JSON tail is stripped from visibleText (including closing ``` glued to prose).
+      const leakedTail =
+        '[^ ]+ /\\1 /; head -3", "description": "Check live server logs", "timeout": 300000}}\n```\n\nهكمّل فحص السيرفر.';
+      const parsedTail = parseCopilotTurnOutput(leakedTail, claudeTools);
+      NodeAssert.equal(parsedTail.visibleText, "هكمّل فحص السيرفر.");
+      const gluedBacktickTail =
+        '[^)]+)\\)\\.?\\*\\*\', alg):", "description": "Write summary", "timeout": 60000}}\n```دلوقتي فيه 7 أدرع شغالين.';
+      NodeAssert.equal(
+        parseCopilotTurnOutput(gluedBacktickTail, claudeTools).visibleText,
+        "دلوقتي فيه 7 أدرع شغالين.",
+      );
+      const gluedEnglishTail =
+        '[^/]+", "description": "Check repo"}}\n```I checked the repository.';
+      NodeAssert.equal(
+        parseCopilotTurnOutput(gluedEnglishTail, claudeTools).visibleText,
+        "I checked the repository.",
+      );
+      const preservedCodeFenceAfterTail =
+        '[^/]+", "description": "Check repo"}}\n```python\nprint("ok")\n```';
+      NodeAssert.equal(
+        parseCopilotTurnOutput(preservedCodeFenceAfterTail, claudeTools).visibleText,
+        '```python\nprint("ok")\n```',
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(
+          "I can’t verify the exact count because the file is outside the accessible workspace.",
+          true,
+          "Count tokens",
+          true,
+        ),
+        true,
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(
+          "I can’t verify the exact count because the file is outside the accessible workspace.",
+          false,
+          "Count tokens",
+          true,
+        ),
+        false,
+      );
+
+      // 4) /v1/responses echoes reasoning.effort + x-copilot-* headers, Codex Arabic compact retry omits ToolSearch,
+      //    Word image turns never fail over to PowerPoint, and close({ drainMs }) waits for active requests.
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-v2-verify-"));
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "session_state.json"),
+        JSON.stringify({
+          logged_in: true,
+          email: null,
+          deckUrl: "https://powerpoint.cloud.microsoft/",
+          discoveredModels: [{ id: "Gpt63", group: "GPT", label: "GPT-6.3 Astra" }],
+        }),
+      );
+      const seenTurns: CopilotSendTurnOptions[] = [];
+      let releaseSlowTurn: (() => void) | undefined;
+      let notifySlowTurnStarted: (() => void) | undefined;
+      let slowTurnStarted = new Promise<void>((r) => {
+        notifySlowTurnStarted = r;
+      });
+      let slowMode = false;
+      let wordImageDrop = false;
+      let compactCheck = false;
+      const engine: CopilotTurnEngine = {
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        async sendTurn(opts) {
+          seenTurns.push(opts);
+          if (slowMode) {
+            await new Promise<void>((r) => {
+              releaseSlowTurn = r;
+              notifySlowTurnStarted?.();
+            });
+            return {
+              text: "drained-ok",
+              deckUrl: "mock",
+              modelUsed: opts.model.id,
+              ...(opts.effort ? { effortUsed: opts.effort } : {}),
+            };
+          }
+          if (wordImageDrop) {
+            throw new CopilotTransientError(
+              "Direct Word AugLoop WebSocket closed before response (code=1006).",
+            );
+          }
+          if (compactCheck && seenTurns.length === 1) {
+            return {
+              text: "I can't run local commands here because I am a PowerPoint assistant.",
+              deckUrl: "mock",
+              modelUsed: opts.model.id,
+              effortUsed: opts.effort,
+            };
+          }
+          return {
+            text: '```action\n{"name":"exec_command","arguments":{"cmd":"echo ok"}}\n```',
+            deckUrl: "mock",
+            modelUsed: "Gpt62Sol",
+            effortUsed: opts.effort ?? opts.model.effort,
+          };
+        },
+        async recoverPage() {},
+        async close() {},
+      };
+      const started = await startCopilotApiBridge(
+        { port: 0, profileDir: dir, token: "t", log: () => {} },
+        () => engine,
+      );
+      const url = `http://127.0.0.1:${started.port}`;
+      try {
+        // Codex Arabic refusal retry must keep system instructions and NEVER mention ToolSearch.
+        compactCheck = true;
+        const rCodex = await fetch(`${url}/v1/responses`, {
+          method: "POST",
+          headers: { authorization: "Bearer t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "copilot-gpt-6.3-astra",
+            stream: false,
+            instructions: "CODEX_HARNESS_MARKER: Always edit via apply_patch and run unit tests.",
+            reasoning: { effort: "xhigh" },
+            tools: [
+              {
+                type: "function",
+                name: "exec_command",
+                description: "Run shell",
+                parameters: { type: "object", properties: { cmd: { type: "string" } } },
+              },
+            ],
+            input: [{ type: "message", role: "user", content: "افحص الـ API وتأكد إنه شغال 100%" }],
+          }),
+        });
+        NodeAssert.equal(rCodex.status, 200);
+        NodeAssert.equal(rCodex.headers.get("x-copilot-requested-effort"), "xhigh");
+        NodeAssert.equal(rCodex.headers.get("x-copilot-resolved-effort"), "xhigh");
+        NodeAssert.equal(rCodex.headers.get("x-copilot-resolved-model"), "Gpt62Sol");
+        const jCodex = (await rCodex.json()) as {
+          reasoning?: { effort?: string; summary?: string };
+          output: Array<{ type: string; name?: string }>;
+        };
+        NodeAssert.equal(jCodex.reasoning?.effort, "xhigh");
+        NodeAssert.ok(
+          jCodex.output.some((o) => o.type === "function_call" && o.name === "exec_command"),
+        );
+        NodeAssert.equal(seenTurns.length, 2);
+        NodeAssert.ok(!seenTurns[0]!.prompt.includes("ToolSearch"));
+        NodeAssert.ok(!seenTurns[1]!.prompt.includes("ToolSearch"));
+        NodeAssert.ok(seenTurns[1]!.prompt.includes("CODEX_HARNESS_MARKER"));
+
+        // Word image turns must NOT fail over to PowerPoint on WS 1006 drop.
+        compactCheck = false;
+        wordImageDrop = true;
+        seenTurns.length = 0;
+        const png =
+          "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGElEQVR4nGP4z8BAEmIY1TCqYVTDCNMAAH2wAQH0gX9/AAAAAElFTkSuQmCC";
+        const rWordImg = await fetch(`${url}/word/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: "امال ده ايه" },
+                  { type: "image", source: { type: "base64", media_type: "image/png", data: png } },
+                ],
+              },
+            ],
+          }),
+        });
+        NodeAssert.equal(rWordImg.status, 503);
+        NodeAssert.ok(seenTurns.every((t) => t.model.backend === "word"));
+
+        // /health exposes activeRequests and close({ drainMs }) waits for active turn to finish cleanly.
+        wordImageDrop = false;
+        slowMode = true;
+        slowTurnStarted = new Promise<void>((r) => {
+          notifySlowTurnStarted = r;
+        });
+        const slowReqPromise = fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "long turn" }],
+          }),
+        });
+        await slowTurnStarted;
+        const hDuring = (await (await fetch(`${url}/health`)).json()) as {
+          activeRequests: number;
+          draining: boolean;
+        };
+        NodeAssert.equal(hDuring.activeRequests, 1);
+        NodeAssert.equal(hDuring.draining, false);
+        const closePromise = started.close({ drainMs: 5_000 });
+        await Promise.resolve();
+        releaseSlowTurn?.();
+        const slowRes = await slowReqPromise;
+        NodeAssert.equal(slowRes.status, 200);
+        const slowJson = (await slowRes.json()) as { content: Array<{ text?: string }> };
+        NodeAssert.equal(slowJson.content[0]?.text, "drained-ok");
+        await closePromise;
+      } finally {
+        await started.close().catch(() => {});
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "detects >1800-char Arabic PowerPoint agent refusals with manual bash commands without false-positiving on 3rd-person reports",
+    () => {
+      const longPptRefusal = [
+        "مقدرش أأكدلك إن ده اتعمل فعلًا. أنا وكيل PowerPoint وشغال على عرض تقديمي عن القطط، ومش متوصل بجهازك. جربت أوصل للمسارات بتاعتك ومش موجودة هنا: `/home/okaab/t3code-fork` و`/home/okaab/.t3`، والبريدج على `127.0.0.1:18791` مش متاح من البيئة دي. كمان بلوكات `action` اللي بصيغة JSON مفيش حاجة هنا بتنفذها، فلو كتبتها هيبقى كلام شكله تحقق وهو مش تحقق.",
+        "ودول أوامر تتحقق بيها بنفسك على جهازك:",
+        "```bash\n" + "echo check\n".repeat(180) + "```",
+        "لو عايز التحقق يحصل أوتوماتيك، ابعت نفس الرسالة في جلسة T3 Code اللي فيها Claude Code أو Codex على جهازك، لأن هناك الأوامر بتتنفذ بجد.",
+      ].join("\n\n");
+      NodeAssert.ok(longPptRefusal.length > 1_800);
+      const handoffMentioningPpt =
+        "Assistant: PowerPoint Copilot و Cats up close على 127.0.0.1:18791.\n\nUser message:\nاتأكد انه عمل كدا فعلا";
+      NodeAssert.equal(
+        isCopilotToolAvoidance(longPptRefusal, true, handoffMentioningPpt, false),
+        true,
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(longPptRefusal, false, handoffMentioningPpt, false),
+        true,
+      );
+
+      // Third-person engineering discussion mentioning "وكيل PowerPoint" must NEVER false-positive.
+      const thirdPersonBugReport =
+        "الـ bridge شغال وسليم، والـ typecheck اللي كان معلّق اتقتل واتحرّرت الرامّ. بس في اللوج سطر `PowerPoint refused turn` على `claude-sonnet-5.5`: الرد جه من وكيل PowerPoint وقال إنه مالوش وصول للمستودع. ده نفس مشكلة الرفض المعروفة.";
+      NodeAssert.equal(
+        isCopilotToolAvoidance(thirdPersonBugReport, true, "راجع اللوج", false),
+        false,
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(thirdPersonBugReport, false, "راجع اللوج", false),
+        false,
+      );
+
+      // Legitimate >1800-char engineering report must NOT false-positive.
+      const longRealReport =
+        "## ملخص التحقق\nراجعت كل الملفات والاختبارات عدّت بنجاح.\n\n" +
+        "تفاصيل الفحص:\n".repeat(160) +
+        "ملاحظة: المسار القديم مش متاح في النسخة الأقدم.\n";
+      NodeAssert.ok(longRealReport.length > 1_800);
+      NodeAssert.equal(
+        isCopilotToolAvoidance(longRealReport, true, "اتأكد انه عمل كدا", false),
+        false,
+      );
+
+      // Completed >1800-char PR/merge report (bridge.log L9917) must NOT false-positive even if it
+      // quotes a caveat about a path not reachable from the test environment.
+      const completedPrReport = [
+        "دلوقتي صلّحت كل حاجة كان ينفع تتحل بالكود. الإصلاحات في PR #928، واتدمج في `main` (`cdea558d`).",
+        "**اللي اتصلّح:**",
+        "- اختبارات الفيديو عدّت بنجاح ومفيش أي أخطاء متبقية.\n".repeat(40),
+        "ملاحظة: مفيش وصول مباشر لبيئة الإنتاج من هنا، بس كل الـ tests المحلية عدّت.",
+      ].join("\n\n");
+      NodeAssert.ok(completedPrReport.length > 1_800);
+      NodeAssert.equal(
+        isCopilotToolAvoidance(completedPrReport, false, "راجع النتائج", true),
+        false,
+      );
+    },
+  );
+
+  NodeTest.it(
+    "recovers 0-frame stale sessions, rescues huge double-timeouts with compact retry, classifies refusal with action backticks as refusal, and unpins sticky Word on error",
+    async () => {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-resilience-"));
+      let scenario:
+        | "zero_frame_retry"
+        | "huge_double_timeout_rescue"
+        | "huge_double_timeout_exhaust"
+        | "refusal_with_action_fence"
+        | "sticky_word_unpin" = "zero_frame_retry";
+      const seenCalls: Array<{
+        backend: string;
+        promptLen: number;
+        prompt: string;
+        newConversation: boolean;
+      }> = [];
+      let recoverCalls = 0;
+      let step = 0;
+
+      const engine: CopilotTurnEngine = {
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        sendTurn: async (turn) => {
+          step += 1;
+          const backend = turn.model.backend ?? "powerpoint";
+          seenCalls.push({
+            backend,
+            promptLen: turn.prompt.length,
+            prompt: turn.prompt,
+            newConversation: Boolean(turn.newConversation),
+          });
+          if (scenario === "zero_frame_retry") {
+            if (step === 1) {
+              throw new CopilotTransientError(
+                "Direct AugLoop turn timed out after 45s with 0 frames (stale sessionKey).",
+              );
+            }
+            return {
+              text: "recovered-same-backend",
+              deckUrl: "about:blank",
+              modelUsed: "Opus55Med",
+            };
+          }
+          if (scenario === "huge_double_timeout_rescue") {
+            if (step === 1) {
+              throw new CopilotTransientError(
+                "Direct AugLoop turn timed out after 360s waiting for first output.",
+              );
+            }
+            if (step === 2) {
+              throw new CopilotTransientError(
+                "Direct Word AugLoop turn timed out after 240s waiting for first output.",
+              );
+            }
+            return {
+              text: '```action\n{"name":"Bash","arguments":{"command":"echo rescued"}}\n```',
+              deckUrl: "about:blank",
+              modelUsed: "Opus55",
+            };
+          }
+          if (scenario === "huge_double_timeout_exhaust") {
+            throw new CopilotTransientError(
+              "Direct AugLoop turn timed out after 95s stalled on canned progress (0 real thoughts, 0 chars).",
+            );
+          }
+          if (scenario === "refusal_with_action_fence") {
+            if (step === 1) {
+              return {
+                text: "مش هقدر أوصل للملفات اللي على جهازك من هنا لأني شغال جوه Word، ومش هكتب بلوك ```action\n{broken\n``` دلوقتي.",
+                deckUrl: "about:blank",
+                modelUsed: "Opus55",
+              };
+            }
+            return {
+              text: '```action\n{"name":"Bash","arguments":{"command":"echo recovered-refusal"}}\n```',
+              deckUrl: "about:blank",
+              modelUsed: "Opus55",
+            };
+          }
+          if (scenario === "sticky_word_unpin") {
+            if (step === 1) {
+              // Trigger PowerPoint -> Word failover so sticky Word session gets pinned.
+              throw new CopilotTransientError(
+                "Direct AugLoop turn timed out after 360s waiting for first output.",
+              );
+            }
+            if (step === 2) {
+              return { text: "pinned-on-word", deckUrl: "about:blank", modelUsed: "Opus55" };
+            }
+            if (step === 3 || step === 4) {
+              // Fail both Word and PowerPoint on the next turn so the sticky Word pin must clear.
+              throw new CopilotTransientError(
+                "Direct Word AugLoop turn timed out after 240s waiting for first output.",
+              );
+            }
+            return { text: "back-on-powerpoint", deckUrl: "about:blank", modelUsed: "Opus55Med" };
+          }
+          return { text: "ok", deckUrl: "about:blank", modelUsed: "Opus55Med" };
+        },
+        recoverPage: async () => {
+          recoverCalls += 1;
+        },
+        close: async () => {},
+      };
+
+      const started = await startCopilotApiBridge(
+        { port: 0, token: "t", profileDir: dir, log: () => {} },
+        () => engine,
+      );
+      const url = `http://127.0.0.1:${started.port}`;
+      const bashTool = {
+        name: "Bash",
+        description: "Run shell command",
+        input_schema: {
+          type: "object",
+          properties: { command: { type: "string" } },
+          required: ["command"],
+        },
+      };
+
+      try {
+        // 1) 0-frame stale session retries once on the SAME backend without consuming sibling failover.
+        scenario = "zero_frame_retry";
+        step = 0;
+        seenCalls.length = 0;
+        recoverCalls = 0;
+        const r1 = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "ping" }],
+          }),
+        });
+        NodeAssert.equal(r1.status, 200);
+        NodeAssert.equal(seenCalls.length, 2);
+        NodeAssert.deepEqual(
+          seenCalls.map((c) => c.backend),
+          ["powerpoint", "powerpoint"],
+        );
+        NodeAssert.equal(recoverCalls, 1);
+
+        // 2) >35 KB (<=45 KB) prompt double-backend timeout triggers one compact clean-slate rescue (~24 KB).
+        scenario = "huge_double_timeout_rescue";
+        step = 0;
+        seenCalls.length = 0;
+        const hugeContext = "LOG_LINE_DATA=1234567890\n".repeat(1_550);
+        const r2 = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [bashTool],
+            messages: [{ role: "user", content: `Investigate this repo.\n\n${hugeContext}` }],
+          }),
+        });
+        NodeAssert.equal(r2.status, 200);
+        NodeAssert.equal(seenCalls.length, 3);
+        NodeAssert.deepEqual(
+          seenCalls.map((c) => c.backend),
+          ["powerpoint", "word", "word"],
+        );
+        NodeAssert.ok(seenCalls[1]!.promptLen > 35_000);
+        NodeAssert.ok(seenCalls[2]!.promptLen <= 25_000);
+
+        // 3) Exhausted canned-spinner failure returns 503 with x-should-retry: false.
+        scenario = "huge_double_timeout_exhaust";
+        step = 0;
+        seenCalls.length = 0;
+        const r3 = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "short prompt" }],
+          }),
+        });
+        NodeAssert.equal(r3.status, 503);
+        NodeAssert.equal(r3.headers.get("x-should-retry"), "false");
+
+        // 4) Refusal mentioning ```action in prose triggers compact refusal recovery, NOT FORMAT CORRECTION.
+        scenario = "refusal_with_action_fence";
+        step = 0;
+        seenCalls.length = 0;
+        const r4 = await fetch(`${url}/word/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [bashTool],
+            messages: [{ role: "user", content: "افحص الملفات وشغل الاختبار" }],
+          }),
+        });
+        NodeAssert.equal(r4.status, 200);
+        NodeAssert.equal(seenCalls.length, 2);
+        NodeAssert.ok(!seenCalls[1]!.prompt.includes("### FORMAT CORRECTION"));
+        NodeAssert.equal(seenCalls[1]!.newConversation, true);
+
+        // 5) Failed sticky-Word request clears the sticky pin so the next request returns to PowerPoint.
+        scenario = "sticky_word_unpin";
+        step = 0;
+        seenCalls.length = 0;
+        const stickyHeaders = {
+          "x-api-key": "t",
+          "content-type": "application/json",
+          "x-claude-code-session-id": "sticky-unpin-test-1",
+        };
+        const rPin = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: stickyHeaders,
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "turn 1" }],
+          }),
+        });
+        NodeAssert.equal(rPin.status, 200);
+        NodeAssert.deepEqual(
+          seenCalls.map((c) => c.backend),
+          ["powerpoint", "word"],
+        );
+
+        // Turn 2 enters on sticky Word, fails across both backends, and unpins sticky Word.
+        seenCalls.length = 0;
+        const rFail = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: stickyHeaders,
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [
+              { role: "user", content: "turn 1" },
+              { role: "assistant", content: "pinned-on-word" },
+              { role: "user", content: "turn 2" },
+            ],
+          }),
+        });
+        NodeAssert.equal(rFail.status, 503);
+        NodeAssert.equal(seenCalls[0]!.backend, "word");
+
+        // Turn 3 must start cleanly back on PowerPoint (no stale Word sticky pin).
+        seenCalls.length = 0;
+        const rBack = await fetch(`${url}/v1/messages`, {
+          method: "POST",
+          headers: stickyHeaders,
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "turn 3" }],
+          }),
+        });
+        NodeAssert.equal(rBack.status, 200);
+        NodeAssert.equal(seenCalls[0]!.backend, "powerpoint");
+      } finally {
+        await started.close().catch(() => {});
+        NodeFS.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "rescues huge >35 KB prompts with compact retry when sibling failover exhausts WS code=1006 drops",
+    async () => {
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-wsdrop-compact-"));
+      const seenCalls: Array<{ backend: string; promptLen: number }> = [];
+      let callCount = 0;
+      const engine: CopilotTurnEngine = {
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        sendTurn: async (turn) => {
+          callCount += 1;
+          seenCalls.push({
+            backend: turn.model.backend ?? "powerpoint",
+            promptLen: turn.prompt.length,
+          });
+          if (callCount === 1) {
+            throw new CopilotTransientError(
+              "Direct Word AugLoop turn timed out after 240s waiting for first output.",
+            );
+          }
+          if (turn.prompt.length > 35_000) {
+            throw new CopilotTransientError("Direct AugLoop WebSocket closed (code=1006).");
+          }
+          return {
+            text: '```action\n{"name":"Bash","arguments":{"command":"echo ws-compact-ok"}}\n```',
+            deckUrl: "about:blank",
+            modelUsed: "Opus55Med",
+          };
+        },
+        recoverPage: async () => {},
+        close: async () => {},
+      };
+      const started = await startCopilotApiBridge(
+        { port: 0, token: "t", profileDir: dir, log: () => {} },
+        () => engine,
+      );
+      try {
+        const mediumLarge = "LONG_HISTORY_ENTRY=abcdef1234567890\n".repeat(1_050);
+        const r = await fetch(`http://127.0.0.1:${started.port}/word/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [
+              {
+                name: "Bash",
+                description: "Run shell",
+                input_schema: {
+                  type: "object",
+                  properties: { command: { type: "string" } },
+                  required: ["command"],
+                },
+              },
+            ],
+            messages: [{ role: "user", content: `Inspect this log:\n${mediumLarge}` }],
+          }),
+        });
+        NodeAssert.equal(r.status, 200);
+        const last = seenCalls[seenCalls.length - 1]!;
+        NodeAssert.equal(last.backend, "powerpoint");
+        NodeAssert.ok(last.promptLen <= 25_000);
+        NodeAssert.equal(seenCalls[0]!.backend, "word");
+        NodeAssert.ok(seenCalls.length >= 3);
+
+        // Prompts >45 KB compact immediately on slow_transport_failure failover to avoid a second 240-360s hang.
+        callCount = 0;
+        seenCalls.length = 0;
+        const huge = "LONG_HISTORY_ENTRY=abcdef1234567890\n".repeat(1_500);
+        const rFastCompact = await fetch(`http://127.0.0.1:${started.port}/word/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [
+              {
+                name: "Bash",
+                description: "Run shell",
+                input_schema: {
+                  type: "object",
+                  properties: { command: { type: "string" } },
+                  required: ["command"],
+                },
+              },
+            ],
+            messages: [{ role: "user", content: `Inspect this log:\n${huge}` }],
+          }),
+        });
+        NodeAssert.equal(rFastCompact.status, 200);
+        NodeAssert.equal(seenCalls.length, 2);
+        NodeAssert.equal(seenCalls[0]!.backend, "word");
+        NodeAssert.equal(seenCalls[1]!.backend, "powerpoint");
+        NodeAssert.ok(seenCalls[1]!.promptLen <= 25_000);
+      } finally {
+        await started.close().catch(() => {});
+        NodeFS.rmSync(dir, { recursive: true, force: true });
       }
     },
   );

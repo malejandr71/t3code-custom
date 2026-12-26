@@ -92,6 +92,7 @@ start_bridge() {
         --unit="$unit"
         --collect
         --property=KillMode=process
+        --property=TimeoutStopSec=75s
         --working-directory="$STATE_DIR"
         --property="StandardOutput=append:$LOG_FILE"
         --property="StandardError=append:$LOG_FILE"
@@ -158,16 +159,20 @@ case "${1:-}" in
     exit 0
     ;;
   --bridge-stop)
+    active_reqs="$(curl -fsS -m 2 "http://127.0.0.1:$PORT/health" 2>/dev/null | sed -n 's/.*"activeRequests":\([0-9]\+\).*/\1/p' || true)"
+    if [ -n "$active_reqs" ] && [ "$active_reqs" -gt 0 ] 2>/dev/null; then
+      echo "codex-copilot-web: draining $active_reqs active request(s) cleanly before stopping bridge on port $PORT..." >&2
+    fi
     if systemd_user_available; then
       systemctl --user stop "copilot-web-bridge-${PORT}.service" 2>/dev/null || true
       systemctl --user reset-failed "copilot-web-bridge-${PORT}.service" 2>/dev/null || true
     fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      kill -TERM "$(cat "$PID_FILE")" 2>/dev/null || true
     else
       listener_pid="$(ss -tlnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]\+\).*/\1/p' | head -n 1 || true)"
       if [ -n "$listener_pid" ] && ps -p "$listener_pid" -o args= 2>/dev/null | grep -q 'copilotWeb/bridgeMain.ts'; then
-        kill "$listener_pid" 2>/dev/null || true
+        kill -TERM "$listener_pid" 2>/dev/null || true
       fi
     fi
     rm -f "$PID_FILE"

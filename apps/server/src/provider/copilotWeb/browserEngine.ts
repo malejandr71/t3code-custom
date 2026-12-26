@@ -145,6 +145,8 @@ export interface CopilotSendTurnResult {
   readonly thought?: string;
   readonly deckUrl: string;
   readonly modelUsed: string;
+  /** Server-reported reasoning effort when the backend echoes it (e.g. PowerPoint AugLoop). */
+  readonly effortUsed?: string | undefined;
 }
 
 interface ActiveWsTurn {
