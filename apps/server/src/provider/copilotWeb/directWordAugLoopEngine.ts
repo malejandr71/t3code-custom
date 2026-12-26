@@ -1,9 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- Direct AugLoop OfficeAgent WebSocket + OAuth2 engine for Microsoft Word Copilot (zero Chromium at runtime).
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import * as NodeHttps from "node:https";
 import * as NodePath from "node:path";
-import * as NodeZlib from "node:zlib";
 import { Agent as UndiciAgent, WebSocket as UndiciWebSocket, ping as undiciPing } from "undici";
 
 import { expandHome } from "../chatgptWeb/browserEngine.ts";
@@ -18,25 +16,21 @@ import {
   type CopilotTurnImage,
 } from "./browserEngine.ts";
 import {
-  decodeJwtExpiryMs,
   exchangeMicrosoftRefreshToken,
+  extForAugLoopImageMime,
   readDirectSessionState,
+  uploadAugLoopImageDirect,
   writeDirectSessionState,
   type DirectAugLoopSocketLike,
   type DirectAugLoopTokenResponse,
+  type DirectAugLoopUploadedImage,
 } from "./directAugLoopEngine.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
 
 const WORD_AUGLOOP_WS_URL = "wss://augloop.svc.cloud.microsoft/";
 const WORD_ORIGIN = "https://word-edit.officeapps.live.com";
 const WORD_HOME_URL = "https://word.cloud.microsoft/";
-const MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const OFFICE_SPA_CLIENT_ID = "2821b473-fe24-4c86-ba16-62834d6e80c3";
-const OFFICE_SPA_REDIRECT_URI = "https://powerpoint.cloud.microsoft/auth.html";
-const POWERPOINT_ORIGIN = "https://powerpoint.cloud.microsoft";
-const GRAPH_SCOPE = "https://graph.microsoft.com/.default openid profile offline_access";
-const GRAPH_UPLOADS_BASE = "https://graph.microsoft.com/v1.0/me/drive/special/copilotuploads";
-const GRAPH_ITEMS_BASE = "https://graph.microsoft.com/v1.0/me/drive/items";
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
@@ -45,8 +39,6 @@ const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
 const WS_KEEPALIVE_MS = 15_000;
 const TURN_TIMEOUT_MS = 150_000;
 const MAX_WORD_TURN_IMAGES = 4;
-const SIMPLE_UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
-const GRAPH_CHUNK_BYTES = 3_276_800;
 
 const OFFICE_AGENT_ANNOTATION = "AugLoop_OfficeAgent_OfficeAgentAnnotation";
 const OFFICE_AGENT_INVOKE_ANNOTATION = "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation";
@@ -54,16 +46,6 @@ const OFFICE_AGENT_MODEL_ADJUSTED_ANNOTATION =
   "AugLoop_OfficeAgent_OfficeAgentModelSelectionAdjustedAnnotation";
 const OFFICE_AGENT_SIGNAL_RESULT_ANNOTATION =
   "AugLoop_OfficeAgent_OfficeAgentSignalSendResultAnnotation";
-
-export interface DirectWordUploadedImage {
-  readonly itemId: string;
-  readonly spoId?: string;
-  readonly name: string;
-  readonly groundingUrl: string;
-  readonly webUrl?: string;
-  readonly downloadUrl?: string;
-  readonly fileExtension: string;
-}
 
 export interface DirectWordAugLoopEngineOptions {
   readonly profileDir: string;
@@ -78,20 +60,18 @@ export interface DirectWordAugLoopEngineOptions {
   ) => DirectAugLoopSocketLike;
   /** Test seam: override AugLoop OAuth2 refresh-token exchange. */
   readonly refreshTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
-  /** Test seam: override Microsoft Graph OAuth2 refresh-token exchange (for vision uploads). */
-  readonly refreshGraphTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
-  /** Test seam: override Graph image upload. */
+  /** Test seam: override direct AugLoop `/files` image upload. */
   readonly uploadImageFn?: (params: {
-    readonly graphToken: string;
+    readonly sliceUrl: string;
+    readonly sessionKey: string;
+    readonly origin: string;
+    readonly augToken: string;
     readonly image: CopilotTurnImage;
+    readonly fileKey: string;
     readonly fileName: string;
+    readonly httpOrigin?: string;
     readonly signal?: AbortSignal;
-  }) => Promise<DirectWordUploadedImage>;
-  /** Test seam: override Graph temporary image cleanup. */
-  readonly deleteImageFn?: (params: {
-    readonly graphToken: string;
-    readonly itemId: string;
-  }) => Promise<void>;
+  }) => Promise<DirectAugLoopUploadedImage>;
 }
 
 interface PendingWordRequest {
@@ -101,6 +81,7 @@ interface PendingWordRequest {
   startedAt: number;
   firstFrameAt?: number;
   frameCount: number;
+  thoughtChunks: number;
   conversationId?: string;
   modelUsed?: string;
   modelAdjusted?: unknown;
@@ -122,6 +103,9 @@ interface WordSharedTransport {
   wsReady: boolean;
   keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   provisionedToken: string | undefined;
+  sliceUrl: string | undefined;
+  sessionKey: string | undefined;
+  origin: string | undefined;
   cvBase: string;
   seq: number;
   pendingRequests: Map<string, PendingWordRequest>;
@@ -197,113 +181,6 @@ async function withTimeout<T>(
   }
 }
 
-function httpsRequestIpv4(
-  urlStr: string,
-  opts: {
-    readonly method: string;
-    readonly headers?: Readonly<Record<string, string | number>>;
-    readonly body?: Buffer | string;
-    readonly signal?: AbortSignal;
-    readonly timeoutMs?: number;
-  },
-): Promise<{
-  readonly status: number;
-  readonly headers: Record<string, string>;
-  readonly body: string;
-}> {
-  return new Promise((resolve, reject) => {
-    if (opts.signal?.aborted) {
-      reject(new CopilotTurnCancelledError());
-      return;
-    }
-    const url = new URL(urlStr);
-    const bodyBuf = typeof opts.body === "string" ? Buffer.from(opts.body, "utf8") : opts.body;
-    const headers: Record<string, string | number> = {
-      "Accept-Encoding": "gzip, deflate",
-      ...opts.headers,
-    };
-    if (bodyBuf !== undefined && headers["Content-Length"] === undefined) {
-      headers["Content-Length"] = bodyBuf.byteLength;
-    }
-    const req = NodeHttps.request(
-      {
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port: url.port || 443,
-        path: `${url.pathname}${url.search}`,
-        method: opts.method,
-        family: 4,
-        timeout: opts.timeoutMs ?? 25_000,
-        headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const raw = Buffer.concat(chunks);
-          const enc = String(res.headers["content-encoding"] ?? "").toLowerCase();
-          let decoded: Buffer = raw;
-          try {
-            if (enc === "gzip") decoded = NodeZlib.gunzipSync(raw);
-            else if (enc === "deflate") decoded = NodeZlib.inflateSync(raw);
-          } catch {
-            decoded = raw;
-          }
-          const outHeaders: Record<string, string> = {};
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v !== undefined) outHeaders[k.toLowerCase()] = Array.isArray(v) ? v.join(", ") : v;
-          }
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: outHeaders,
-            body: decoded.toString("utf8"),
-          });
-        });
-        res.on("error", reject);
-      },
-    );
-    const onAbort = () => req.destroy(new CopilotTurnCancelledError());
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    req.on("close", () => opts.signal?.removeEventListener("abort", onAbort));
-    req.on("timeout", () => req.destroy(new Error("HTTPS request timed out (ETIMEDOUT)")));
-    req.on("error", reject);
-    if (bodyBuf && bodyBuf.byteLength > 0) req.write(bodyBuf);
-    req.end();
-  });
-}
-
-async function httpsRequestWithRetries(
-  urlStr: string,
-  opts: Parameters<typeof httpsRequestIpv4>[1],
-  maxAttempts = 4,
-): Promise<Awaited<ReturnType<typeof httpsRequestIpv4>>> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await httpsRequestIpv4(urlStr, opts);
-    } catch (err) {
-      lastErr = err;
-      if (
-        err instanceof CopilotTurnCancelledError ||
-        !isTransientNetworkError(err) ||
-        attempt === maxAttempts
-      ) {
-        throw err;
-      }
-      await sleep(400 * attempt, opts.signal);
-    }
-  }
-  throw lastErr;
-}
-
-export function extForWordImageMime(mimeType: string): string {
-  const low = mimeType.trim().toLowerCase().split(";", 1)[0] ?? "";
-  if (low === "image/jpeg" || low === "image/jpg") return "jpg";
-  if (low === "image/webp") return "webp";
-  if (low === "image/gif") return "gif";
-  return "png";
-}
-
 function normalizeEffort(raw: string | undefined): string | undefined {
   const val = raw?.trim().toLowerCase();
   if (!val) return undefined;
@@ -353,214 +230,12 @@ function extractRefreshTokenFromStorageState(storageStatePath: string): string |
   }
 }
 
-export async function exchangeMicrosoftGraphRefreshToken(
-  refreshToken: string,
-  userAgent = DEFAULT_USER_AGENT,
-): Promise<DirectAugLoopTokenResponse> {
-  const form = new URLSearchParams({
-    client_id: OFFICE_SPA_CLIENT_ID,
-    redirect_uri: OFFICE_SPA_REDIRECT_URI,
-    scope: GRAPH_SCOPE,
-    grant_type: "refresh_token",
-    refresh_token: refreshToken,
-  }).toString();
-  const res = await httpsRequestWithRetries(MS_TOKEN_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Origin: POWERPOINT_ORIGIN,
-      "User-Agent": userAgent,
-    },
-    body: form,
-  });
-  let parsed: {
-    access_token?: string;
-    expires_in?: number;
-    refresh_token?: string;
-    refresh_token_expires_in?: number;
-    error?: string;
-    error_description?: string;
-  };
+function resolveLocalTimezone(): string {
   try {
-    parsed = JSON.parse(res.body) as typeof parsed;
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
-    throw new CopilotTransientError(
-      `Microsoft Graph token endpoint returned non-JSON HTTP ${res.status}.`,
-    );
+    return "UTC";
   }
-  if (res.status !== 200 || !parsed.access_token) {
-    const code = parsed.error ?? `http_${res.status}`;
-    if (/invalid_grant|interaction_required|login_required|consent_required/i.test(code)) {
-      throw new CopilotAuthRequiredError(`Microsoft OAuth refresh token expired (${code}).`);
-    }
-    throw new CopilotTransientError(
-      `Microsoft Graph token refresh failed (${code}: ${(parsed.error_description ?? "").slice(0, 160)}).`,
-    );
-  }
-  const now = Date.now();
-  return {
-    accessToken: parsed.access_token,
-    accessTokenExpiresAt:
-      decodeJwtExpiryMs(parsed.access_token) ?? now + Number(parsed.expires_in ?? 3600) * 1_000,
-    ...(parsed.refresh_token ? { refreshToken: parsed.refresh_token } : {}),
-    ...(typeof parsed.refresh_token_expires_in === "number"
-      ? { refreshTokenExpiresAt: now + parsed.refresh_token_expires_in * 1_000 }
-      : {}),
-  };
-}
-
-function buildConsumerSharePointUrl(item: {
-  readonly odataContext?: string;
-  readonly parentPath?: string;
-  readonly name: string;
-}): string | undefined {
-  if (!item.odataContext || !item.parentPath) return undefined;
-  const apiIdx = item.odataContext.indexOf("/_api/");
-  if (apiIdx <= 0) return undefined;
-  let root: URL;
-  try {
-    root = new URL(item.odataContext.slice(0, apiIdx));
-  } catch {
-    return undefined;
-  }
-  if (!root.hostname.endsWith("microsoftpersonalcontent.com")) return undefined;
-  const parts = (
-    item.parentPath.startsWith("/drive/root:") ? item.parentPath.slice(12) : item.parentPath
-  )
-    .split("/")
-    .filter(Boolean);
-  if ((parts[0] ?? "").toLowerCase() !== "documents") parts.unshift("Documents");
-  root.pathname = `${root.pathname.replace(/\/$/, "")}/${parts.map(encodeURIComponent).join("/")}/${encodeURIComponent(item.name)}`;
-  return root.toString();
-}
-
-export async function uploadWordImageViaGraph(params: {
-  readonly graphToken: string;
-  readonly image: CopilotTurnImage;
-  readonly fileName: string;
-  readonly signal?: AbortSignal;
-}): Promise<DirectWordUploadedImage> {
-  const encodedName = encodeURIComponent(params.fileName);
-  let rawItem: Record<string, unknown>;
-
-  if (params.image.data.byteLength <= SIMPLE_UPLOAD_MAX_BYTES) {
-    const res = await httpsRequestWithRetries(`${GRAPH_UPLOADS_BASE}:/${encodedName}:/content`, {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${params.graphToken}`,
-        "Content-Type": params.image.mimeType || "application/octet-stream",
-        KnownConsumerLocation: "true",
-      },
-      body: params.image.data,
-      ...(params.signal ? { signal: params.signal } : {}),
-    });
-    if (res.status === 401 || res.status === 403) {
-      throw new CopilotTransientError(`Graph image upload rejected (HTTP ${res.status}).`);
-    }
-    if (res.status < 200 || res.status >= 300) {
-      throw new CopilotTransientError(
-        `Graph image upload failed (HTTP ${res.status}): ${res.body.slice(0, 200)}`,
-      );
-    }
-    rawItem = JSON.parse(res.body) as Record<string, unknown>;
-  } else {
-    const sessionRes = await httpsRequestWithRetries(
-      `${GRAPH_UPLOADS_BASE}:/${encodedName}:/createUploadSession`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${params.graphToken}`,
-          "Content-Type": "application/json",
-          KnownConsumerLocation: "true",
-        },
-        body: JSON.stringify({
-          item: { "@microsoft.graph.conflictBehavior": "replace", name: params.fileName },
-        }),
-        ...(params.signal ? { signal: params.signal } : {}),
-      },
-    );
-    if (sessionRes.status < 200 || sessionRes.status >= 300) {
-      throw new CopilotTransientError(
-        `Graph upload session creation failed (HTTP ${sessionRes.status}): ${sessionRes.body.slice(0, 200)}`,
-      );
-    }
-    const session = JSON.parse(sessionRes.body) as { uploadUrl?: string };
-    if (!session.uploadUrl) {
-      throw new CopilotTransientError("Graph upload session response missing uploadUrl.");
-    }
-    let lastResBody = "";
-    const total = params.image.data.byteLength;
-    for (let offset = 0; offset < total; offset += GRAPH_CHUNK_BYTES) {
-      const end = Math.min(offset + GRAPH_CHUNK_BYTES, total);
-      const chunk = params.image.data.subarray(offset, end);
-      const putRes = await httpsRequestWithRetries(session.uploadUrl, {
-        method: "PUT",
-        headers: {
-          "Content-Range": `bytes ${offset}-${end - 1}/${total}`,
-          Prefer: "ExtractTextOnCommit",
-          KnownConsumerLocation: "true",
-        },
-        body: chunk,
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      if (putRes.status < 200 || putRes.status >= 300) {
-        throw new CopilotTransientError(
-          `Graph chunk upload failed (HTTP ${putRes.status}): ${putRes.body.slice(0, 200)}`,
-        );
-      }
-      lastResBody = putRes.body;
-    }
-    rawItem = JSON.parse(lastResBody) as Record<string, unknown>;
-  }
-
-  const itemId = typeof rawItem.id === "string" ? rawItem.id.trim() : "";
-  const webUrl = typeof rawItem.webUrl === "string" ? rawItem.webUrl : undefined;
-  const downloadUrl =
-    typeof rawItem["@content.downloadUrlNoAuth"] === "string"
-      ? rawItem["@content.downloadUrlNoAuth"]
-      : typeof rawItem["@microsoft.graph.downloadUrl"] === "string"
-        ? rawItem["@microsoft.graph.downloadUrl"]
-        : typeof rawItem["@content.downloadUrl"] === "string"
-          ? rawItem["@content.downloadUrl"]
-          : undefined;
-  const name = typeof rawItem.name === "string" && rawItem.name ? rawItem.name : params.fileName;
-  const parentRef =
-    typeof rawItem.parentReference === "object" && rawItem.parentReference !== null
-      ? (rawItem.parentReference as { path?: unknown })
-      : undefined;
-  const spoUrl = buildConsumerSharePointUrl({
-    ...(typeof rawItem["@odata.context"] === "string"
-      ? { odataContext: rawItem["@odata.context"] }
-      : {}),
-    ...(typeof parentRef?.path === "string" ? { parentPath: parentRef.path } : {}),
-    name,
-  });
-  const groundingUrl = spoUrl || downloadUrl || webUrl || "";
-  if (!itemId || !groundingUrl) {
-    throw new CopilotTransientError("Graph image upload returned incomplete metadata.");
-  }
-  const dotIdx = name.lastIndexOf(".");
-  const fileExtension = dotIdx >= 0 ? name.slice(dotIdx + 1).toLowerCase() : "png";
-  return {
-    itemId,
-    ...(typeof rawItem.spoId === "string" ? { spoId: rawItem.spoId } : {}),
-    name,
-    groundingUrl,
-    ...(webUrl ? { webUrl } : {}),
-    ...(downloadUrl ? { downloadUrl } : {}),
-    fileExtension,
-  };
-}
-
-export async function deleteWordImageViaGraph(params: {
-  readonly graphToken: string;
-  readonly itemId: string;
-}): Promise<void> {
-  await httpsRequestIpv4(`${GRAPH_ITEMS_BASE}/${encodeURIComponent(params.itemId)}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${params.graphToken}` },
-    timeoutMs: 10_000,
-  }).catch(() => {});
 }
 
 export class DirectWordAugLoopEngine {
@@ -575,27 +250,23 @@ export class DirectWordAugLoopEngine {
     headers: Readonly<Record<string, string>>,
   ) => DirectAugLoopSocketLike;
   private readonly refreshTokenFn: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
-  private readonly refreshGraphTokenFn: (
-    refreshToken: string,
-  ) => Promise<DirectAugLoopTokenResponse>;
   private readonly uploadImageFn: NonNullable<DirectWordAugLoopEngineOptions["uploadImageFn"]>;
-  private readonly deleteImageFn: NonNullable<DirectWordAugLoopEngineOptions["deleteImageFn"]>;
 
   private readonly undiciDispatcher: UndiciAgent;
   private readonly lanes = new Map<number, WordLaneRuntime>();
   private epochCounter = 0;
   private augToken: string | undefined;
   private augTokenExpiresAt = 0;
-  private graphToken: string | undefined;
-  private graphTokenExpiresAt = 0;
   private cachedRefreshToken: string | undefined;
   private augRefreshInFlight: Promise<string> | undefined;
-  private graphRefreshInFlight: Promise<string> | undefined;
   private readonly shared: WordSharedTransport = {
     ws: undefined,
     wsReady: false,
     keepaliveTimer: undefined,
     provisionedToken: undefined,
+    sliceUrl: undefined,
+    sessionKey: undefined,
+    origin: undefined,
     cvBase: NodeCrypto.randomBytes(16).toString("base64").replace(/=+$/, ""),
     seq: 0,
     pendingRequests: new Map(),
@@ -629,11 +300,7 @@ export class DirectWordAugLoopEngine {
     this.refreshTokenFn =
       options.refreshTokenFn ??
       ((rt) => exchangeMicrosoftRefreshToken(rt, this.resolveUserAgent()));
-    this.refreshGraphTokenFn =
-      options.refreshGraphTokenFn ??
-      ((rt) => exchangeMicrosoftGraphRefreshToken(rt, this.resolveUserAgent()));
-    this.uploadImageFn = options.uploadImageFn ?? uploadWordImageViaGraph;
-    this.deleteImageFn = options.deleteImageFn ?? deleteWordImageViaGraph;
+    this.uploadImageFn = options.uploadImageFn ?? uploadAugLoopImageDirect;
   }
 
   maxLanes(): number {
@@ -726,6 +393,9 @@ export class DirectWordAugLoopEngine {
     sh.ws = undefined;
     sh.wsReady = false;
     sh.provisionedToken = undefined;
+    sh.sliceUrl = undefined;
+    sh.sessionKey = undefined;
+    sh.origin = undefined;
     if (ws) {
       try {
         ws.close();
@@ -826,38 +496,6 @@ export class DirectWordAugLoopEngine {
     return this.augRefreshInFlight;
   }
 
-  private async ensureGraphToken(forceRefresh = false): Promise<string> {
-    const now = Date.now();
-    if (
-      !forceRefresh &&
-      this.graphToken &&
-      this.graphTokenExpiresAt > now + TOKEN_REFRESH_LEAD_MS
-    ) {
-      return this.graphToken;
-    }
-    if (!this.graphRefreshInFlight) {
-      const refreshPromise = (async () => {
-        const refreshToken = this.getRefreshToken();
-        if (!refreshToken) {
-          throw new CopilotAuthRequiredError(
-            "No Microsoft Copilot Web session found for Word image upload. Run `codex-copilot-web --signin` first.",
-          );
-        }
-        const tok = await this.refreshGraphTokenFn(refreshToken);
-        this.graphToken = tok.accessToken;
-        this.graphTokenExpiresAt = tok.accessTokenExpiresAt;
-        this.persistRotatedRefreshToken(tok.refreshToken, tok.refreshTokenExpiresAt);
-        return tok.accessToken;
-      })();
-      this.graphRefreshInFlight = refreshPromise;
-      const clear = () => {
-        if (this.graphRefreshInFlight === refreshPromise) this.graphRefreshInFlight = undefined;
-      };
-      void refreshPromise.then(clear, clear);
-    }
-    return this.graphRefreshInFlight;
-  }
-
   private raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
     if (!signal) return promise;
     if (signal.aborted) return Promise.reject(new CopilotTurnCancelledError());
@@ -934,27 +572,29 @@ export class DirectWordAugLoopEngine {
     });
     sh.ws = ws;
 
-    let resolveInit!: () => void;
+    let resolveInit!: (meta: { sliceUrl?: string; sessionKey?: string; origin?: string }) => void;
     let rejectInit!: (err: Error) => void;
     let resolveToken!: () => void;
     let rejectToken!: (err: Error) => void;
     let initSettled = false;
     let tokenSettled = false;
 
-    const initPromise = new Promise<void>((resolve, reject) => {
-      resolveInit = () => {
-        if (!initSettled) {
-          initSettled = true;
-          resolve();
-        }
-      };
-      rejectInit = (err) => {
-        if (!initSettled) {
-          initSettled = true;
-          reject(err);
-        }
-      };
-    });
+    const initPromise = new Promise<{ sliceUrl?: string; sessionKey?: string; origin?: string }>(
+      (resolve, reject) => {
+        resolveInit = (meta) => {
+          if (!initSettled) {
+            initSettled = true;
+            resolve(meta);
+          }
+        };
+        rejectInit = (err) => {
+          if (!initSettled) {
+            initSettled = true;
+            reject(err);
+          }
+        };
+      },
+    );
     initPromise.catch(() => {});
 
     const tokenPromise = new Promise<void>((resolve, reject) => {
@@ -986,13 +626,22 @@ export class DirectWordAugLoopEngine {
       ws.addEventListener(
         "error",
         (ev) => {
-          const msg =
-            ev.error instanceof Error
-              ? ev.error.message
+          const base =
+            ev.error instanceof Error && ev.error.message.trim()
+              ? ev.error.message.trim()
               : typeof ev.message === "string" && ev.message.trim()
-                ? ev.message
-                : "WebSocket error";
-          reject(new CopilotTransientError(`Direct Word AugLoop WS open failed: ${msg}`));
+                ? ev.message.trim()
+                : "WebSocket connection failed";
+          const rawCause =
+            ev.error instanceof Error ? (ev.error as { cause?: unknown }).cause : undefined;
+          const causeMsg =
+            rawCause instanceof Error
+              ? rawCause.message
+              : typeof rawCause === "string"
+                ? rawCause
+                : "";
+          const full = causeMsg && !base.includes(causeMsg) ? `${base} (${causeMsg})` : base;
+          reject(new CopilotTransientError(`Direct Word AugLoop WS open failed: ${full}`));
         },
         { once: true },
       );
@@ -1026,6 +675,9 @@ export class DirectWordAugLoopEngine {
       let msg: {
         messageId?: string;
         H_?: { T_?: string };
+        sliceUrl?: string;
+        sessionKey?: string;
+        origin?: string;
         code?: number;
         error?: string;
         annotationType?: string;
@@ -1073,7 +725,13 @@ export class DirectWordAugLoopEngine {
 
       const typeName = msg.H_?.T_ ?? "";
       if (typeName === "AugLoop_Session_Protocol_SessionInitResponse") {
-        resolveInit();
+        resolveInit({
+          ...(typeof msg.sliceUrl === "string" && msg.sliceUrl ? { sliceUrl: msg.sliceUrl } : {}),
+          ...(typeof msg.sessionKey === "string" && msg.sessionKey
+            ? { sessionKey: msg.sessionKey }
+            : {}),
+          ...(typeof msg.origin === "string" && msg.origin ? { origin: msg.origin } : {}),
+        });
         return;
       }
       if (typeName === "AugLoop_Session_Protocol_TokenProvisionResponse") {
@@ -1173,6 +831,7 @@ export class DirectWordAugLoopEngine {
 
       if (msgType === "Progress") {
         if (typeof content.text === "string" && content.text.trim()) {
+          pending.thoughtChunks += 1;
           pending.thoughts = content.text.trim();
           pending.onThought?.(pending.thoughts);
         }
@@ -1235,8 +894,15 @@ export class DirectWordAugLoopEngine {
     ws.addEventListener("close", (ev) => {
       if (sh.ws !== ws) return;
       if (sh.pendingRequests.size > 0) {
+        const now = Date.now();
+        const details = [...sh.pendingRequests.values()]
+          .map(
+            (q) =>
+              `elapsed=${Math.round((now - q.startedAt) / 1_000)}s frames=${q.frameCount} thoughts=${q.thoughtChunks} chars=${q.accumulated.length}`,
+          )
+          .join("; ");
         this.log(
-          `[word-copilot:direct] Shared Word AugLoop WS closed (code=${ev.code ?? "?"}) with ${sh.pendingRequests.size} pending request(s).`,
+          `[word-copilot:direct] Shared Word AugLoop WS closed (code=${ev.code ?? "?"}) with ${sh.pendingRequests.size} pending turn(s): ${details}`,
         );
       }
       const err = new CopilotTransientError(
@@ -1270,14 +936,14 @@ export class DirectWordAugLoopEngine {
           releaseAudienceGroup: "Production",
           releaseCustomAudience: "5-SharePoint Online Consumer",
           sessionId,
-          userSystemTimezone: "UTC",
+          userSystemTimezone: resolveLocalTimezone(),
           runtimeVersion: "3.0.123",
           docSessionId: sessionId,
         },
         extensionConfigs: [],
         returnWorkflowInputTypes: false,
         enableRemoteExecutionNotification: false,
-        createBlobStorageContainer: false,
+        createBlobStorageContainer: true,
         H_: {
           T_: "AugLoop_Session_Protocol_SessionInitMessage",
           B_: ["AugLoop_Session_Protocol_Message"],
@@ -1286,11 +952,14 @@ export class DirectWordAugLoopEngine {
         messageId: this.nextMsgId(),
       });
 
-      await withTimeout(
+      const initResp = await withTimeout(
         initPromise,
         20_000,
         "Timed out waiting for Word AugLoop SessionInitResponse.",
       );
+      sh.sliceUrl = initResp.sliceUrl;
+      sh.sessionKey = initResp.sessionKey;
+      sh.origin = initResp.origin;
 
       this.sendFrame({
         authToken: augToken,
@@ -1393,9 +1062,6 @@ export class DirectWordAugLoopEngine {
   ): Promise<CopilotSendTurnResult> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let emittedDelta = false;
-      let uploaded: DirectWordUploadedImage[] = [];
-      let graphToken: string | undefined;
-
       try {
         const augToken = await this.ensureAugToken(attempt > 0);
         await this.ensureConnected(augToken, turn.signal);
@@ -1406,16 +1072,28 @@ export class DirectWordAugLoopEngine {
         }
 
         const turnImages = (turn.images ?? []).slice(-MAX_WORD_TURN_IMAGES);
+        let uploadedImages: DirectAugLoopUploadedImage[] = [];
         if (turnImages.length > 0) {
-          graphToken = await this.ensureGraphToken(false);
-          uploaded = await Promise.all(
+          const { sliceUrl, sessionKey, origin } = this.shared;
+          if (!sliceUrl || !sessionKey || !origin) {
+            throw new CopilotTransientError(
+              "Direct Word AugLoop session did not provide blob upload metadata (sliceUrl/sessionKey/origin).",
+            );
+          }
+          uploadedImages = await Promise.all(
             turnImages.map((image, idx) => {
-              const ext = extForWordImageMime(image.mimeType);
-              const fileName = `t3-word-${NodeCrypto.randomUUID().slice(0, 8)}-${idx + 1}.${ext}`;
+              const ext = extForAugLoopImageMime(image.mimeType);
+              const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
+              const fileName = `attached-image-${idx + 1}.${ext}`;
               return this.uploadImageFn({
-                graphToken: graphToken!,
+                sliceUrl,
+                sessionKey,
+                origin,
+                augToken,
                 image,
+                fileKey,
                 fileName,
+                httpOrigin: WORD_ORIGIN,
                 ...(turn.signal ? { signal: turn.signal } : {}),
               });
             }),
@@ -1424,6 +1102,7 @@ export class DirectWordAugLoopEngine {
 
         const selectedModel = mapWordSelectedModel(turn.model);
         const effort = normalizeEffort(turn.effort ?? process.env.WORD_COPILOT_EFFORT);
+        const isChatMode = turn.allowEditing === false;
         const heavyEffort = effort === "max" || effort === "xhigh";
         const shortTestTimeout = this.turnTimeoutMs < 60_000;
         const firstOutputTimeoutMs = shortTestTimeout
@@ -1476,6 +1155,7 @@ export class DirectWordAugLoopEngine {
             thoughts: "",
             startedAt: t0,
             frameCount: 0,
+            thoughtChunks: 0,
             onDelta: (delta) => {
               emittedDelta = true;
               sawOutput = true;
@@ -1510,17 +1190,14 @@ export class DirectWordAugLoopEngine {
         turn.signal?.addEventListener("abort", onAbort, { once: true });
 
         try {
-          const imageAnnotations = uploaded.map((img) => ({
-            id: img.spoId || img.itemId,
-            messageAnnotationType: "FileUrl",
-            text: img.name,
+          // Exact Word OfficeAgent image annotation format (`messageAnnotationType: "Image"`,
+          // `id: fileKey`, `url: ""`): verified empirically on all 5 Consumer Premium Word models.
+          const imageAnnotations = uploadedImages.map((img) => ({
+            id: img.fileKey,
+            messageAnnotationType: "Image",
+            text: img.fileName,
             messageAnnotationSource: "UserAnnotated",
-            url: img.groundingUrl,
-            messageAnnotationMetadata: {
-              "@type": "FileUrl",
-              fileType: img.fileExtension,
-              ...(img.spoId ? { itemid: img.spoId } : {}),
-            },
+            url: "",
           }));
 
           this.sendFrame({
@@ -1548,7 +1225,7 @@ export class DirectWordAugLoopEngine {
                               app: "word",
                               selectedModel,
                               ...(effort ? { reasoningEffort: effort } : {}),
-                              isAgentInChatMode: false,
+                              isAgentInChatMode: isChatMode,
                               interactionMode: "omni",
                               webSearch: false,
                               enterpriseSearch: false,
@@ -1603,7 +1280,7 @@ export class DirectWordAugLoopEngine {
 
           const resolvedModelUsed = result.modelUsed ?? selectedModel;
           this.log(
-            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} selected=${selectedModel} serverModel=${resolvedModelUsed} effort=${effort ?? "default"} images=${uploaded.length} chars=${finalText.length}`,
+            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
           );
           return {
             text: finalText,
@@ -1621,23 +1298,24 @@ export class DirectWordAugLoopEngine {
           !turn.signal?.aborted &&
           (err instanceof CopilotTransientError || isTransientNetworkError(err))
         ) {
-          this.log(
-            `[word-copilot:direct] Transient failure on lane ${rt.lane} (${err instanceof Error ? err.message : String(err)}); reconnecting once...`,
-          );
           this.closeSharedSocket();
           rt.conversationId = undefined;
           rt.clientConversationId = undefined;
+          rt.epoch = this.epochCounter += 1;
+          // Word conversations live server-side: never silently replay a bare delta prompt into a
+          // fresh empty conversation. Let the bridge rebuild the full prompt with protocol & tools.
+          if (!turn.newConversation) {
+            this.log(
+              `[word-copilot:direct] Transient failure on delta turn lane ${rt.lane} (${err instanceof Error ? err.message : String(err)}); delegating full-prompt recovery to bridge.`,
+            );
+            throw err;
+          }
+          this.log(
+            `[word-copilot:direct] Transient failure on lane ${rt.lane} (${err instanceof Error ? err.message : String(err)}); reconnecting once...`,
+          );
           continue;
         }
         throw err;
-      } finally {
-        if (graphToken && uploaded.length > 0) {
-          await Promise.all(
-            uploaded.map((img) =>
-              this.deleteImageFn({ graphToken: graphToken!, itemId: img.itemId }).catch(() => {}),
-            ),
-          );
-        }
       }
     }
     throw new CopilotTransientError("Direct Word AugLoop turn failed after retry.");

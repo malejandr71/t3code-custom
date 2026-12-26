@@ -1055,4 +1055,97 @@ NodeTest.describe("DirectAugLoopEngine", () => {
       NodeAssert.equal(exhaustedAttempts, 3);
     },
   );
+
+  NodeTest.it(
+    "reconnectSocket preserves PowerPoint client-side lane conversation history and epoch",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-reconnect-test-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          augToken: "test-token",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        const sockets: MockAugLoopSocket[] = [];
+        const signals: Array<Record<string, unknown>> = [];
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sockets.push(sock);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  messageId: "s1",
+                  sessionKey: frame.sessionKey,
+                  sliceUrl: "wss://mock-slice.augloop.svc.cloud.microsoft/v2/?x-origin=ORIG",
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" },
+                  messageId: "s2",
+                  tokenType: 1,
+                  tokenExpirationSeconds: 28_000,
+                });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                signals.push(body);
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: body.queryId,
+                            responseStatus: "complete",
+                            finalResponse: {
+                              assistantResponse: `Reply #${signals.length}`,
+                              responseId: `resp-${signals.length}`,
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+        });
+        const model = resolveCopilotWebModel("claude-opus-5.5");
+        try {
+          await engine.sendTurn({ model, lane: 0, prompt: "first", newConversation: true });
+          const epochBefore = engine.laneEpoch(0);
+          // Simulate a dropped socket (code=1006) followed by reconnectSocket().
+          sockets[0]!.readyState = 3;
+          sockets[0]!.emit("close", { code: 1006 });
+          await engine.reconnectSocket();
+          NodeAssert.equal(engine.laneEpoch(0), epochBefore);
+          await engine.sendTurn({ model, lane: 0, prompt: "second", newConversation: false });
+          NodeAssert.equal(sockets.length, 2);
+          const conv1 = signals[0]!.conversation as { conversationId: string };
+          const conv2 = signals[1]!.conversation as {
+            conversationId: string;
+            messages: Array<{ role: string; content: string }>;
+          };
+          NodeAssert.equal(conv2.conversationId, conv1.conversationId);
+          NodeAssert.equal(conv2.messages.length, 2);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

@@ -601,6 +601,7 @@ export async function uploadAugLoopImageDirect(params: {
   readonly image: CopilotTurnImage;
   readonly fileKey: string;
   readonly fileName: string;
+  readonly httpOrigin?: string;
   readonly signal?: AbortSignal;
 }): Promise<DirectAugLoopUploadedImage> {
   if (params.signal?.aborted) throw new CopilotTurnCancelledError();
@@ -639,7 +640,7 @@ export async function uploadAugLoopImageDirect(params: {
                 "x-session-key": params.sessionKey,
                 "x-origin": params.origin,
                 "x-total-length": String(params.image.data.byteLength),
-                Origin: "https://powerpoint.officeapps.live.com",
+                Origin: params.httpOrigin ?? "https://powerpoint.officeapps.live.com",
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept-Encoding": "gzip, deflate",
               },
@@ -1140,6 +1141,17 @@ export class DirectAugLoopEngine {
       this.closeSharedSocket();
     }, this.idleCloseMs);
     this.idleTimer.unref();
+  }
+
+  /**
+   * Reconnects the shared PowerPoint AugLoop WebSocket after a transient drop (e.g. code=1006)
+   * without discarding any lane's client-side conversation history, so the turn retries on the
+   * same warm conversation instead of forcing a cold full-history replay.
+   */
+  async reconnectSocket(): Promise<void> {
+    if (this.shared.pendingQueries.size > 0 || this.shared.connectInFlight) return;
+    if (this.shared.wsReady && this.shared.ws?.readyState === 1) return;
+    this.closeSharedSocket();
   }
 
   async recoverLane(lane?: number): Promise<void> {

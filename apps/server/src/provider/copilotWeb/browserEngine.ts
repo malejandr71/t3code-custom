@@ -515,6 +515,18 @@ export class CopilotWebBrowserEngine {
   }
 
   /**
+   * Drops only a dead shared transport socket when safe (keeping PowerPoint's client-side lane
+   * history warm so transient WS drops avoid cold full-history replays).
+   */
+  async reconnectSocket(backend?: CopilotWebBackend, lane?: number): Promise<void> {
+    if (backend === "powerpoint" && this.directEngine) {
+      await this.directEngine.reconnectSocket().catch(() => {});
+      return;
+    }
+    await this.recoverPage(backend, lane);
+  }
+
+  /**
    * Recovers one tab in place. Without a backend every tab is recovered (legacy); with one, only
    * that backend's tab for `lane` (or all its tabs when no lane is given) — turns running on
    * other tabs for other threads are left alone.

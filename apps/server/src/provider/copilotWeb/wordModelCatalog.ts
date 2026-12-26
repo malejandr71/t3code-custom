@@ -18,7 +18,7 @@ export const WORD_COPILOT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
-    supportsVision: false,
+    supportsVision: true,
     aliases: [
       "opus-5.5",
       "opus",
@@ -44,7 +44,7 @@ export const WORD_COPILOT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
-    supportsVision: false,
+    supportsVision: true,
     aliases: [
       "sonnet-5.5",
       "sonnet",
@@ -70,7 +70,7 @@ export const WORD_COPILOT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
-    supportsVision: false,
+    supportsVision: true,
     aliases: [
       "gpt-6.2-sol",
       "gpt-6.2",
@@ -94,7 +94,7 @@ export const WORD_COPILOT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     contextWindow: 200_000,
     supportsTools: true,
-    supportsVision: false,
+    supportsVision: true,
     aliases: [
       "gpt-6.1-sol",
       "gpt-6.1",
@@ -116,7 +116,7 @@ export const WORD_COPILOT_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
     description: "Microsoft Word Copilot automatic model router (Best model for the task).",
     contextWindow: 200_000,
     supportsTools: true,
-    supportsVision: false,
+    supportsVision: true,
     aliases: ["auto", "best", "copilot-auto"],
   },
 ];

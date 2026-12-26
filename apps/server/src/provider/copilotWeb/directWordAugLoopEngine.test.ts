@@ -115,7 +115,8 @@ function makeStandardMockSocket(
               s.serverSend({
                 H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
                 sessionKey: "word-sess",
-                sliceUrl: "wss://mock-word.augloop/",
+                sliceUrl: "wss://mock-word.augloop/v2/",
+                origin: "mock-origin",
               }),
             2,
           );
@@ -152,6 +153,7 @@ describe("wordModelCatalog", () => {
     expect(resolveWordCopilotModel("sonnet").id).toBe("claude-sonnet-5.5");
     expect(resolveWordCopilotModel("gpt-6.1").id).toBe("word-gpt-6.1-sol");
     expect(resolveWordCopilotModel("word/auto").id).toBe("word-auto");
+    expect(WORD_COPILOT_MODELS.every((m) => m.supportsVision)).toBe(true);
   });
 });
 
@@ -287,16 +289,39 @@ describe("DirectWordAugLoopEngine", () => {
     }
   });
 
-  it("uploads images via Graph, attaches FileUrl annotation, and deletes temporary item after turn", async () => {
+  it("uploads images via AugLoop /files and attaches Image annotation with fileKey and empty url", async () => {
     const profileDir = makeTempProfile();
-    const deleted: string[] = [];
-    let attachedUrl: string | undefined;
+    let initBlobFlag: unknown;
+    let uploadCall:
+      | {
+          sliceUrl: string;
+          sessionKey: string;
+          origin: string;
+          augToken: string;
+          fileKey: string;
+          fileName: string;
+          httpOrigin?: string;
+        }
+      | undefined;
+    let attachedImage:
+      | {
+          id?: unknown;
+          messageAnnotationType?: unknown;
+          text?: unknown;
+          messageAnnotationSource?: unknown;
+          url?: unknown;
+        }
+      | undefined;
+    let seenChatMode: unknown;
 
     const mock = makeStandardMockSocket((body, s) => {
-      const fileAnn = body.content.messageAnnotations.find(
-        (a) => a.messageAnnotationType === "FileUrl",
-      );
-      attachedUrl = fileAnn?.url;
+      const appCtx = body.content.messageAnnotations.find(
+        (a) => a.messageAnnotationType === "AppContext",
+      )?.messageAnnotationMetadata;
+      seenChatMode = appCtx?.isAgentInChatMode;
+      attachedImage = body.content.messageAnnotations.find(
+        (a) => a.messageAnnotationType === "Image",
+      ) as typeof attachedImage;
       setTimeout(
         () =>
           s.serverSend({
@@ -308,7 +333,7 @@ describe("DirectWordAugLoopEngine", () => {
                     body: {
                       requestId: body.requestId,
                       conversationId: "vis-conv",
-                      content: { messageType: "Chat", status: "completed", text: "Green" },
+                      content: { messageType: "Chat", status: "completed", text: "Yellow/Purple" },
                     },
                   },
                 ],
@@ -327,35 +352,113 @@ describe("DirectWordAugLoopEngine", () => {
         accessToken: "aug-tok",
         accessTokenExpiresAt: Date.now() + 3_600_000,
       }),
-      refreshGraphTokenFn: async () => ({
-        accessToken: "graph-tok",
-        accessTokenExpiresAt: Date.now() + 3_600_000,
-      }),
-      uploadImageFn: async () => ({
-        itemId: "item-123",
-        spoId: "spo-456",
-        name: "test.png",
-        groundingUrl: "https://my.microsoftpersonalcontent.com/personal/abc/Documents/test.png",
-        fileExtension: "png",
-      }),
-      deleteImageFn: async ({ itemId }) => {
-        deleted.push(itemId);
+      uploadImageFn: async (params) => {
+        uploadCall = {
+          sliceUrl: params.sliceUrl,
+          sessionKey: params.sessionKey,
+          origin: params.origin,
+          augToken: params.augToken,
+          fileKey: params.fileKey,
+          fileName: params.fileName,
+          ...(params.httpOrigin ? { httpOrigin: params.httpOrigin } : {}),
+        };
+        return {
+          fileId: "container-blob-id",
+          fileKey: params.fileKey,
+          fileName: params.fileName,
+        };
       },
       log: () => {},
     });
 
     try {
       const r = await engine.sendTurn({
-        prompt: "What color?",
+        prompt: "What colors?",
         model: resolveWordCopilotModel("claude-sonnet-5.5"),
         images: [{ mimeType: "image/png", data: Buffer.from([1, 2, 3]) }],
+        allowEditing: false,
         newConversation: true,
       });
-      expect(r.text).toBe("Green");
-      expect(attachedUrl).toBe(
-        "https://my.microsoftpersonalcontent.com/personal/abc/Documents/test.png",
+      const initMsg = mock.sockets[0]!.sent.find(
+        (m) =>
+          (m.H_ as { T_?: string } | undefined)?.T_ ===
+          "AugLoop_Session_Protocol_SessionInitMessage",
       );
-      expect(deleted).toEqual(["item-123"]);
+      initBlobFlag = initMsg?.createBlobStorageContainer;
+
+      expect(r.text).toBe("Yellow/Purple");
+      expect(initBlobFlag).toBe(true);
+      expect(seenChatMode).toBe(true);
+      expect(uploadCall?.sliceUrl).toBe("wss://mock-word.augloop/v2/");
+      expect(uploadCall?.sessionKey).toBe("word-sess");
+      expect(uploadCall?.origin).toBe("mock-origin");
+      expect(uploadCall?.augToken).toBe("aug-tok");
+      expect(uploadCall?.httpOrigin).toBe("https://word-edit.officeapps.live.com");
+      expect(uploadCall?.fileName).toBe("attached-image-1.png");
+      expect(attachedImage).toEqual({
+        id: uploadCall?.fileKey,
+        messageAnnotationType: "Image",
+        text: "attached-image-1.png",
+        messageAnnotationSource: "UserAnnotated",
+        url: "",
+      });
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not silently replay a bare delta turn into an empty Word conversation after WS code=1006", async () => {
+    const profileDir = makeTempProfile();
+    let signalCount = 0;
+    const mock = makeStandardMockSocket((body, s) => {
+      signalCount += 1;
+      if (signalCount === 2) {
+        setTimeout(() => s.close(), 5);
+        return;
+      }
+      setTimeout(
+        () =>
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: body.requestId,
+                      conversationId: "srv-conv-drop",
+                      content: { messageType: "Chat", status: "completed", text: "ok" },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        5,
+      );
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      await engine.sendTurn({ prompt: "full protocol prompt", model: opus, newConversation: true });
+      const epochBefore = engine.laneEpoch(0);
+      await expect(
+        engine.sendTurn({ prompt: "كمل", model: opus, newConversation: false }),
+      ).rejects.toThrow(/Direct Word AugLoop WebSocket closed/);
+      expect(signalCount).toBe(2);
+      expect(engine.laneEpoch(0)).toBeGreaterThan(epochBefore);
     } finally {
       await engine.close();
       NodeFS.rmSync(profileDir, { recursive: true, force: true });
