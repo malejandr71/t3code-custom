@@ -764,8 +764,7 @@ function PoolSection({
   readonly links: readonly ExternalUsageLink[];
 }) {
   const firstAccount = pool.accounts[0];
-  const color =
-    normalizeProviderAccentColor(firstAccount?.accentColor) ?? barColor(pool.driver);
+  const color = normalizeProviderAccentColor(firstAccount?.accentColor) ?? barColor(pool.driver);
   const driverLabel = providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const label =
     pool.accounts.length === 1 && firstAccount?.displayName
@@ -851,9 +850,9 @@ function ProviderStatusLimitCard({
 
   const statusDotClass =
     provider.status === "ready"
-      ? "bg-emerald-500"
+      ? "bg-success"
       : provider.status === "warning"
-        ? "bg-amber-500"
+        ? "bg-warning"
         : "bg-destructive";
 
   const detailMessage =
@@ -862,7 +861,7 @@ function ProviderStatusLimitCard({
       ? gt`Sign in to this provider to check subscription limits.`
       : provider.status !== "ready" && provider.message
         ? provider.message
-        : gt`Connected — this provider does not report live percentage quota windows.`);
+        : gt`Connected. This provider does not report live percentage quota windows.`);
 
   return (
     <section className="flex flex-col gap-2.5">
