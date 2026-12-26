@@ -18,6 +18,7 @@ import {
   parseCopilotTurnOutput,
   sanitizePromptMessageText,
   startCopilotApiBridge,
+  stripPowerPointBoilerplate,
   type CopilotTurnEngine,
 } from "./apiBridge.ts";
 import {
@@ -2285,49 +2286,87 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
     }
   });
 
-  NodeTest.it("rejects confirmed PowerPoint GPT-6.3 substitution on every protocol", async () => {
-    const statePath = NodePath.join(tmpDir, "session_state.json");
-    const previousState = NodeFS.readFileSync(statePath, "utf8");
-    NodeFS.writeFileSync(
-      statePath,
-      JSON.stringify({
-        ...JSON.parse(previousState),
-        discoveredModels: [{ id: "Gpt63", label: "GPT-6.3 Astra", group: "GPT" }],
-      }),
-    );
-    const savedSend = engine.sendTurn;
-    const routed: Array<string | undefined> = [];
-    engine.sendTurn = async (opts) => {
-      routed.push(opts.model.xavierModelId);
-      opts.onDelta?.("substitute content");
-      return { text: "substitute content", deckUrl: "", modelUsed: "Gpt62Sol" };
-    };
-    try {
-      const models = await fetch(`${baseUrl}/v1/models`, { headers: { "x-api-key": "t" } });
-      NodeAssert.match(await models.text(), /gpt-6\.3-astra/);
-      const messages = [{ role: "user", content: "ping" }];
-      for (const [endpoint, input] of [
-        ["responses", { input: messages }],
-        ["messages", { messages }],
-        ["chat/completions", { messages }],
-      ] as const) {
-        const res = await fetch(`${baseUrl}/v1/${endpoint}`, {
+  NodeTest.it(
+    "accepts PowerPoint's own Gpt62Sol resolution for GPT-6.3 Astra by default while rejecting wrong-family substitution and strict-mode mismatches",
+    async () => {
+      const statePath = NodePath.join(tmpDir, "session_state.json");
+      const previousState = NodeFS.readFileSync(statePath, "utf8");
+      NodeFS.writeFileSync(
+        statePath,
+        JSON.stringify({
+          ...JSON.parse(previousState),
+          discoveredModels: [{ id: "Gpt63", label: "GPT-6.3 Astra", group: "GPT" }],
+        }),
+      );
+      const savedSend = engine.sendTurn;
+      const routed: Array<string | undefined> = [];
+      let reportedModel = "Gpt62Sol";
+      engine.sendTurn = async (opts) => {
+        routed.push(opts.model.xavierModelId);
+        opts.onDelta?.("pong");
+        return { text: "pong", deckUrl: "", modelUsed: reportedModel };
+      };
+      const prevStrict = process.env.COPILOT_WEB_STRICT_GPT63;
+      delete process.env.COPILOT_WEB_STRICT_GPT63;
+      try {
+        const models = await fetch(`${baseUrl}/v1/models`, { headers: { "x-api-key": "t" } });
+        NodeAssert.match(await models.text(), /gpt-6\.3-astra/);
+        const messages = [{ role: "user", content: "ping" }];
+        // 1) Default mode: matches PowerPoint Web UI (sends Gpt63, accepts Microsoft's Gpt62Sol resolution).
+        for (const [endpoint, input] of [
+          ["responses", { input: messages }],
+          ["messages", { messages }],
+          ["chat/completions", { messages }],
+        ] as const) {
+          const res = await fetch(`${baseUrl}/v1/${endpoint}`, {
+            method: "POST",
+            headers: { "x-api-key": "t", "content-type": "application/json" },
+            body: JSON.stringify({ model: "gpt-6.3-astra", stream: false, ...input }),
+          });
+          NodeAssert.equal(res.status, 200);
+          NodeAssert.match(await res.text(), /pong/);
+        }
+        NodeAssert.deepEqual(routed, ["Gpt63", "Gpt63", "Gpt63"]);
+
+        // 2) Wrong-family fallback (e.g. Claude Sonnet55) is ALWAYS rejected with HTTP 422.
+        reportedModel = "Sonnet55";
+        const wrongFamRes = await fetch(`${baseUrl}/v1/responses`, {
           method: "POST",
           headers: { "x-api-key": "t", "content-type": "application/json" },
-          body: JSON.stringify({ model: "gpt-6.3-astra", stream: false, ...input }),
+          body: JSON.stringify({ model: "gpt-6.3-astra", stream: false, input: messages }),
         });
-        NodeAssert.equal(res.status, 422);
-        const body = await res.text();
-        NodeAssert.match(body, /copilot_web_model_mismatch/);
-        NodeAssert.match(body, /Gpt62Sol/);
-        NodeAssert.doesNotMatch(body, /substitute content/);
+        NodeAssert.equal(wrongFamRes.status, 422);
+        const wrongFamBody = await wrongFamRes.text();
+        NodeAssert.match(wrongFamBody, /copilot_web_model_mismatch/);
+        NodeAssert.match(wrongFamBody, /Sonnet55/);
+
+        // 3) Opt-in strict mode (COPILOT_WEB_STRICT_GPT63=1) rejects Gpt62Sol on every protocol.
+        process.env.COPILOT_WEB_STRICT_GPT63 = "1";
+        reportedModel = "Gpt62Sol";
+        for (const [endpoint, input] of [
+          ["responses", { input: messages }],
+          ["messages", { messages }],
+          ["chat/completions", { messages }],
+        ] as const) {
+          const res = await fetch(`${baseUrl}/v1/${endpoint}`, {
+            method: "POST",
+            headers: { "x-api-key": "t", "content-type": "application/json" },
+            body: JSON.stringify({ model: "gpt-6.3-astra", stream: false, ...input }),
+          });
+          NodeAssert.equal(res.status, 422);
+          const body = await res.text();
+          NodeAssert.match(body, /copilot_web_model_mismatch/);
+          NodeAssert.match(body, /Gpt62Sol/);
+          NodeAssert.doesNotMatch(body, /pong/);
+        }
+      } finally {
+        if (prevStrict === undefined) delete process.env.COPILOT_WEB_STRICT_GPT63;
+        else process.env.COPILOT_WEB_STRICT_GPT63 = prevStrict;
+        engine.sendTurn = savedSend;
+        NodeFS.writeFileSync(statePath, previousState);
       }
-      NodeAssert.deepEqual(routed, ["Gpt63", "Gpt63", "Gpt63"]);
-    } finally {
-      engine.sendTurn = savedSend;
-      NodeFS.writeFileSync(statePath, previousState);
-    }
-  });
+    },
+  );
 
   NodeTest.it(
     "rejects unavailable gpt-6.3-astra / Gpt63 with HTTP 400 before streaming and does not retry error_llm_sdk_auth_failed",
@@ -3090,6 +3129,104 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         NodeAssert.equal(lastTurn.allowEditing, false);
         NodeAssert.ok(!lastTurn.prompt.includes("POISONED_HANDOFF_SENTINEL"));
         NodeAssert.ok(lastTurn.prompt.includes("Inspect /home/okaab/t3code-fork"));
+
+        // 8) stripPowerPointBoilerplate never corrupts `..` or `...` inside fenced code/action blocks.
+        NodeAssert.equal(isMissingImageClaim("Unavailable"), true);
+        NodeAssert.equal(isMissingImageClaim("Red"), false);
+        const fenced = [
+          "Here is the command. Your document was not changed.",
+          "```action",
+          '{"name":"Bash","arguments":{"command":"git log 43ae3d5f..HEAD && echo ...done"}}',
+          "```",
+        ].join("\n");
+        const stripped = stripPowerPointBoilerplate(
+          fenced,
+          "### USER MESSAGE\nCheck git log",
+          true,
+        );
+        NodeAssert.ok(!stripped.includes("Your document was not changed"));
+        NodeAssert.ok(stripped.includes("43ae3d5f..HEAD"));
+        NodeAssert.ok(stripped.includes("...done"));
+
+        // 9) Word mid-loop amnesia on delta tool_result turns (a2b29dc5 L349/L426/L485/L613) is
+        // detected even when freshUserTurn=false, anchored with WORKFLOW CONTINUATION, and recovered.
+        for (const amnesiaReply of [
+          "Your message contains only pasted code output from a network lab simulator, with no instructions, so I need to know what you'd like me to do with it.",
+          "I didn't see a question with this. You pasted output from a coding session on what looks like a network simulator, and your Word document is still empty.",
+          "These look like results from a coding session in another tool. I'm working in a blank Word document, so I can't open or edit the files in your project folder.",
+          "Your message has three blocks of code output from a TypeScript network-device simulator, but no request, so I haven't changed the document. It's still blank.",
+        ]) {
+          NodeAssert.equal(
+            isCopilotToolAvoidance(amnesiaReply, false, "كمل تعديل ملفات DCNAUTO", true),
+            true,
+            `must detect mid-loop Word amnesia: ${amnesiaReply.slice(0, 60)}`,
+          );
+        }
+
+        fbTurns.length = 0;
+        let wordDeltaAttempt = 0;
+        script = async () => {
+          wordDeltaAttempt += 1;
+          if (wordDeltaAttempt === 1) {
+            return '```action\n{"name":"Bash","arguments":{"command":"git status"}}\n```';
+          }
+          if (wordDeltaAttempt === 2) {
+            return "Your message has three blocks of code output from a TypeScript simulator, but no request, so I haven't changed the document. It's still blank.";
+          }
+          return '```action\n{"name":"Bash","arguments":{"command":"pnpm test"}}\n```';
+        };
+        const rWord1 = await fetch(`${fbUrl}/word/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "content-type": "application/json",
+            "x-claude-code-session-id": "word-amnesia-sess",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [bash],
+            messages: [{ role: "user", content: "افحص الريبو وشغّل الاختبارات" }],
+          }),
+        });
+        NodeAssert.equal(rWord1.status, 200);
+        const jWord1 = (await rWord1.json()) as {
+          content: Array<{ type: string; id?: string; name?: string; input?: unknown }>;
+        };
+        const toolUse1 = jWord1.content.find((b) => b.type === "tool_use")!;
+        const rWord2 = await fetch(`${fbUrl}/word/v1/messages`, {
+          method: "POST",
+          headers: {
+            "x-api-key": "t",
+            "content-type": "application/json",
+            "x-claude-code-session-id": "word-amnesia-sess",
+          },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            tools: [bash],
+            messages: [
+              { role: "user", content: "افحص الريبو وشغّل الاختبارات" },
+              { role: "assistant", content: jWord1.content },
+              {
+                role: "user",
+                content: [{ type: "tool_result", tool_use_id: toolUse1.id, content: "clean tree" }],
+              },
+            ],
+          }),
+        });
+        NodeAssert.equal(rWord2.status, 200);
+        const jWord2 = (await rWord2.json()) as { content: Array<{ type: string; name?: string }> };
+        NodeAssert.equal(
+          jWord2.content.some((b) => b.type === "tool_use" && b.name === "Bash"),
+          true,
+          "must recover from mid-loop Word amnesia and continue calling tools",
+        );
+        // Delta turn 2 must carry the Arabic workflow continuation anchor.
+        NodeAssert.match(fbTurns[1]!.prompt, /استكمال المهمة الحالية/);
+        // Recovery turn 3 must retain both the user goal and the tool result.
+        NodeAssert.ok(fbTurns[2]!.prompt.includes("افحص الريبو"));
+        NodeAssert.ok(fbTurns[2]!.prompt.includes("clean tree"));
       } finally {
         await started.close();
         NodeFS.rmSync(fbDir, { recursive: true, force: true });

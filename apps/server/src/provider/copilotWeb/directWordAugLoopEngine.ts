@@ -77,6 +77,7 @@ export interface DirectWordAugLoopEngineOptions {
 interface PendingWordRequest {
   readonly lane: WordLaneRuntime;
   accumulated: string;
+  workingMessageId?: string;
   thoughts: string;
   startedAt: number;
   firstFrameAt?: number;
@@ -191,6 +192,43 @@ function normalizeEffort(raw: string | undefined): string | undefined {
 export function mapWordSelectedModel(model: CopilotWebModelSpec): string {
   const id = model.xavierModelId?.trim();
   return id && id.length > 0 ? id : "Auto";
+}
+
+/**
+ * Preserves intact `status: "working"` text over Word's post-processed `status: "completed"` frame
+ * (which collapses consecutive spaces and deletes spaces before `.`) when they match up to whitespace.
+ */
+export function pickPreservedWordFinalText(
+  streamedWorking: string,
+  completedText: string,
+): { readonly text: string; readonly tailDelta: string } {
+  const trimmedWorking = streamedWorking.trim();
+  const trimmedCompleted = completedText.trim();
+  if (!trimmedWorking) {
+    return { text: trimmedCompleted, tailDelta: completedText };
+  }
+  if (!trimmedCompleted) {
+    return { text: trimmedWorking, tailDelta: "" };
+  }
+  const stripWs = (value: string) => value.replace(/\s+/g, "");
+  if (stripWs(trimmedWorking) === stripWs(trimmedCompleted)) {
+    return { text: trimmedWorking, tailDelta: "" };
+  }
+  if (completedText.startsWith(streamedWorking) && completedText.length > streamedWorking.length) {
+    return {
+      text: trimmedCompleted,
+      tailDelta: completedText.slice(streamedWorking.length),
+    };
+  }
+  if (
+    stripWs(trimmedCompleted).startsWith(stripWs(trimmedWorking)) &&
+    trimmedCompleted.length > trimmedWorking.length
+  ) {
+    return { text: trimmedCompleted, tailDelta: "" };
+  }
+  return trimmedWorking.length >= Math.floor(trimmedCompleted.length * 0.9)
+    ? { text: trimmedWorking, tailDelta: "" }
+    : { text: trimmedCompleted, tailDelta: "" };
 }
 
 function extractRefreshTokenFromStorageState(storageStatePath: string): string | undefined {
@@ -693,6 +731,7 @@ export class DirectWordAugLoopEngine {
               content?: {
                 messageType?: string;
                 contentType?: string;
+                messageId?: string;
                 status?: string;
                 text?: string;
                 failureReason?: string;
@@ -838,9 +877,20 @@ export class DirectWordAugLoopEngine {
         return;
       }
 
-      if (msgType === "Chat" && typeof content.text === "string" && content.text.length > 0) {
+      if (
+        msgType === "Chat" &&
+        status !== "completed" &&
+        typeof content.text === "string" &&
+        content.text.length > 0
+      ) {
         const nextText = content.text;
+        const msgId = typeof content.messageId === "string" ? content.messageId : undefined;
+        if (msgId && pending.workingMessageId && msgId !== pending.workingMessageId) {
+          pending.accumulated = "";
+        }
+        if (msgId) pending.workingMessageId = msgId;
         if (
+          pending.accumulated.length > 0 &&
           nextText.startsWith(pending.accumulated) &&
           nextText.length > pending.accumulated.length
         ) {
@@ -848,18 +898,21 @@ export class DirectWordAugLoopEngine {
           pending.accumulated = nextText;
           pending.onDelta?.(delta);
         } else if (nextText !== pending.accumulated) {
-          const prev = pending.accumulated;
-          pending.accumulated = nextText;
-          if (nextText.length > prev.length && !prev) {
-            pending.onDelta?.(nextText);
-          }
+          pending.accumulated += nextText;
+          pending.onDelta?.(nextText);
         }
       }
 
       if (msgType === "Chat" && status === "completed") {
         sh.pendingRequests.delete(body.requestId);
+        const completedText = typeof content.text === "string" ? content.text : "";
+        const chosen = pickPreservedWordFinalText(pending.accumulated, completedText);
+        if (chosen.tailDelta.length > 0) {
+          pending.accumulated = chosen.text;
+          pending.onDelta?.(chosen.tailDelta);
+        }
         pending.resolve({
-          text: (content.text ?? pending.accumulated).trim(),
+          text: chosen.text,
           thought: pending.thoughts,
           ...(pending.conversationId ? { conversationId: pending.conversationId } : {}),
           ...(pending.modelUsed ? { modelUsed: pending.modelUsed } : {}),

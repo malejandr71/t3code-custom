@@ -5,7 +5,11 @@ import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { DirectAugLoopSocketLike } from "./directAugLoopEngine.ts";
-import { DirectWordAugLoopEngine, mapWordSelectedModel } from "./directWordAugLoopEngine.ts";
+import {
+  DirectWordAugLoopEngine,
+  mapWordSelectedModel,
+  pickPreservedWordFinalText,
+} from "./directWordAugLoopEngine.ts";
 import { WORD_COPILOT_MODELS, resolveWordCopilotModel } from "./wordModelCatalog.ts";
 
 class MockWordSocket implements DirectAugLoopSocketLike {
@@ -548,6 +552,115 @@ describe("DirectWordAugLoopEngine", () => {
       expect(stallResult).toBeInstanceOf(Error);
       expect(fastText).toBe("FAST_OK");
       expect(mock.sockets.length).toBe(1);
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves byte-exact indentation and dotfile spacing from incremental working chunks over Word's post-processed completed frame", async () => {
+    const exactCode =
+      '```action\n{"name":"Edit","arguments":{"old_string":"    const x = 1;\\n    return x;","cmd":"for f in .mcp.json .vscode; do git log a..b; done"}}\n```';
+    const corruptedCompleted =
+      '```action\n{"name":"Edit","arguments":{"old_string":" const x = 1;\\n return x;","cmd":"for f in.mcp.json.vscode; do git log a..b; done"}}\n```\n\n';
+    expect(pickPreservedWordFinalText(`${exactCode}\n\n`, corruptedCompleted)).toEqual({
+      text: exactCode,
+      tailDelta: "",
+    });
+
+    const profileDir = makeTempProfile();
+    const mock = makeStandardMockSocket((body, s) => {
+      setTimeout(() => {
+        // Real Microsoft Word sends incremental raw chunks (`status: "working"`), then a
+        // typography-mangled `status: "completed"` summary frame.
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-exact",
+                    content: {
+                      messageType: "Chat",
+                      messageId: "final-1",
+                      status: "working",
+                      text: exactCode,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-exact",
+                    content: {
+                      messageType: "Chat",
+                      messageId: "final-1",
+                      status: "working",
+                      text: "\n\n",
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-exact",
+                    agentTelemetry: { agentModelTypeUsed: "Opus55" },
+                    content: {
+                      messageType: "Chat",
+                      messageId: "final-1",
+                      status: "completed",
+                      text: corruptedCompleted,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }, 5);
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const deltas: string[] = [];
+      const res = await engine.sendTurn({
+        prompt: "Edit file",
+        model: resolveWordCopilotModel("claude-opus-5.5"),
+        newConversation: true,
+        onDelta: (d) => deltas.push(d),
+      });
+      expect(res.text).toBe(exactCode);
+      expect(deltas.join("").trim()).toBe(exactCode);
     } finally {
       await engine.close();
       NodeFS.rmSync(profileDir, { recursive: true, force: true });

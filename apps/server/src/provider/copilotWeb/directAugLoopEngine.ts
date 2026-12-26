@@ -23,7 +23,7 @@ import {
   type CopilotSendTurnResult,
   type CopilotTurnImage,
 } from "./browserEngine.ts";
-import type { CopilotWebModelSpec } from "./modelCatalog.ts";
+import { isAcceptableGpt63ServerModel, type CopilotWebModelSpec } from "./modelCatalog.ts";
 
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
@@ -2099,6 +2099,7 @@ export class DirectAugLoopEngine {
               errorMessage?: string;
               error?: { message?: string };
               agentTelemetry?: { agentModelTypeUsed?: string };
+              modelDecision?: { resolvedModel?: string; resolvedEffort?: string };
               finalResponse?: {
                 assistantResponse?: string;
                 thoughts?: string;
@@ -2167,6 +2168,7 @@ export class DirectAugLoopEngine {
 
       const usedModel =
         body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
+        body.modelDecision?.resolvedModel ??
         body.agentTelemetry?.agentModelTypeUsed;
       if (usedModel) pending.modelUsed = usedModel;
       pending.frameCount += 1;
@@ -2175,7 +2177,9 @@ export class DirectAugLoopEngine {
       if (typeof body.responseStatus === "string" || typeof body.chunkType === "string") {
         pending.onProgress?.();
       }
-      const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
+      const effort =
+        body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort ??
+        body.modelDecision?.resolvedEffort;
       if (typeof effort === "string" && effort) pending.effort = effort;
       if (typeof body.finalResponse?.responseId === "string" && body.finalResponse.responseId) {
         pending.responseId = body.finalResponse.responseId;
@@ -2676,7 +2680,11 @@ export class DirectAugLoopEngine {
               `Microsoft PowerPoint Copilot used ${resolvedEffort} effort for ${turn.model.uiLabel} after receiving ${effort}.`,
             );
           }
-          if (agentModelType === "Gpt63" && result.modelUsed?.toLowerCase() !== "gpt63") {
+          const strictGpt63 = process.env.COPILOT_WEB_STRICT_GPT63 === "1";
+          if (
+            agentModelType === "Gpt63" &&
+            !isAcceptableGpt63ServerModel(result.modelUsed, strictGpt63)
+          ) {
             rt.conversationId = "";
             throw new CopilotModelMismatchError(result.modelUsed);
           }

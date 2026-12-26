@@ -1073,7 +1073,7 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
 
 function isWebWrapperCodexBinary(binaryPath: string | undefined): boolean {
   const normalized = (binaryPath ?? "").trim().replaceAll("\\", "/");
-  return /(?:^|\/)codex-(?:copilot|chatgpt)-web(?:\.cmd|\.exe)?$/i.test(normalized);
+  return /(?:^|\/)codex-(?:(?:word-)?copilot|chatgpt)-web(?:\.cmd|\.exe)?$/i.test(normalized);
 }
 
 export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function* (input: {
@@ -1457,11 +1457,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         : snapshot.models === undefined
           ? { message: "Codex did not return its model catalog in time." }
           : {}),
-      ...(managedAuth
-        ? usageLimits.windows.length > 0
-          ? { usageLimits }
-          : {}
-        : { usageLimits }),
+      ...(managedAuth ? (usageLimits.windows.length > 0 ? { usageLimits } : {}) : { usageLimits }),
     },
   });
 });

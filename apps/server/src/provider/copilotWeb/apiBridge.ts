@@ -40,6 +40,7 @@ import {
 import {
   COPILOT_WEB_MODELS,
   DEFAULT_COPILOT_WEB_MODEL_ID,
+  isAcceptableGpt63ServerModel,
   isNewerThanOffered,
   isPowerPointAstra63Request,
   M365_COPILOT_CHAT_MODELS,
@@ -202,6 +203,7 @@ interface BridgeSessionEntry {
   keys: string[];
   model: string;
   toolNames?: string[];
+  deltaTurns?: number;
   updatedAt: string;
 }
 
@@ -209,6 +211,12 @@ const MAX_PROMPT_CHARS = 180_000;
 const MAX_M365_PROMPT_CHARS = 70_000;
 const MAX_TOOL_OUTPUT_CHARS = 50_000;
 const MAX_REPLAY_CHARS = 2_000;
+/**
+ * Word OfficeAgent keeps conversation history server-side and can gradually evict the opening
+ * Claude/Codex system prompt after ~12-15 consecutive delta tool rounds, causing mid-task
+ * blank-document stops. Refreshing into a full-context turn every 10 deltas prevents drift.
+ */
+const WORD_MAX_CONSECUTIVE_DELTAS = 10;
 
 function isObject(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -428,10 +436,55 @@ function sanitizePowerPointToolCatalog(catalogText: string): string {
 }
 
 /**
- * Strips Microsoft PowerPoint's boilerplate "Your presentation was not changed." notice when
- * it leaks into an ordinary coding/reasoning response that is not about a presentation.
+ * Splits markdown into alternating prose and fenced code block segments so prose-only cleanup
+ * (such as stripping Microsoft Office boilerplate) never mutates JSON tool calls or code blocks.
  */
-function stripPowerPointBoilerplate(text: string, promptText: string, isWord = false): string {
+function splitFencedCodeSegments(
+  text: string,
+): Array<{ readonly code: boolean; readonly text: string }> {
+  const lines = text.split(/(?<=\n)/);
+  const segments: Array<{ readonly code: boolean; readonly text: string }> = [];
+  let buf = "";
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (!inFence) {
+      const open = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+      if (open?.[1]) {
+        if (buf) segments.push({ code: false, text: buf });
+        buf = line;
+        inFence = true;
+        fenceChar = open[1][0]!;
+        fenceLen = open[1].length;
+        continue;
+      }
+      buf += line;
+    } else {
+      buf += line;
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*\\r?\\n?$`);
+      if (closeRe.test(line)) {
+        segments.push({ code: true, text: buf });
+        buf = "";
+        inFence = false;
+      }
+    }
+  }
+  if (buf) segments.push({ code: inFence, text: buf });
+  return segments;
+}
+
+/**
+ * Strips Microsoft Office's boilerplate ("Your presentation/document was not changed.") when it
+ * leaks into an ordinary coding/reasoning response. Operates strictly outside fenced code blocks
+ * and never collapses `..` or `...` unless a boilerplate phrase was actually stripped.
+ */
+export function stripPowerPointBoilerplate(
+  text: string,
+  promptText: string,
+  isWord = false,
+): string {
   if (!text) return text;
   const userIdx = promptText.lastIndexOf("### USER MESSAGE");
   const userScope = userIdx >= 0 ? promptText.slice(userIdx) : promptText;
@@ -439,42 +492,60 @@ function stripPowerPointBoilerplate(text: string, promptText: string, isWord = f
     if (/\b(?:word|docx|document)\b|المستند|مستند|وورد/i.test(userScope)) {
       return text;
     }
-    return text
-      .replace(/(?:^|\s+)Your document was not changed\.(?=\s|$)/gi, "")
-      .replace(
-        /[،,]?\s*(?:و)?(?:موجود\s*(?:هنا\s*)?عشان\s*أساعدك|أساعدك|لمساعدتك)\s*(?:في\s*|تعمل\s*|على\s*)?(?:إنشاء\s*و?تعديل\s*|تعمل\s*|تعديل\s*)?(?:مستندات\s*)?(?:Word|الوورد|وورد)(?:\s*(?:و)?(?:تعدّ?ل(?:ها|\s*عليها)|تشتغل\s*عليها|تحرّ?رها))?\.?/gi,
-        ".",
-      )
-      .replace(
-        /[,.]?\s*(?:and\s+)?(?:I(?:'m| am)\s+)?(?:here\s+to\s+help\s+(?:you\s+)?(?:create|edit|work\s+on|draft)\s+(?:and\s+edit\s+)?(?:Word\s+)?documents?|working\s+inside\s+Word(?:\s+in\s+["']?Chat\s+(?:only\s+)?mode["']?)?)\.?/gi,
-        ".",
-      )
-      .replace(/\s*\.\s*\.+/g, ".")
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-  }
-  if (
+  } else if (
     /\b(?:powerpoint|pptx|slides?|presentation)\b|العرض التقديمي|عروض تقديمية|شرايح|شرائح|باوربوينت|بوربوينت/i.test(
       userScope,
     )
   ) {
     return text;
   }
-  return text
-    .replace(/(?:^|\s+)Your presentation was not changed\.(?=\s|$)/gi, "")
-    .replace(
-      /[،,]?\s*(?:و)?(?:موجود\s*(?:هنا\s*)?عشان\s*أساعدك|أساعدك|لمساعدتك)\s*(?:في\s*|تعمل\s*|على\s*)?(?:إنشاء\s*و?تعديل\s*|تعمل\s*|تعديل\s*)?(?:عروض\s*)?(?:PowerPoint|البوربوينت|بوربوينت|العروض\s*التقديمية)(?:\s*(?:و)?(?:تعدّ?ل(?:ها|\s*عليها)|تشتغل\s*عليها|تصممها|تحرّ?رها))?\.?/gi,
-      ".",
-    )
-    .replace(
-      /[,.]?\s*(?:and\s+)?(?:I(?:'m| am)\s+)?(?:here\s+to\s+help\s+(?:you\s+)?(?:create|edit|work\s+on|build)\s+(?:and\s+edit\s+)?(?:PowerPoint\s+)?presentations?|working\s+inside\s+PowerPoint(?:\s+in\s+["']?Chat\s+only["']?\s+mode)?)\.?/gi,
-      ".",
-    )
-    .replace(/\s*\.\s*\.+/g, ".")
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+
+  const patterns: ReadonlyArray<readonly [RegExp, string]> = isWord
+    ? [
+        [/(?:^|\s+)Your document was not changed\.(?=\s|$)/gi, ""],
+        [
+          /[،,]?\s*(?:و)?(?:موجود\s*(?:هنا\s*)?عشان\s*أساعدك|أساعدك|لمساعدتك)\s*(?:في\s*|تعمل\s*|على\s*)?(?:إنشاء\s*و?تعديل\s*|تعمل\s*|تعديل\s*)?(?:مستندات\s*)?(?:Word|الوورد|وورد)(?:\s*(?:و)?(?:تعدّ?ل(?:ها|\s*عليها)|تشتغل\s*عليها|تحرّ?رها))?\.?/gi,
+          ".",
+        ],
+        [
+          /[,.]?\s*(?:and\s+)?(?:I(?:'m| am)\s+)?(?:here\s+to\s+help\s+(?:you\s+)?(?:create|edit|work\s+on|draft)\s+(?:and\s+edit\s+)?(?:Word\s+)?documents?|working\s+inside\s+Word(?:\s+in\s+["']?Chat\s+(?:only\s+)?mode["']?)?)\.?/gi,
+          ".",
+        ],
+      ]
+    : [
+        [/(?:^|\s+)Your presentation was not changed\.(?=\s|$)/gi, ""],
+        [
+          /[،,]?\s*(?:و)?(?:موجود\s*(?:هنا\s*)?عشان\s*أساعدك|أساعدك|لمساعدتك)\s*(?:في\s*|تعمل\s*|على\s*)?(?:إنشاء\s*و?تعديل\s*|تعمل\s*|تعديل\s*)?(?:عروض\s*)?(?:PowerPoint|البوربوينت|بوربوينت|العروض\s*التقديمية)(?:\s*(?:و)?(?:تعدّ?ل(?:ها|\s*عليها)|تشتغل\s*عليها|تصممها|تحرّ?رها))?\.?/gi,
+          ".",
+        ],
+        [
+          /[,.]?\s*(?:and\s+)?(?:I(?:'m| am)\s+)?(?:here\s+to\s+help\s+(?:you\s+)?(?:create|edit|work\s+on|build)\s+(?:and\s+edit\s+)?(?:PowerPoint\s+)?presentations?|working\s+inside\s+PowerPoint(?:\s+in\s+["']?Chat\s+only["']?\s+mode)?)\.?/gi,
+          ".",
+        ],
+      ];
+
+  let anyChanged = false;
+  const cleaned = splitFencedCodeSegments(text)
+    .map((seg) => {
+      if (seg.code) return seg.text;
+      let out = seg.text;
+      let segChanged = false;
+      for (const [re, replacement] of patterns) {
+        const next = out.replace(re, replacement);
+        if (next !== out) {
+          out = next;
+          segChanged = true;
+          anyChanged = true;
+        }
+      }
+      if (!segChanged) return out;
+      return out
+        .replace(/\s*\.\s*\.(?!\.)/g, ".")
+        .replace(/[ \t]+\n/g, "\n")
+        .replace(/\n{3,}/g, "\n\n");
+    })
+    .join("");
+  return anyChanged ? cleaned.trim() : text;
 }
 
 function normalizeActionFences(rawText: string): string {
@@ -584,6 +655,14 @@ function isCopilotInabilityRefusal(text: string): boolean {
     // "Use another agent instead" redirect refusals.
     /(?:use|run|try|search|open|continue) (?:(?:this (?:same )?(?:request|task|conversation|prompt) )(?:in|with|through) (?:T3 Code|Claude Code|Codex CLI|Codex)|(?:this (?:same )?(?:request|task|conversation|prompt) )?(?:in|with|through) (?:another (?:coding )?agent|a different (?:coding )?agent|another provider|another assistant))/i,
     /i(?:'m| am) not a (?:coding agent|general[- ]purpose (?:assistant|agent))/i,
+    // Mid-loop Office amnesia (Word/PowerPoint treating delta tool_result output as pasted text with no request).
+    /your message (?:contains?|has) (?:only )?(?:pasted |several |\d+ |two |three |four |five )?(?:blocks? of )?(?:code|terminal|command|tool) (?:output|excerpts?)[\s\S]{0,120}?(?:no (?:instructions?|request|question)|without (?:a )?(?:request|instructions?|question))/i,
+    /i didn't see a (?:question|request) with this/i,
+    /you pasted (?:output|results?) from a coding session/i,
+    /these look like (?:results?|outputs?) from a coding session in another tool/i,
+    /i(?:'m| am) working in a blank (?:word )?document/i,
+    /(?:your )?(?:word )?document is still (?:empty|blank)/i,
+    /(?:so )?i haven't changed the (?:document|presentation)\.?\s*it(?:'s| is) still (?:blank|empty)/i,
   ];
   if (englishPatterns.some((re) => re.test(base))) return true;
 
@@ -614,6 +693,9 @@ function isCopilotInabilityRefusal(text: string): boolean {
     /مزود\s*agent\s*حقيقي\s*(?:جوه|في)\s*t3/,
     /(?:افتح|ابحث|نفذ|شغل|جرب|استخدم|كمل).{0,35}?(?:(?:نفس\s*المحادثه|المحادثه\s*الاصليه|بالطلب|الطلب\s*ده|المهمه\s*دي|الشغل\s*ده).{0,35}?(?:t3\s*code|claude\s*code|codex)|.{0,35}?(?:agent\s*تاني|تاني\s*agent|اي\s*agent|مزود\s*تاني|provider\s*تاني|وكيل\s*تاني))/,
     /(?:انا\s*(?:هنا\s*)?)?(?:مصمم|مخصص|مربوط).{0,20}?(?:لـ|ل|في|داخل).{0,5}?(?:powerpoint|البوربوينت|العروض التقديميه|العرض\s*المفتوح|word|الوورد|وورد|المستند\s*المفتوح)/,
+    /(?:الرساله|رسالتك).{0,40}?(?:ناتج|مخرجات|كود).{0,40}?(?:من غير|بدون)\s*(?:طلب|سؤال|تعليمات)/,
+    /المستند\s*(?:لسه|لا\s*يزال|ما\s*زال)\s*(?:فاضي|فارغ)/,
+    /نتائج\s*من\s*جلسه\s*برمجه\s*في\s*اداه\s*تانيه/,
     /(?:ردي\s*هنا\s*هيفضل\s*زي\s*ما\s*هو|نفس\s*ردي\s*علي\s*الرساله\s*اللي\s*فاتت).{0,160}?(?:t3_tool_call|action|powerpoint|word|chat\s*only|copilot|claude\s*code|t3\s*code)/,
   ];
   return arabicPatterns.some((re) => re.test(arNormalized));
@@ -691,6 +773,9 @@ export function isMissingImageClaim(text: string): boolean {
   if (!text || text.length > 1_200) return false;
   const normalized = text.replace(/[\u2018\u2019]/g, "'");
   return (
+    /^(?:unavailable|unreadable|not available|no image|cannot see|n\/a)\.?$/i.test(
+      normalized.trim(),
+    ) ||
     /\b(?:image|screenshot|picture|photo|attachment|file)\s+(?:didn't|did not|never|hasn't|has not)\s+(?:come through|arrive|attach|upload|load|make it)\b/i.test(
       normalized,
     ) ||
@@ -1246,6 +1331,54 @@ function collectOpenAiChatTools(rawTools: unknown): BridgeTool[] {
   return out;
 }
 
+/**
+ * Extracts the latest non-tool-result user message across an Anthropic/Chat message list so
+ * refusal/canvas classifiers and continuation footers stay grounded even on delta tool_result turns.
+ */
+function extractLatestUserMessageText(messages: ReadonlyArray<unknown>): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!isObject(msg) || str(msg.role) !== "user" || hasToolResultContent(msg.content)) continue;
+    const cleaned = sanitizePromptMessageText(extractTextFromAnyContent(msg.content).trim());
+    if (cleaned) return cleaned;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts the latest user message text from a Responses API `input` array.
+ */
+function extractLatestResponsesUserText(items: ReadonlyArray<unknown>): string | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!isObject(item)) continue;
+    const type = str(item.type) || (item.role ? "message" : "");
+    if (type !== "message" || str(item.role) !== "user") continue;
+    const cleaned = sanitizePromptMessageText(extractTextFromAnyContent(item.content).trim());
+    if (cleaned) return cleaned;
+  }
+  return undefined;
+}
+
+/**
+ * Anchors delta `<tool_result>` turns on Office backends (especially Word OfficeAgent) so
+ * Microsoft's server-side document system prompt never misreads raw command/file outputs as
+ * "pasted code with no request" and terminates the autonomous loop early.
+ */
+function appendWorkflowContinuationAnchor(
+  deltaText: string,
+  latestUserText: string | undefined,
+): string {
+  if (!deltaText.includes("<tool_result") && !deltaText.includes("### TOOL RESULT")) {
+    return deltaText;
+  }
+  const preferArabic = Boolean(latestUserText && hasArabicScript(latestUserText));
+  const footer = preferArabic
+    ? "### استكمال المهمة الحالية\nتابع تنفيذ المهمة الجارية مباشرةً بناءً على نتائج الأدوات الواردة أعلاه: لو لسه في خطوات تانية، اكتب بلوك ```action بالخطوة الجاية وقف فوراً؛ ولو المهمة خلصت بالكامل، اكتب الرد النهائي بالمصري الطبيعي."
+    : "### WORKFLOW CONTINUATION\nContinue the active engineering task directly from the observed tool result(s) above: emit the next fenced ```action JSON block(s) if more steps remain, or write the final answer matching the user's language if the task is complete.";
+  return `${deltaText}\n\n${footer}`;
+}
+
 function renderResponsesItem(
   item: JsonObject,
   toolNamesByCallId: Map<string, string>,
@@ -1335,8 +1468,15 @@ function buildResponsesPrompt(opts: {
       .filter(isObject)
       .map((item) => renderResponsesItem(item, toolNamesByCallId, false, md, !isM365))
       .filter((p): p is string => Boolean(p));
+    let deltaText = parts.join("\n\n") || "### USER MESSAGE\nContinue.";
+    if (!isM365 && opts.tools.length > 0) {
+      deltaText = appendWorkflowContinuationAnchor(
+        deltaText,
+        extractLatestResponsesUserText(opts.items),
+      );
+    }
     return {
-      text: truncateMiddle(parts.join("\n\n") || "### USER MESSAGE\nContinue.", maxChars),
+      text: truncateMiddle(deltaText, maxChars),
       newConversation: false,
     };
   }
@@ -1477,8 +1617,15 @@ function buildMessagesPrompt(opts: {
       deltaParts.unshift(`### NEWLY LOADED TOOLS\n${renderedAdded}`);
     }
     if (deltaParts.length > 0) {
+      let deltaText = deltaParts.join("\n\n");
+      if (!isM365 && opts.tools.length > 0) {
+        deltaText = appendWorkflowContinuationAnchor(
+          deltaText,
+          extractLatestUserMessageText(opts.messages),
+        );
+      }
       return {
-        text: truncateMiddle(deltaParts.join("\n\n"), maxChars),
+        text: truncateMiddle(deltaText, maxChars),
         newConversation: false,
       };
     }
@@ -1598,14 +1745,27 @@ function buildCompactPromptBody(opts: {
       effectiveLive = `### USER MESSAGE\n${tailBody}`;
     }
   }
-  // Bare continuation turns ("كمل", "Continue", "حاول تاني", "Tool loaded.") lose all meaning
-  // with zero history, causing Office Copilot to complain that the open document is blank.
+  // Bare continuation turns ("كمل", "Continue", "حاول تاني", "Tool loaded.") and tool-result
+  // follow-ups lose the active task with zero history, causing Office Copilot to complain that
+  // the open document is blank or that code output was pasted with no instructions.
   const strippedLiveBody = effectiveLive.replace(/^###\s+USER MESSAGE\s*/i, "").trim();
   const isBareContinuation = strippedLiveBody.length > 0 && strippedLiveBody.length <= 40;
+  const isToolResultLive =
+    effectiveLive.includes("<tool_result") || effectiveLive.includes("### TOOL RESULT");
+  const latestUserHistoryEntry = isToolResultLive
+    ? [...opts.history].reverse().find((entry) => entry.startsWith("### USER MESSAGE"))
+    : undefined;
   const compactHistory = opts.minimalRetry
-    ? isBareContinuation
-      ? opts.history.slice(-2)
-      : []
+    ? isToolResultLive
+      ? [
+          ...(latestUserHistoryEntry && !opts.history.slice(-2).includes(latestUserHistoryEntry)
+            ? [latestUserHistoryEntry]
+            : []),
+          ...opts.history.slice(-2),
+        ]
+      : isBareContinuation
+        ? opts.history.slice(-2)
+        : []
     : opts.history.slice(-6);
   const contextText = [
     opts.workspaceNote ?? "",
@@ -2122,6 +2282,8 @@ export async function startCopilotApiBridge(
     images?: ReadonlyArray<CopilotTurnImage>;
     /** The request ends with a plain user message rather than a tool result. */
     freshUserTurn?: boolean;
+    /** Latest sanitized non-tool-result user message (keeps refusal/canvas checks grounded on deltas). */
+    latestUserRequestText?: string | undefined;
     /** The local agent that runs the tools, named in the clarification retry. */
     harnessName?: string;
     /**
@@ -2154,26 +2316,39 @@ export async function startCopilotApiBridge(
       if (deadline.aborted) throw new CopilotTurnDeadlineError(turnBudgetMs);
     };
     const requireAstra63 = params.model.xavierModelId === "Gpt63";
-    const siblingModel =
+    const strictGpt63 = process.env.COPILOT_WEB_STRICT_GPT63 === "1";
+    const baseSiblingModel =
       !isM365Backend && !requireAstra63
         ? resolveSiblingOfficeModel(params.model, options.profileDir)
         : undefined;
-    const siblingBackend: CopilotWebBackend | undefined = siblingModel
-      ? (siblingModel.backend ?? "powerpoint")
-      : undefined;
-    const canFailoverToSibling = Boolean(
-      siblingModel &&
-      siblingBackend &&
-      siblingBackend !== primaryBackend &&
-      engine.hasBackend?.(siblingBackend),
-    );
+    const gpt63SolSiblingModel =
+      requireAstra63 && !strictGpt63
+        ? WORD_COPILOT_MODELS.find((m) => m.id === "word-gpt-6.2-sol")
+        : undefined;
+    let lastServerModelUsed: string | undefined;
+    const resolveEffectiveSibling = (): CopilotWebModelSpec | undefined => {
+      if (baseSiblingModel) return baseSiblingModel;
+      // Only fail over GPT-6.3 Astra to Word GPT-6.2 Sol when Microsoft itself already resolved
+      // Gpt63 to Gpt62Sol (or before a response arrived in non-strict mode); never substitute if
+      // Microsoft actually served native Gpt63.
+      if (
+        gpt63SolSiblingModel &&
+        (!lastServerModelUsed || !isPowerPointAstra63Request(lastServerModelUsed))
+      ) {
+        return gpt63SolSiblingModel;
+      }
+      return undefined;
+    };
     const userMessageIdx = params.prompt.lastIndexOf("### USER MESSAGE");
-    const requestText = userMessageIdx >= 0 ? params.prompt.slice(userMessageIdx) : undefined;
+    const requestText =
+      params.latestUserRequestText ??
+      (userMessageIdx >= 0 ? params.prompt.slice(userMessageIdx) : undefined);
     let currentModel = params.model;
     let currentLane = params.lane;
     let siblingLease: LaneLease | undefined;
     let usedSiblingBackend = false;
     let siblingAttempts = 0;
+    let activeSiblingBackend: CopilotWebBackend | undefined;
     let promptText = params.prompt;
     let newConversation = params.newConversation;
     let currentAllowEditing = params.allowEditing;
@@ -2187,8 +2362,30 @@ export async function startCopilotApiBridge(
     const harnessName = params.harnessName ?? "agent";
     let pendingImages: ReadonlyArray<CopilotTurnImage> = params.images ?? [];
 
+    const hasSiblingAvailable = (): boolean => {
+      if (usedSiblingBackend) return false;
+      const candidate = resolveEffectiveSibling();
+      const candBackend = candidate ? (candidate.backend ?? "powerpoint") : undefined;
+      return Boolean(
+        candidate &&
+        candBackend &&
+        candBackend !== primaryBackend &&
+        engine.hasBackend?.(candBackend),
+      );
+    };
+
     const switchToSiblingBackend = async (reason: string): Promise<boolean> => {
-      if (!canFailoverToSibling || usedSiblingBackend || !siblingModel || !siblingBackend) {
+      if (usedSiblingBackend) return false;
+      const candidate = resolveEffectiveSibling();
+      const candBackend: CopilotWebBackend | undefined = candidate
+        ? (candidate.backend ?? "powerpoint")
+        : undefined;
+      if (
+        !candidate ||
+        !candBackend ||
+        candBackend === primaryBackend ||
+        !engine.hasBackend?.(candBackend)
+      ) {
         return false;
       }
       await engine.recoverPage(primaryBackend, params.lane).catch(() => {});
@@ -2198,7 +2395,7 @@ export async function startCopilotApiBridge(
       const acquireSignal = AbortSignal.any([params.signal, AbortSignal.timeout(30_000)]);
       try {
         siblingLease = await laneManager.acquire(
-          siblingBackend,
+          candBackend,
           `${params.laneKey ?? `fallback:${NodeCrypto.randomUUID()}`}:failover`,
           acquireSignal,
         );
@@ -2206,13 +2403,14 @@ export async function startCopilotApiBridge(
         if (clientSignal.aborted) throw new CopilotTurnCancelledError();
         if (deadline.aborted) throw new CopilotTurnDeadlineError(turnBudgetMs);
         log(
-          `[copilot-bridge] sibling failover lease (${primaryBackend} -> ${siblingBackend}) skipped: ${err instanceof Error ? err.message : String(err)}`,
+          `[copilot-bridge] sibling failover lease (${primaryBackend} -> ${candBackend}) skipped: ${err instanceof Error ? err.message : String(err)}`,
         );
         return false;
       }
       usedSiblingBackend = true;
       siblingAttempts = 1;
-      currentModel = siblingModel;
+      activeSiblingBackend = candBackend;
+      currentModel = candidate;
       currentLane = siblingLease.lane;
       newConversation = true;
       pendingImages = params.images ?? [];
@@ -2220,7 +2418,7 @@ export async function startCopilotApiBridge(
       transientRetries = 0;
       thoughtAcc = "";
       log(
-        `[copilot-bridge] cross-backend same-model failover (${primaryBackend} -> ${siblingBackend}) on ${params.model.id} (effort=${params.effort ?? "default"}, reason=${reason})`,
+        `[copilot-bridge] cross-backend same-model failover (${primaryBackend} -> ${candBackend}) on ${params.model.id} (effort=${params.effort ?? "default"}, reason=${reason})`,
       );
       return true;
     };
@@ -2231,7 +2429,7 @@ export async function startCopilotApiBridge(
         const activeBackend: CopilotWebBackend = currentModel.backend ?? "powerpoint";
         const activeIsWord = activeBackend === "word";
         const canAttachImages = currentModel.supportsVision !== false;
-        const hasFallbackRemaining = canFailoverToSibling && !usedSiblingBackend;
+        const hasFallbackRemaining = hasSiblingAvailable();
         let accumulated = "";
         let rawText = "";
         const imageNames = pendingImages.map((img, idx) => {
@@ -2263,11 +2461,11 @@ export async function startCopilotApiBridge(
             onThought: (t) => {
               if (!t || t === thoughtAcc) return;
               thoughtAcc = t;
-              if (!requireAstra63) params.onThought?.(t);
+              if (!(requireAstra63 && strictGpt63)) params.onThought?.(t);
             },
             onDelta: (delta) => {
               accumulated += delta;
-              if (!params.onDelta || requireAstra63) return;
+              if (!params.onDelta || (requireAstra63 && strictGpt63)) return;
               const prose =
                 params.tools.length > 0 ? extractCopilotStreamableProse(accumulated) : accumulated;
               const retriesLeft =
@@ -2297,12 +2495,17 @@ export async function startCopilotApiBridge(
             },
           });
           checkAbort();
-          if (requireAstra63 && !isPowerPointAstra63Request(res.modelUsed)) {
+          lastServerModelUsed = res.modelUsed;
+          if (
+            requireAstra63 &&
+            !usedSiblingBackend &&
+            !isAcceptableGpt63ServerModel(res.modelUsed, strictGpt63)
+          ) {
             throw new CopilotModelMismatchError(res.modelUsed);
           }
           rawText = isM365Backend
             ? res.text
-            : stripPowerPointBoilerplate(res.text, promptText, activeIsWord);
+            : stripPowerPointBoilerplate(res.text, requestText ?? promptText, activeIsWord);
           if (res.thought && !thoughtAcc) thoughtAcc = res.thought;
         } catch (err) {
           checkAbort();
@@ -2316,10 +2519,12 @@ export async function startCopilotApiBridge(
           if (err instanceof CopilotModelUnavailableError || err instanceof CopilotRefusedError) {
             // If an Office backend returned an explicit upstream error before any prose streamed,
             // try the exact same model on the sibling Office backend before surfacing 502.
+            // Never mask a genuine CopilotModelMismatchError behind a sibling failover.
             if (
               err instanceof CopilotRefusedError &&
+              !(err instanceof CopilotModelMismatchError) &&
               !streamedProse &&
-              hasFallbackRemaining &&
+              hasSiblingAvailable() &&
               Date.now() - turnStartedAt < turnBudgetMs - 30_000 &&
               (await switchToSiblingBackend("upstream_refused_error"))
             ) {
@@ -2526,7 +2731,7 @@ export async function startCopilotApiBridge(
           !isM365 &&
           !needsRepair &&
           !streamedProse &&
-          hasFallbackRemaining &&
+          hasSiblingAvailable() &&
           withinRecoveryBudget &&
           (missingImageFailure ||
             (refused &&
@@ -2569,7 +2774,7 @@ export async function startCopilotApiBridge(
           siblingAttempts += 1;
           const preview = parsed.visibleText.replace(/\s+/g, " ").trim().slice(0, 140);
           log(
-            `[copilot-bridge] sibling minimal refusal escalation (${siblingBackend}) on ${currentModel.id}; sending retry ${siblingAttempts}/2${preview ? ` (preview: ${JSON.stringify(preview)})` : ""}`,
+            `[copilot-bridge] sibling minimal refusal escalation (${activeSiblingBackend ?? activeBackend}) on ${currentModel.id}; sending retry ${siblingAttempts}/2${preview ? ` (preview: ${JSON.stringify(preview)})` : ""}`,
           );
           promptText = params.buildCompactRecoveryPrompt!(true);
           newConversation = true;
@@ -2766,10 +2971,15 @@ export async function startCopilotApiBridge(
     let lease: LaneLease | undefined;
     try {
       lease = await acquireLease(ac.signal);
-      // Continue with a delta only while this thread's lane still holds its conversation.
+      // Continue with a delta only while this thread's lane still holds its conversation
+      // (and refresh Word periodically before its server-side sliding window drops the opening prompt).
       const prev = lease.continued ? store.get(sessionHeader) : undefined;
+      const wordContextRefresh =
+        backendKey === "word" && (prev?.deltaTurns ?? 0) >= WORD_MAX_CONSECUTIVE_DELTAS;
       const deltaStart =
-        prev && prev.model === targetModel.id ? alignedDeltaStart(input, prev.keys) : undefined;
+        !wordContextRefresh && prev && prev.model === targetModel.id
+          ? alignedDeltaStart(input, prev.keys)
+          : undefined;
 
       const built = buildResponsesPrompt({
         items: input,
@@ -2784,6 +2994,7 @@ export async function startCopilotApiBridge(
           deltaStart !== undefined ? input.slice(deltaStart) : currentTurnItems(input),
         ),
         freshUserTurn: endsWithFreshUserMessage(input),
+        latestUserRequestText: extractLatestResponsesUserText(input),
         harnessName: "Codex",
       };
       saveTurnDebug(options.profileDir, backendKey, {
@@ -2916,6 +3127,7 @@ export async function startCopilotApiBridge(
         store.set(sessionHeader, {
           keys: [...inputKeys, ...outputKeys],
           model: targetModel.id,
+          deltaTurns: deltaStart !== undefined ? (prev?.deltaTurns ?? 0) + 1 : 0,
           updatedAt: new Date().toISOString(),
         });
       }
@@ -2997,6 +3209,7 @@ export async function startCopilotApiBridge(
     const turnContext = {
       images: collectTurnImages(trailingNonAssistant(messages)),
       freshUserTurn: endsWithFreshUserMessage(messages),
+      latestUserRequestText: extractLatestUserMessageText(messages),
       harnessName: "Claude Code",
     };
     const buildRecoveryPrompt = () =>
@@ -3021,6 +3234,7 @@ export async function startCopilotApiBridge(
               ...(minimal ? { minimalRetry: true } : {}),
             })
         : undefined;
+    let lastBuiltDeltaTurns = 0;
     const persistSession = (toolIds: ReadonlyArray<string>, unrecoveredRefusal: boolean): void => {
       if (!sessionKey) return;
       if (unrecoveredRefusal) {
@@ -3032,6 +3246,7 @@ export async function startCopilotApiBridge(
         keys: [...inputKeys, `a:${toolIds.join(",")}`],
         model: targetModel.id,
         toolNames: tools.map((t) => t.callName),
+        deltaTurns: lastBuiltDeltaTurns,
         updatedAt: new Date().toISOString(),
       });
     };
@@ -3045,10 +3260,13 @@ export async function startCopilotApiBridge(
 
     const buildForLease = (lease: LaneLease) => {
       const prev = sessionKey && lease.continued ? store.get(sessionKey) : undefined;
+      const wordContextRefresh =
+        backendKey === "word" && (prev?.deltaTurns ?? 0) >= WORD_MAX_CONSECUTIVE_DELTAS;
       const deltaStart =
-        prev && prev.model === targetModel.id
+        !wordContextRefresh && prev && prev.model === targetModel.id
           ? alignedMessagesDeltaStart(messages, prev.keys)
           : undefined;
+      lastBuiltDeltaTurns = deltaStart !== undefined ? (prev?.deltaTurns ?? 0) + 1 : 0;
       const prevToolNames = prev?.toolNames ? new Set(prev.toolNames) : undefined;
       const addedTools =
         deltaStart !== undefined && prevToolNames
@@ -3336,6 +3554,7 @@ export async function startCopilotApiBridge(
     const turnContext = {
       images: collectTurnImages(trailingNonAssistant(nonSystem)),
       freshUserTurn: endsWithFreshUserMessage(nonSystem),
+      latestUserRequestText: extractLatestUserMessageText(nonSystem),
       harnessName: "AI agent",
     };
     const buildRecoveryPrompt = () =>

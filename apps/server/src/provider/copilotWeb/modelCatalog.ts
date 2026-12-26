@@ -86,6 +86,20 @@ export function isPowerPointAstra63Request(requested: string): boolean {
   ].some((name) => normalizeKey(name) === key);
 }
 
+/**
+ * Validates server-reported model identity for PowerPoint `Gpt63`: accepts `Gpt63` or Microsoft's
+ * own `Gpt62Sol` resolution unless `strict` (`COPILOT_WEB_STRICT_GPT63=1`), rejecting other families.
+ */
+export function isAcceptableGpt63ServerModel(
+  reported: string | undefined,
+  strict = false,
+): boolean {
+  if (!reported || !reported.trim()) return false;
+  if (isPowerPointAstra63Request(reported)) return true;
+  if (strict) return false;
+  return normalizeKey(reported) === "gpt62sol" || normalizeKey(reported) === "gpt-6.2-sol";
+}
+
 export const COPILOT_WEB_MODELS: ReadonlyArray<CopilotWebModelSpec> = [
   {
     id: "claude-opus-5.5",
