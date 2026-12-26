@@ -39,7 +39,7 @@ const DEFAULT_USER_AGENT =
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
 const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
-const WS_KEEPALIVE_MS = 15_000;
+const WS_KEEPALIVE_MS = 10_000;
 const TURN_TIMEOUT_MS = 120_000;
 const SEED_DEADLINE_MS = 125_000;
 const MAX_HISTORY_MESSAGES = 20;
@@ -2312,7 +2312,7 @@ export class DirectAugLoopEngine {
         messageId: this.nextMsgId(),
         cv: this.nextCv(),
         fileUrl: seed.fileUrl,
-        createBlobStorageContainer: false,
+        createBlobStorageContainer: true,
         documentOpenType: 1,
         H_: {
           T_: "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage",

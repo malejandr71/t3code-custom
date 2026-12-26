@@ -426,6 +426,15 @@ export class CopilotWebBrowserEngine {
     return this.directEngine?.maxLanes() ?? this.maxPptTabs;
   }
 
+  /** Whether this engine has credentials/runtime available for a sibling backend failover. */
+  hasBackend(backend: CopilotWebBackend): boolean {
+    if (backend === "word") return Boolean(this.directWordEngine?.hasCredentials());
+    if (backend === "m365-chat") {
+      return Boolean(this.directM365Engine || NodeFS.existsSync(this.storageStatePath));
+    }
+    return Boolean(this.directEngine?.hasValidSeed() || NodeFS.existsSync(this.storageStatePath));
+  }
+
   /**
    * Identifies the conversation currently held by a lane's tab. It changes whenever that
    * conversation is lost (tab closed or reloaded, browser restarted), so the bridge knows an

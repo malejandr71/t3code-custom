@@ -36,7 +36,7 @@ const DEFAULT_USER_AGENT =
 
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
-const WS_KEEPALIVE_MS = 15_000;
+const WS_KEEPALIVE_MS = 10_000;
 const TURN_TIMEOUT_MS = 150_000;
 const MAX_WORD_TURN_IMAGES = 4;
 
@@ -1298,7 +1298,12 @@ export class DirectWordAugLoopEngine {
           !turn.signal?.aborted &&
           (err instanceof CopilotTransientError || isTransientNetworkError(err))
         ) {
-          this.closeSharedSocket();
+          // Never tear down a healthy shared WebSocket while sibling lanes have active turns in flight
+          // (e.g. when only this lane hit a stall timeout); only close when the socket is dead or idle.
+          const socketHealthy = this.shared.wsReady && this.shared.ws?.readyState === 1;
+          if (!socketHealthy || this.shared.pendingRequests.size === 0) {
+            this.closeSharedSocket();
+          }
           rt.conversationId = undefined;
           rt.clientConversationId = undefined;
           rt.epoch = this.epochCounter += 1;

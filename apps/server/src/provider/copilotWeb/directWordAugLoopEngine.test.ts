@@ -464,4 +464,93 @@ describe("DirectWordAugLoopEngine", () => {
       NodeFS.rmSync(profileDir, { recursive: true, force: true });
     }
   });
+
+  it("does not close the shared WebSocket or abort a healthy sibling lane when another lane times out", async () => {
+    const profileDir = makeTempProfile();
+    let resolveStallSent!: () => void;
+    const stallSent = new Promise<void>((r) => {
+      resolveStallSent = r;
+    });
+    let fastRequestId: string | undefined;
+    let fastSocket: MockWordSocket | undefined;
+    let stallAttempts = 0;
+
+    const mock = makeStandardMockSocket((body, s) => {
+      if (body.content.query === "STALL_LANE") {
+        stallAttempts += 1;
+        if (stallAttempts === 1) {
+          resolveStallSent();
+        } else if (fastRequestId && fastSocket) {
+          // Once Lane 0 retries after its stall timeout, complete Lane 1 on the SAME open socket.
+          fastSocket.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: fastRequestId,
+                      conversationId: "srv-conv-fast",
+                      content: { messageType: "Chat", status: "completed", text: "FAST_OK" },
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return;
+      }
+      if (body.content.query === "FAST_LANE") {
+        fastRequestId = body.requestId;
+        fastSocket = s;
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-fast",
+                    content: { messageType: "Progress", text: "working..." },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      maxLanes: 2,
+      turnTimeoutMs: 80,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      const pStall = engine
+        .sendTurn({ lane: 0, prompt: "STALL_LANE", model: opus, newConversation: true })
+        .catch((err: unknown) => err);
+      await stallSent;
+      const pFast = engine
+        .sendTurn({ lane: 1, prompt: "FAST_LANE", model: opus, newConversation: true })
+        .then((r) => r.text);
+      const [stallResult, fastText] = await Promise.all([pStall, pFast]);
+      expect(stallResult).toBeInstanceOf(Error);
+      expect(fastText).toBe("FAST_OK");
+      expect(mock.sockets.length).toBe(1);
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
 });
