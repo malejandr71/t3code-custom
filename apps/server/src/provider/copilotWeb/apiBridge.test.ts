@@ -14,6 +14,8 @@ import {
   extractCopilotStreamableProse,
   isCopilotToolAvoidance,
   isMissingImageClaim,
+  isOfficeNativeWidgetLeak,
+  isPureOfficeNativeWidgetLeak,
   LaneManager,
   parseCopilotTurnOutput,
   sanitizePromptMessageText,
@@ -3364,6 +3366,290 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
       } finally {
         await started.close();
         NodeFS.rmSync(dlDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "detects and recovers from PowerPoint native awaiting_input/questionData JSON widget leaks, mid-loop amnesia, and multi-step Codex refresh drift",
+    async () => {
+      // 1) Unit checks on BOTH real production captures (Codex GPT-6.3 Astra + Claude Opus 5.5)
+      const arabicDesignStyleWidget = JSON.stringify({
+        status: "awaiting_input",
+        questionData: {
+          questions: [
+            {
+              id: "q6935404a-4f34-46d6-a58c-a76af8ea94cc",
+              questionText: "أنهي شكل يناسب عرض تقدّم تطوير براعم؟",
+              header: "Design Style",
+              type: "design-style",
+              multiSelect: false,
+              options: [
+                {
+                  label: "كحلي هادي وأرقام بارزة",
+                  description: "خلفية كحلي، أرقام نعناعي فاتح، وعناوين بيضا واضحة.",
+                  value: "ai-style-1",
+                  tag: "ai",
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const englishRedisDeckWidget = JSON.stringify({
+        status: "awaiting_input",
+        questionData: {
+          questions: [
+            {
+              id: "q3cc6f5e8-4461-4ec5-82b9-b9bfcb1fb6b1",
+              questionText:
+                "You've sent the same Redis practice and lab output again, still without a request. What would you like the presentation to be?",
+              options: [{ label: "Engineering update", recommended: true }],
+            },
+          ],
+        },
+      });
+
+      NodeAssert.equal(isPureOfficeNativeWidgetLeak(arabicDesignStyleWidget), true);
+      NodeAssert.equal(isPureOfficeNativeWidgetLeak(englishRedisDeckWidget), true);
+      NodeAssert.equal(
+        isOfficeNativeWidgetLeak(arabicDesignStyleWidget, "راجع الفيديو وكمّل الشخصيات"),
+        true,
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(arabicDesignStyleWidget, false, "راجع الفيديو وكمّل الشخصيات"),
+        true,
+      );
+      NodeAssert.equal(
+        isCopilotToolAvoidance(englishRedisDeckWidget, false, "دمج تمارين ريديس"),
+        true,
+      );
+      // False-positive guard: explicit technical questions about `questionData` / `awaiting_input` pass.
+      NodeAssert.equal(
+        isOfficeNativeWidgetLeak(
+          `PowerPoint emitted ${arabicDesignStyleWidget}`,
+          "Why did PowerPoint return questionData with awaiting_input?",
+        ),
+        false,
+      );
+      // Mid-loop amnesia greetings are flagged on tool-result turns (!freshUserTurn), never on fresh user turns.
+      NodeAssert.equal(isCopilotToolAvoidance("أقدر أساعدك في إيه؟", false, "راجع الفيديو"), true);
+      NodeAssert.equal(isCopilotToolAvoidance("How can I help you?", false, "fix tests"), true);
+      NodeAssert.equal(isCopilotToolAvoidance("أقدر أساعدك في إيه؟", true, "ايه"), false);
+
+      // 2) Full HTTP test on /v1/responses:
+      //    - Recovers automatically when PowerPoint emits awaiting_input widget on a multi-step Codex tool loop
+      //    - Preserves opening user goal + prior assistant updates + tool calls on recovery & periodic refresh
+      //    - Scrubs any previously leaked awaiting_input JSON from client history on replay
+      const wfDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-widget-leak-"));
+      NodeFS.writeFileSync(
+        NodePath.join(wfDir, "session_state.json"),
+        JSON.stringify({
+          logged_in: true,
+          email: null,
+          deckUrl: "https://powerpoint.cloud.microsoft/",
+          discoveredModels: [{ id: "Gpt63", group: "GPT", label: "GPT-6.3 Astra" }],
+        }),
+      );
+      const wfTurns: CopilotSendTurnOptions[] = [];
+      let callCount = 0;
+      const wfEngine: CopilotTurnEngine = {
+        maxLanes: () => 2,
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        sendTurn: async (opts) => {
+          wfTurns.push(opts);
+          callCount += 1;
+          if (callCount === 1) {
+            return {
+              text: arabicDesignStyleWidget,
+              deckUrl: "https://powerpoint.cloud.microsoft/",
+              modelUsed: "Gpt62Sol",
+            };
+          }
+          return {
+            text: 'هكمل فحص حركات زين.\n```action\n{"name":"exec_command","arguments":{"cmd":"echo OK"}}\n```',
+            deckUrl: "https://powerpoint.cloud.microsoft/",
+            modelUsed: opts.model.backend === "word" ? "Gpt5Slot12" : "Gpt62Sol",
+          };
+        },
+        recoverPage: async () => {},
+        close: async () => {},
+      };
+      const started = await startCopilotApiBridge(
+        { port: 0, profileDir: wfDir, token: "t", log: () => {} },
+        () => wfEngine,
+      );
+      try {
+        const wfUrl = `http://127.0.0.1:${started.port}`;
+        const execTool = {
+          type: "function",
+          name: "exec_command",
+          description: "Run shell command",
+          parameters: {
+            type: "object",
+            properties: { cmd: { type: "string" } },
+            required: ["cmd"],
+          },
+        };
+        const multiStepInput = [
+          {
+            type: "message",
+            role: "user",
+            content: "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>",
+          },
+          {
+            type: "message",
+            role: "user",
+            content: "راجع الفيديو وكمّل كل الشخصيات والوحوش وحركات زين في براعم",
+          },
+          {
+            type: "message",
+            role: "assistant",
+            content: "ركّبت الـ٤٥ كارت وبجهّز تسجيل حركات زين.",
+          },
+          {
+            type: "function_call",
+            call_id: "call_step19",
+            name: "exec_command",
+            arguments: '{"cmd":"sed -n 1,50p tools/moves_film.py"}',
+          },
+          {
+            type: "function_call_output",
+            call_id: "call_step19",
+            output: "Process exited with code 0\nOutput:\n# moves_film.py ready\n",
+          },
+        ];
+
+        const r1 = await fetch(`${wfUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer t",
+            "content-type": "application/json",
+            "session-id": "codex-widget-recovery",
+          },
+          body: JSON.stringify({
+            model: "copilot-gpt-6.3-astra",
+            stream: false,
+            reasoning: { effort: "xhigh" },
+            tools: [execTool],
+            input: multiStepInput,
+          }),
+        });
+        NodeAssert.equal(r1.status, 200);
+        const j1 = (await r1.json()) as { output: Array<{ type: string; name?: string }> };
+        NodeAssert.equal(
+          j1.output.some((it) => it.type === "function_call" && it.name === "exec_command"),
+          true,
+          "must recover from PowerPoint awaiting_input widget and emit the next Codex tool call",
+        );
+        NodeAssert.equal(wfTurns.length, 2, "must trigger recovery turn after widget leak");
+        // Initial full prompt MUST preserve prior assistant progress + tool call + user goal (never drop them into replay=false)
+        NodeAssert.ok(wfTurns[0]!.prompt.includes("ركّبت الـ٤٥ كارت"));
+        NodeAssert.ok(wfTurns[0]!.prompt.includes("tools/moves_film.py"));
+        NodeAssert.ok(wfTurns[0]!.prompt.includes("راجع الفيديو وكمّل كل الشخصيات"));
+        NodeAssert.match(wfTurns[0]!.prompt, /الطلب الجاري:/);
+        // Recovery prompt MUST stay Arabic and retain user goal + prior assistant step + latest tool result
+        NodeAssert.ok(wfTurns[1]!.prompt.includes("راجع الفيديو وكمّل كل الشخصيات"));
+        NodeAssert.ok(wfTurns[1]!.prompt.includes("ركّبت الـ٤٥ كارت"));
+        NodeAssert.ok(wfTurns[1]!.prompt.includes("# moves_film.py ready"));
+
+        // 3) Replaying a poisoned thread containing an old awaiting_input assistant reply must scrub it.
+        wfTurns.length = 0;
+        const r2 = await fetch(`${wfUrl}/v1/responses`, {
+          method: "POST",
+          headers: {
+            authorization: "Bearer t",
+            "content-type": "application/json",
+            "session-id": "codex-poisoned-replay",
+          },
+          body: JSON.stringify({
+            model: "copilot-gpt-6.3-astra",
+            stream: false,
+            reasoning: { effort: "xhigh" },
+            tools: [execTool],
+            input: [
+              ...multiStepInput,
+              { type: "message", role: "assistant", content: arabicDesignStyleWidget },
+              { type: "message", role: "user", content: "كمل" },
+            ],
+          }),
+        });
+        NodeAssert.equal(r2.status, 200);
+        NodeAssert.equal(
+          wfTurns[0]!.prompt.includes("awaiting_input"),
+          false,
+          "scrubbed leaked awaiting_input JSON must never be replayed into fresh turns",
+        );
+        NodeAssert.equal(
+          wfTurns[0]!.prompt.includes("questionData"),
+          false,
+          "scrubbed leaked questionData JSON must never be replayed into fresh turns",
+        );
+
+        // 4) Periodic PowerPoint full-context refresh after 12 consecutive deltas.
+        wfTurns.length = 0;
+        const rolling: Array<Record<string, unknown>> = [
+          {
+            type: "message",
+            role: "user",
+            content: "افحص ملفات المشروع بالتدريج",
+          },
+        ];
+        for (let step = 0; step <= 13; step += 1) {
+          const resp = await fetch(`${wfUrl}/v1/responses`, {
+            method: "POST",
+            headers: {
+              authorization: "Bearer t",
+              "content-type": "application/json",
+              "session-id": "codex-ppt-refresh",
+            },
+            body: JSON.stringify({
+              model: "copilot-gpt-6.3-astra",
+              stream: false,
+              tools: [execTool],
+              input: rolling,
+            }),
+          });
+          NodeAssert.equal(resp.status, 200);
+          const body = (await resp.json()) as {
+            output: Array<{
+              type: string;
+              call_id?: string;
+              name?: string;
+              arguments?: string;
+              content?: unknown;
+            }>;
+          };
+          for (const outItem of body.output) {
+            if (outItem.type === "message") {
+              rolling.push({ type: "message", role: "assistant", content: outItem.content });
+            } else if (outItem.type === "function_call") {
+              rolling.push({
+                type: "function_call",
+                call_id: outItem.call_id,
+                name: outItem.name,
+                arguments: outItem.arguments,
+              });
+              rolling.push({
+                type: "function_call_output",
+                call_id: outItem.call_id,
+                output: `step-${step}-ok`,
+              });
+            }
+          }
+        }
+        // Turn 0 is newConversation=true, turns 1..12 are deltas (newConversation=false),
+        // and turn 13 (after 12 consecutive deltas) must refresh with newConversation=true.
+        NodeAssert.equal(wfTurns[0]!.newConversation, true);
+        NodeAssert.equal(wfTurns[12]!.newConversation, false);
+        NodeAssert.equal(wfTurns[13]!.newConversation, true);
+        NodeAssert.ok(
+          wfTurns[13]!.prompt.includes("افحص ملفات المشروع بالتدريج"),
+          "refreshed PowerPoint prompt must preserve the active user goal",
+        );
+      } finally {
+        await started.close();
+        NodeFS.rmSync(wfDir, { recursive: true, force: true });
       }
     },
   );

@@ -211,12 +211,9 @@ const MAX_PROMPT_CHARS = 180_000;
 const MAX_M365_PROMPT_CHARS = 70_000;
 const MAX_TOOL_OUTPUT_CHARS = 50_000;
 const MAX_REPLAY_CHARS = 2_000;
-/**
- * Word OfficeAgent keeps conversation history server-side and can gradually evict the opening
- * Claude/Codex system prompt after ~12-15 consecutive delta tool rounds, causing mid-task
- * blank-document stops. Refreshing into a full-context turn every 10 deltas prevents drift.
- */
+/** Periodic full-context refresh caps to prevent server-side Office prompt drift across long delta chains. */
 const WORD_MAX_CONSECUTIVE_DELTAS = 10;
+const POWERPOINT_MAX_CONSECUTIVE_DELTAS = 12;
 
 function isObject(v: unknown): v is JsonObject {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -390,13 +387,41 @@ function fitPrompt(opts: {
   budget -= system.length;
   const kept: string[] = [];
   let used = 0;
+  const liveHasUserMsg = live.includes("### USER MESSAGE") || live.includes("<user_message>");
+  let pinnedUserIdx = -1;
+  if (!liveHasUserMsg) {
+    for (let i = opts.history.length - 1; i >= 0; i -= 1) {
+      const entry = opts.history[i]!;
+      if (
+        (entry.startsWith("### USER MESSAGE\n") || entry.startsWith("<user_message>\n")) &&
+        !isCodexWrapperUserMessage(
+          entry.replace(/^### USER MESSAGE\n|^<user_message>\n|<\/user_message>$/g, "").trim(),
+        )
+      ) {
+        pinnedUserIdx = i;
+        break;
+      }
+    }
+  }
   for (let i = opts.history.length - 1; i >= 0; i -= 1) {
     const entry = opts.history[i]!;
     if (used + entry.length + 2 > budget) break;
     kept.unshift(entry);
     used += entry.length + 2;
   }
-  const omitted = opts.history.length - kept.length;
+  if (pinnedUserIdx >= 0 && pinnedUserIdx < opts.history.length - kept.length) {
+    const pinnedCap = Math.max(1_000, Math.floor(budget * 0.25));
+    const pinnedEntry = truncateMiddle(opts.history[pinnedUserIdx]!, pinnedCap);
+    while (kept.length > 0 && used + pinnedEntry.length + 2 > budget) {
+      const dropped = kept.shift()!;
+      used -= dropped.length + 2;
+    }
+    if (pinnedEntry.length + 2 <= budget) {
+      kept.unshift(pinnedEntry);
+      used += pinnedEntry.length + 2;
+    }
+  }
+  const omitted = Math.max(0, opts.history.length - kept.length);
   const history =
     opts.history.length > 0
       ? wrap(
@@ -797,12 +822,55 @@ export function isMissingImageClaim(text: string): boolean {
   );
 }
 
+const OFFICE_WIDGET_JSON_RE =
+  /(?:"status"\s*:\s*"awaiting_input"[\s\S]{0,600}"(?:questionData|questions)"\s*:|"questionData"\s*:\s*\{\s*"questions"\s*:\s*\[[\s\S]{0,600}"questionText"\s*:|"type"\s*:\s*"design-style"[\s\S]{0,600}"(?:options|ai-style-)")/i;
+
+const MID_LOOP_AMNESIA_GREETING_RE =
+  /^(?:(?:أهلاً|اهلا|مرحباً|مرحبا|أهلين|أكيد|حاضر|تمام|أيوة|ايوه)[!،,.؟?\s]*)?(?:(?:إزاي|ازاي|كيف|بإيه|بايه)\s*(?:أقدر|اقدر|يمكنني)\s*(?:أساعدك|اساعدك|مساعدتك)|(?:أقدر|اقدر)\s*(?:أساعدك|اساعدك)\s*(?:في\s*إيه|في\s*ايه|بإيه|بايه|إزاي|ازاي)|(?:عايز(?:ني)?|تحب)\s*(?:أساعدك|اساعدك|أعمل(?:ك)?|اعمل(?:ك)?)\s*(?:في\s*إيه|في\s*ايه|إيه|ايه)|(?:how|what)\s+can\s+i\s+(?:help|assist)(?:\s+you)?(?:\s+with)?(?:\s+today)?|what\s+would\s+you\s+like\s+(?:me\s+to\s+(?:do|help\s+with)|help\s+with))[!،,.؟?\s]*$/i;
+
+/**
+ * Detects a bare Microsoft PowerPoint/Office native interactive UI widget JSON blob (such as
+ * `{"status":"awaiting_input","questionData":{"questions":[...]}}`) so poisoned assistant
+ * turns in existing conversation history are scrubbed before replay.
+ */
+export function isPureOfficeNativeWidgetLeak(text: string): boolean {
+  const trimmed = text
+    .trim()
+    .replace(/^`{3,}(?:json)?[ \t]*\r?\n/i, "")
+    .replace(/\r?\n`{3,}[ \t]*$/, "")
+    .trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  return OFFICE_WIDGET_JSON_RE.test(trimmed);
+}
+
+/**
+ * Detects Microsoft PowerPoint/Word native interactive UI JSON widgets leaking into an agent
+ * or chat reply (e.g. `{"status":"awaiting_input","questionData":...}` Design Style pickers).
+ * Skips when the user explicitly asked about `questionData`, `awaiting_input`, or `design-style`.
+ */
+export function isOfficeNativeWidgetLeak(text: string, requestText?: string): boolean {
+  if (!text) return false;
+  if (requestText && /\b(?:questionData|awaiting_input|design-style)\b/i.test(requestText)) {
+    return false;
+  }
+  return OFFICE_WIDGET_JSON_RE.test(text);
+}
+
+function isMidLoopAmnesiaReply(text: string, freshUserTurn: boolean): boolean {
+  if (freshUserTurn) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 140) return false;
+  return MID_LOOP_AMNESIA_GREETING_RE.test(trimmed);
+}
+
 export function isCopilotToolAvoidance(
   text: string,
   freshUserTurn: boolean,
   requestText?: string,
   isWord = false,
 ): boolean {
+  if (isOfficeNativeWidgetLeak(text, requestText)) return true;
+  if (isMidLoopAmnesiaReply(text, freshUserTurn)) return true;
   if (isCopilotInabilityRefusal(text)) return true;
   if (text.length <= 1_800 && isUngroundedDeckClaim(text, requestText, isWord)) return true;
   if (!freshUserTurn) return false;
@@ -1042,7 +1110,8 @@ export function sanitizePromptMessageText(text: string, stripAllReminders = fals
         if (
           !trimmed ||
           /^API Error:\s*(?:502|503)\b/i.test(trimmed) ||
-          isCopilotInabilityRefusal(trimmed)
+          isCopilotInabilityRefusal(trimmed) ||
+          isPureOfficeNativeWidgetLeak(trimmed)
         ) {
           return "";
         }
@@ -1331,6 +1400,14 @@ function collectOpenAiChatTools(rawTools: unknown): BridgeTool[] {
   return out;
 }
 
+function isCodexWrapperUserMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/^<environment_context>[\s\S]*<\/environment_context>$/i.test(trimmed)) return true;
+  if (/^#\s*AGENTS\.md instructions for\b/i.test(trimmed)) return true;
+  return false;
+}
+
 /**
  * Extracts the latest non-tool-result user message across an Anthropic/Chat message list so
  * refusal/canvas classifiers and continuation footers stay grounded even on delta tool_result turns.
@@ -1346,37 +1423,127 @@ function extractLatestUserMessageText(messages: ReadonlyArray<unknown>): string 
 }
 
 /**
- * Extracts the latest user message text from a Responses API `input` array.
+ * Extracts the latest substantive (>20 chars) non-tool-result user task from an Anthropic/Chat
+ * message list so delta tool-result anchors keep reminding Office backends of the real user goal
+ * even after brief continuation turns ("كمل", "continue").
+ */
+function extractActiveUserGoalText(messages: ReadonlyArray<unknown>): string | undefined {
+  let fallback: string | undefined;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!isObject(msg) || str(msg.role) !== "user" || hasToolResultContent(msg.content)) continue;
+    const cleaned = sanitizePromptMessageText(extractTextFromAnyContent(msg.content).trim());
+    if (!cleaned || isCodexWrapperUserMessage(cleaned)) continue;
+    if (!fallback) fallback = cleaned;
+    if (cleaned.length > 20) return cleaned;
+  }
+  return fallback;
+}
+
+/**
+ * Extracts the latest user message text from a Responses API `input` array, preferring real user
+ * turns over injected `<environment_context>` / `# AGENTS.md` wrapper messages.
  */
 function extractLatestResponsesUserText(items: ReadonlyArray<unknown>): string | undefined {
+  let fallback: string | undefined;
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (!isObject(item)) continue;
     const type = str(item.type) || (item.role ? "message" : "");
     if (type !== "message" || str(item.role) !== "user") continue;
     const cleaned = sanitizePromptMessageText(extractTextFromAnyContent(item.content).trim());
-    if (cleaned) return cleaned;
+    if (!cleaned) continue;
+    if (!fallback) fallback = cleaned;
+    if (!isCodexWrapperUserMessage(cleaned)) return cleaned;
   }
-  return undefined;
+  return fallback;
+}
+
+function extractActiveResponsesGoalText(items: ReadonlyArray<unknown>): string | undefined {
+  let fallback: string | undefined;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (!isObject(item)) continue;
+    const type = str(item.type) || (item.role ? "message" : "");
+    if (type !== "message" || str(item.role) !== "user") continue;
+    const cleaned = sanitizePromptMessageText(extractTextFromAnyContent(item.content).trim());
+    if (!cleaned || isCodexWrapperUserMessage(cleaned)) continue;
+    if (!fallback) fallback = cleaned;
+    if (cleaned.length > 20) return cleaned;
+  }
+  return fallback;
 }
 
 /**
- * Anchors delta `<tool_result>` turns on Office backends (especially Word OfficeAgent) so
- * Microsoft's server-side document system prompt never misreads raw command/file outputs as
- * "pasted code with no request" and terminates the autonomous loop early.
+ * Anchors delta and full-replay `<tool_result>` turns on Office backends (Word and PowerPoint) so
+ * Microsoft's server-side document/presentation system prompt never misreads raw command/file
+ * outputs as "pasted code with no request" or emits a native slide-designer `awaiting_input` widget.
  */
 function appendWorkflowContinuationAnchor(
   deltaText: string,
   latestUserText: string | undefined,
+  activeGoalText?: string,
+  includeGoalReminder = false,
 ): string {
   if (!deltaText.includes("<tool_result") && !deltaText.includes("### TOOL RESULT")) {
     return deltaText;
   }
-  const preferArabic = Boolean(latestUserText && hasArabicScript(latestUserText));
+  const goalSource = activeGoalText || latestUserText;
+  const preferArabic = Boolean(
+    (latestUserText && hasArabicScript(latestUserText)) ||
+    (goalSource && hasArabicScript(goalSource)),
+  );
+  const goalSnippet =
+    includeGoalReminder && goalSource && goalSource.length > 12
+      ? goalSource.replace(/\s+/g, " ").trim().slice(0, 220)
+      : "";
   const footer = preferArabic
-    ? "### استكمال المهمة الحالية\nتابع تنفيذ المهمة الجارية مباشرةً بناءً على نتائج الأدوات الواردة أعلاه: لو لسه في خطوات تانية، اكتب بلوك ```action بالخطوة الجاية وقف فوراً؛ ولو المهمة خلصت بالكامل، اكتب الرد النهائي بالمصري الطبيعي."
-    : "### WORKFLOW CONTINUATION\nContinue the active engineering task directly from the observed tool result(s) above: emit the next fenced ```action JSON block(s) if more steps remain, or write the final answer matching the user's language if the task is complete.";
+    ? [
+        "### استكمال المهمة الحالية",
+        ...(goalSnippet ? [`الطلب الجاري: ${goalSnippet}`] : []),
+        "تابع تنفيذ المهمة الجارية مباشرةً بناءً على نتائج الأدوات الواردة أعلاه: لو لسه في خطوات تانية، اكتب بلوك ```action بالخطوة الجاية وقف فوراً؛ ولو المهمة خلصت بالكامل، اكتب الرد النهائي بـ Markdown مباشر بالمصري الطبيعي.",
+      ].join("\n")
+    : [
+        "### WORKFLOW CONTINUATION",
+        ...(goalSnippet ? [`Active request: ${goalSnippet}`] : []),
+        "Continue the active engineering task directly from the observed tool result(s) above: emit the next fenced ```action JSON block(s) if more steps remain, or write a direct Markdown final answer matching the user's language if the task is complete.",
+      ].join("\n");
   return `${deltaText}\n\n${footer}`;
+}
+
+/**
+ * Finds the start index of the current live turn in a Responses API `rest` list. For multi-step
+ * Codex tool loops (`[user, assistant, function_call..., function_call_output...]`), returns the
+ * index immediately after the latest assistant message or tool call so all prior assistant updates
+ * and tool-call arguments stay preserved in `history` instead of being dropped.
+ */
+function findResponsesLiveStart(rest: ReadonlyArray<JsonObject>): number {
+  let lastAssistantOrCall = -1;
+  for (let i = rest.length - 1; i >= 0; i -= 1) {
+    const item = rest[i]!;
+    const type = str(item.type) || (item.role ? "message" : "");
+    if (
+      type === "function_call" ||
+      type === "custom_tool_call" ||
+      (type === "message" && str(item.role) === "assistant")
+    ) {
+      lastAssistantOrCall = i;
+      break;
+    }
+  }
+  if (lastAssistantOrCall >= 0) {
+    return lastAssistantOrCall + 1;
+  }
+  let fallbackUser = -1;
+  for (let i = rest.length - 1; i >= 0; i -= 1) {
+    const item = rest[i]!;
+    if (str(item.type || "message") === "message" && str(item.role) === "user") {
+      if (fallbackUser < 0) fallbackUser = i;
+      const text = extractTextFromAnyContent(item.content).trim();
+      if (!isCodexWrapperUserMessage(text)) return i;
+    }
+  }
+  return fallbackUser < 0 ? rest.length : fallbackUser;
 }
 
 function renderResponsesItem(
@@ -1400,8 +1567,8 @@ function renderResponsesItem(
       }
       if (role === "assistant") {
         if (!replay) return undefined;
-        // Never replay an earlier leaked product-scope refusal back into a new chat.
-        if (isCopilotInabilityRefusal(text)) return undefined;
+        // Never replay an earlier leaked product-scope refusal or native Office UI widget.
+        if (isCopilotInabilityRefusal(text) || isPureOfficeNativeWidgetLeak(text)) return undefined;
         return markdownMode
           ? `### PREVIOUS ASSISTANT REPLY\n${text}`
           : `<your_previous_reply>\n${text}\n</your_previous_reply>`;
@@ -1446,6 +1613,7 @@ function renderResponsesItem(
 function buildResponsesPrompt(opts: {
   readonly items: ReadonlyArray<unknown>;
   readonly deltaStart: number | undefined;
+  readonly deltaTurns?: number;
   readonly tools: ReadonlyArray<BridgeTool>;
   readonly allowEditing: boolean;
   readonly backend?: CopilotWebBackend;
@@ -1473,6 +1641,8 @@ function buildResponsesPrompt(opts: {
       deltaText = appendWorkflowContinuationAnchor(
         deltaText,
         extractLatestResponsesUserText(opts.items),
+        extractActiveResponsesGoalText(opts.items),
+        (opts.deltaTurns ?? 0) >= 3,
       );
     }
     return {
@@ -1495,14 +1665,7 @@ function buildResponsesPrompt(opts: {
   ].filter(Boolean);
 
   const rest = items.slice(firstConv);
-  let lastUser = -1;
-  for (let i = rest.length - 1; i >= 0; i -= 1) {
-    if (str(rest[i]!.type || "message") === "message" && str(rest[i]!.role) === "user") {
-      lastUser = i;
-      break;
-    }
-  }
-  const liveStart = lastUser < 0 ? rest.length : lastUser;
+  const liveStart = findResponsesLiveStart(rest);
   const history = rest
     .slice(0, liveStart)
     .map((item) => renderResponsesItem(item, toolNamesByCallId, true, md, !isM365))
@@ -1516,7 +1679,15 @@ function buildResponsesPrompt(opts: {
     ? sysParts.join("\n\n")
     : sanitizePowerPointSystemText(sysParts.join("\n\n"));
   const system = systemJoined || "(none)";
-  const liveText = live.join("\n\n") || "### USER MESSAGE\nContinue.";
+  let liveText = live.join("\n\n") || "### USER MESSAGE\nContinue.";
+  if (!isM365 && opts.tools.length > 0) {
+    liveText = appendWorkflowContinuationAnchor(
+      liveText,
+      extractLatestResponsesUserText(opts.items),
+      extractActiveResponsesGoalText(opts.items),
+      true,
+    );
+  }
   const renderedTools = renderToolCatalog(opts.tools, { compactConnectors: true });
   const toolCatalog = isM365 ? renderedTools : sanitizePowerPointToolCatalog(renderedTools);
   return {
@@ -1551,6 +1722,7 @@ function buildMessagesPrompt(opts: {
   readonly allowEditing: boolean;
   readonly backend?: CopilotWebBackend;
   readonly deltaStart?: number;
+  readonly deltaTurns?: number;
   readonly addedTools?: ReadonlyArray<BridgeTool>;
 }): { readonly text: string; readonly newConversation: boolean } {
   const msgs = opts.messages.filter(isObject);
@@ -1579,7 +1751,7 @@ function buildMessagesPrompt(opts: {
         toolCalls.length === 0 &&
         !hasToolUseContent(msg.content) &&
         content &&
-        isCopilotInabilityRefusal(content)
+        (isCopilotInabilityRefusal(content) || isPureOfficeNativeWidgetLeak(content))
       ) {
         return undefined;
       }
@@ -1622,6 +1794,8 @@ function buildMessagesPrompt(opts: {
         deltaText = appendWorkflowContinuationAnchor(
           deltaText,
           extractLatestUserMessageText(opts.messages),
+          extractActiveUserGoalText(opts.messages),
+          (opts.deltaTurns ?? 0) >= 3,
         );
       }
       return {
@@ -1752,21 +1926,26 @@ function buildCompactPromptBody(opts: {
   const isBareContinuation = strippedLiveBody.length > 0 && strippedLiveBody.length <= 40;
   const isToolResultLive =
     effectiveLive.includes("<tool_result") || effectiveLive.includes("### TOOL RESULT");
-  const latestUserHistoryEntry = isToolResultLive
-    ? [...opts.history].reverse().find((entry) => entry.startsWith("### USER MESSAGE"))
-    : undefined;
-  const compactHistory = opts.minimalRetry
-    ? isToolResultLive
-      ? [
-          ...(latestUserHistoryEntry && !opts.history.slice(-2).includes(latestUserHistoryEntry)
-            ? [latestUserHistoryEntry]
-            : []),
-          ...opts.history.slice(-2),
-        ]
-      : isBareContinuation
-        ? opts.history.slice(-2)
-        : []
+  const latestUserHistoryEntry =
+    isToolResultLive || isBareContinuation
+      ? [...opts.history]
+          .reverse()
+          .find(
+            (entry) =>
+              entry.startsWith("### USER MESSAGE\n") &&
+              !isCodexWrapperUserMessage(entry.slice("### USER MESSAGE\n".length)),
+          )
+      : undefined;
+  const recentHistory = opts.minimalRetry
+    ? isToolResultLive || isBareContinuation
+      ? opts.history.slice(-2)
+      : []
     : opts.history.slice(-6);
+  const pinnedUserEntry =
+    latestUserHistoryEntry && !recentHistory.includes(latestUserHistoryEntry)
+      ? truncateMiddle(latestUserHistoryEntry, 2_000)
+      : undefined;
+  const compactHistory = pinnedUserEntry ? [pinnedUserEntry, ...recentHistory] : recentHistory;
   const contextText = [
     opts.workspaceNote ?? "",
     opts.minimalRetry ? "" : opts.systemText,
@@ -1813,6 +1992,16 @@ function buildCompactPromptBody(opts: {
     keptHistory.unshift(entry);
     used += entry.length + 2;
   }
+  if (pinnedUserEntry && keptHistory[0] !== pinnedUserEntry && historyBudget > 0) {
+    const trimmedPinned = truncateMiddle(pinnedUserEntry, Math.min(2_000, historyBudget));
+    while (keptHistory.length > 0 && used + trimmedPinned.length + 2 > historyBudget) {
+      const dropped = keptHistory.shift()!;
+      used -= dropped.length + 2;
+    }
+    if (trimmedPinned.length + 2 <= historyBudget) {
+      keptHistory.unshift(trimmedPinned);
+    }
+  }
   const historyBlock =
     keptHistory.length > 0 ? `### PRIOR WORKFLOW LOG\n${keptHistory.join("\n\n")}` : "";
 
@@ -1847,14 +2036,7 @@ function buildCompactResponsesPrompt(opts: {
   ].filter(Boolean);
 
   const rest = items.slice(firstConv);
-  let lastUser = -1;
-  for (let i = rest.length - 1; i >= 0; i -= 1) {
-    if (str(rest[i]!.type || "message") === "message" && str(rest[i]!.role) === "user") {
-      lastUser = i;
-      break;
-    }
-  }
-  const liveStart = lastUser < 0 ? rest.length : lastUser;
+  const liveStart = findResponsesLiveStart(rest);
   const renderCompactItem = (item: JsonObject, replay: boolean): string | undefined =>
     renderResponsesItem(item, toolNamesByCallId, replay, true, true);
   const history = rest
@@ -1867,7 +2049,9 @@ function buildCompactResponsesPrompt(opts: {
     .filter((p): p is string => Boolean(p));
 
   const liveText = live.join("\n\n") || "### USER MESSAGE\nContinue.";
-  const preferArabic = hasArabicScript(liveText);
+  const latestUserText =
+    extractActiveResponsesGoalText(opts.items) ?? extractLatestResponsesUserText(opts.items);
+  const preferArabic = hasArabicScript(latestUserText ?? liveText);
   const sysJoined = sysParts.join("\n\n");
   const workspaceNote = extractCompactWorkspaceNote([sysJoined], opts.tools);
   return buildCompactPromptBody({
@@ -1918,7 +2102,7 @@ function buildCompactMessagesPrompt(opts: {
         toolCalls.length === 0 &&
         !hasToolUseContent(msg.content) &&
         content &&
-        isCopilotInabilityRefusal(content)
+        (isCopilotInabilityRefusal(content) || isPureOfficeNativeWidgetLeak(content))
       ) {
         return undefined;
       }
@@ -1952,7 +2136,9 @@ function buildCompactMessagesPrompt(opts: {
   const live =
     (liveIndex >= 0 ? renderCompactMsg(msgs[liveIndex]!, false) : undefined) ||
     "### USER MESSAGE\nContinue.";
-  const preferArabic = hasArabicScript(live);
+  const latestUserText =
+    extractActiveUserGoalText(opts.messages) ?? extractLatestUserMessageText(opts.messages);
+  const preferArabic = hasArabicScript(latestUserText ?? live);
   const workspaceNote = extractCompactWorkspaceNote(
     [opts.systemText, ...trailingSystemTexts],
     opts.tools,
@@ -2523,14 +2709,16 @@ export async function startCopilotApiBridge(
               if (params.tools.length > 0 && retriesLeft && !streamedProse) {
                 return;
               }
-              // Also buffer the opening of no-tools Office replies so a persona leak can be
-              // retried cleanly before any stray text streams to the client.
+              // Also buffer the opening of no-tools Office replies (and any native JSON widget
+              // payload) so a persona or widget leak can be retried cleanly before streaming.
               if (
                 !isM365Backend &&
                 params.tools.length === 0 &&
                 retriesLeft &&
                 !streamedProse &&
-                accumulated.length < 260
+                (accumulated.length < 260 ||
+                  (accumulated.trimStart().startsWith("{") &&
+                    /"status"\s*:\s*"awaiting_input"|"questionData"\s*:/i.test(accumulated)))
               ) {
                 return;
               }
@@ -2761,9 +2949,10 @@ export async function startCopilotApiBridge(
         const noToolsPersonaLeak =
           !isM365 &&
           params.tools.length === 0 &&
-          !requestMentionsHostApp &&
-          (isCopilotInabilityRefusal(parsed.visibleText) ||
-            isUngroundedDeckClaim(parsed.visibleText, requestText, activeIsWord));
+          (isOfficeNativeWidgetLeak(parsed.visibleText, requestText) ||
+            (!requestMentionsHostApp &&
+              (isCopilotInabilityRefusal(parsed.visibleText) ||
+                isUngroundedDeckClaim(parsed.visibleText, requestText, activeIsWord))));
         const refused =
           parsed.toolCalls.length === 0 &&
           params.tools.length > 0 &&
@@ -3019,19 +3208,28 @@ export async function startCopilotApiBridge(
     let lease: LaneLease | undefined;
     try {
       lease = await acquireLease(ac.signal);
-      // Continue with a delta only while this thread's lane still holds its conversation
-      // (and refresh Word periodically before its server-side sliding window drops the opening prompt).
+      // Continue with a delta only while this thread's lane still holds its conversation,
+      // refreshing Word and PowerPoint periodically before server-side sliding windows drift
+      // back to native document/presentation prompts.
       const prev = lease.continued ? store.get(sessionHeader) : undefined;
-      const wordContextRefresh =
-        backendKey === "word" && (prev?.deltaTurns ?? 0) >= WORD_MAX_CONSECUTIVE_DELTAS;
+      const maxConsecutiveDeltas =
+        backendKey === "word"
+          ? WORD_MAX_CONSECUTIVE_DELTAS
+          : backendKey === "powerpoint"
+            ? POWERPOINT_MAX_CONSECUTIVE_DELTAS
+            : Number.POSITIVE_INFINITY;
+      const officeContextRefresh = (prev?.deltaTurns ?? 0) >= maxConsecutiveDeltas;
       const deltaStart =
-        !wordContextRefresh && prev && prev.model === targetModel.id
+        !officeContextRefresh && prev && prev.model === targetModel.id
           ? alignedDeltaStart(input, prev.keys)
           : undefined;
+
+      const nextDeltaTurns = deltaStart !== undefined ? (prev?.deltaTurns ?? 0) + 1 : 0;
 
       const built = buildResponsesPrompt({
         items: input,
         deltaStart,
+        deltaTurns: nextDeltaTurns,
         tools,
         allowEditing,
         ...(targetModel.backend ? { backend: targetModel.backend } : {}),
@@ -3308,10 +3506,15 @@ export async function startCopilotApiBridge(
 
     const buildForLease = (lease: LaneLease) => {
       const prev = sessionKey && lease.continued ? store.get(sessionKey) : undefined;
-      const wordContextRefresh =
-        backendKey === "word" && (prev?.deltaTurns ?? 0) >= WORD_MAX_CONSECUTIVE_DELTAS;
+      const maxConsecutiveDeltas =
+        backendKey === "word"
+          ? WORD_MAX_CONSECUTIVE_DELTAS
+          : backendKey === "powerpoint"
+            ? POWERPOINT_MAX_CONSECUTIVE_DELTAS
+            : Number.POSITIVE_INFINITY;
+      const officeContextRefresh = (prev?.deltaTurns ?? 0) >= maxConsecutiveDeltas;
       const deltaStart =
-        !wordContextRefresh && prev && prev.model === targetModel.id
+        !officeContextRefresh && prev && prev.model === targetModel.id
           ? alignedMessagesDeltaStart(messages, prev.keys)
           : undefined;
       lastBuiltDeltaTurns = deltaStart !== undefined ? (prev?.deltaTurns ?? 0) + 1 : 0;
@@ -3327,7 +3530,7 @@ export async function startCopilotApiBridge(
         harnessName: "Claude Code",
         allowEditing,
         ...(targetModel.backend ? { backend: targetModel.backend } : {}),
-        ...(deltaStart !== undefined ? { deltaStart } : {}),
+        ...(deltaStart !== undefined ? { deltaStart, deltaTurns: lastBuiltDeltaTurns } : {}),
         ...(addedTools.length > 0 ? { addedTools } : {}),
       });
       saveTurnDebug(options.profileDir, backendKey, {

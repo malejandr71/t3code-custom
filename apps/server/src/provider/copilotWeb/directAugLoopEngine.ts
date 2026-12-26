@@ -43,7 +43,7 @@ const WS_KEEPALIVE_MS = 10_000;
 const TURN_TIMEOUT_MS = 120_000;
 const SEED_DEADLINE_MS = 125_000;
 const MAX_HISTORY_MESSAGES = 20;
-const MAX_HISTORY_CHARS = 120_000;
+const MAX_HISTORY_CHARS = 240_000;
 const MAX_AUGLOOP_TURN_IMAGES = 4;
 
 export interface DirectAugLoopUploadedImage {
@@ -897,15 +897,34 @@ function normalizeEffort(raw: string | undefined): string | undefined {
 export function trimHistory(
   history: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly content: string }>,
 ): Array<{ readonly role: "user" | "assistant"; readonly content: string }> {
-  // history[0] is the opening turn carrying the tool protocol and task goal: never evict it.
-  const out =
-    history.length > MAX_HISTORY_MESSAGES
-      ? [history[0]!, ...history.slice(-(MAX_HISTORY_MESSAGES - 1))]
-      : [...history];
+  if (history.length <= 2) return [...history];
+  // Preserve the opening user/assistant pair (protocol + goal + initial compliant turn) so
+  // role alternation stays intact and intermediate turns are trimmed in whole pairs.
+  const hasOpeningPair = history[0]?.role === "user" && history[1]?.role === "assistant";
+  const headCount = hasOpeningPair ? 2 : 1;
+  let out: Array<{ readonly role: "user" | "assistant"; readonly content: string }>;
+  if (history.length > MAX_HISTORY_MESSAGES) {
+    let tailCount = MAX_HISTORY_MESSAGES - headCount;
+    let tail = history.slice(-tailCount);
+    if (hasOpeningPair && tail[0]?.role === "assistant" && tailCount > 1) {
+      tailCount -= 1;
+      tail = history.slice(-tailCount);
+    }
+    out = [...history.slice(0, headCount), ...tail];
+  } else {
+    out = [...history];
+  }
+  const minKeep = hasOpeningPair ? 4 : 3;
   let total = out.reduce((sum, item) => sum + item.content.length, 0);
-  while (out.length > 3 && total > MAX_HISTORY_CHARS) {
-    const [removed] = out.splice(1, 1);
-    total -= removed!.content.length;
+  while (out.length > minKeep && total > MAX_HISTORY_CHARS) {
+    const canDropPair =
+      hasOpeningPair &&
+      out.length - 2 >= minKeep &&
+      out[headCount]?.role === "user" &&
+      out[headCount + 1]?.role === "assistant";
+    const dropCount = canDropPair ? 2 : 1;
+    const removed = out.splice(headCount, dropCount);
+    for (const item of removed) total -= item.content.length;
   }
   return out;
 }

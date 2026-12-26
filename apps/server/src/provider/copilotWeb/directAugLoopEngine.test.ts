@@ -915,6 +915,38 @@ NodeTest.describe("DirectAugLoopEngine", () => {
   );
 
   NodeTest.it(
+    "trimHistory preserves intermediate turns for 135 KB opening prompts and maintains strict user/assistant alternation",
+    () => {
+      const history: Array<{ role: "user" | "assistant"; content: string }> = [
+        { role: "user", content: `OPENING_135KB_${"a".repeat(135_000)}` },
+        { role: "assistant", content: "OPENING_COMPLIANT_REPLY" },
+      ];
+      for (let i = 1; i <= 12; i += 1) {
+        history.push({ role: "user", content: `DELTA_U_${i}_${"b".repeat(8_000)}` });
+        history.push({ role: "assistant", content: `DELTA_A_${i}_${"c".repeat(1_000)}` });
+      }
+      const trimmed = trimHistory(history);
+      NodeAssert.equal(trimmed[0]?.content.startsWith("OPENING_135KB_"), true);
+      NodeAssert.equal(trimmed[1]?.content, "OPENING_COMPLIANT_REPLY");
+      NodeAssert.equal(trimmed.at(-1)?.content.startsWith("DELTA_A_12_"), true);
+      // Must NOT wipe everything down to 3 messages when history[0] is 135 KB (< 240 KB cap).
+      NodeAssert.ok(
+        trimmed.length >= 12,
+        `expected >= 12 preserved messages, got ${trimmed.length}`,
+      );
+      NodeAssert.ok(trimmed.length <= 20);
+      // Strict user/assistant alternation must hold across the entire trimmed array.
+      for (let i = 0; i < trimmed.length; i += 1) {
+        NodeAssert.equal(
+          trimmed[i]?.role,
+          i % 2 === 0 ? "user" : "assistant",
+          `role alternation broke at index ${i}`,
+        );
+      }
+    },
+  );
+
+  NodeTest.it(
     "recoverLane(lane) clears only that lane's conversation and never tears down a healthy shared WS",
     async () => {
       const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-recover-lane-"));
