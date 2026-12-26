@@ -1,10 +1,11 @@
-import { execFile } from "node:child_process";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { promisify } from "node:util";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-date -- Plain async plugin store installer outside any Effect runtime: runs the install command, downloads plugin icons, and stages installs in timestamped temp directories.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 
-const execFileAsync = promisify(execFile);
+const execFileAsync = NodeUtil.promisify(NodeChildProcess.execFile);
 
 export type T3StoreSource = "codex-store" | "claude-store";
 
@@ -58,7 +59,7 @@ interface IndexedStoreEntry {
 let cachedIndexPromise: Promise<IndexedStoreEntry[]> | null = null;
 
 function getRealHomeDir(): string {
-  return process.env.T3CODE_REAL_HOME || os.homedir();
+  return process.env.T3CODE_REAL_HOME || NodeOS.homedir();
 }
 
 function normalizeSlug(raw: string): string {
@@ -71,7 +72,7 @@ function normalizeSlug(raw: string): string {
 
 async function pathExists(target: string): Promise<boolean> {
   try {
-    await fs.access(target);
+    await NodeFSP.access(target);
     return true;
   } catch {
     return false;
@@ -79,13 +80,11 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 async function findCodexCatalogFiles(): Promise<string[]> {
-  const dir = path.join(getRealHomeDir(), ".codex", "cache", "remote_plugin_catalog");
+  const dir = NodePath.join(getRealHomeDir(), ".codex", "cache", "remote_plugin_catalog");
   if (!(await pathExists(dir))) return [];
   try {
-    const files = await fs.readdir(dir);
-    return files
-      .filter((f) => f.endsWith(".json"))
-      .map((f) => path.join(dir, f));
+    const files = await NodeFSP.readdir(dir);
+    return files.filter((f) => f.endsWith(".json")).map((f) => NodePath.join(dir, f));
   } catch {
     return [];
   }
@@ -99,7 +98,7 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
   const codexCatalogFiles = await findCodexCatalogFiles();
   for (const catalogFile of codexCatalogFiles) {
     try {
-      const raw = await fs.readFile(catalogFile, "utf8");
+      const raw = await NodeFSP.readFile(catalogFile, "utf8");
       const parsed = JSON.parse(raw) as { plugins?: unknown[] };
       const plugins = Array.isArray(parsed.plugins) ? parsed.plugins : [];
       for (const rawPlugin of plugins) {
@@ -148,11 +147,9 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
           (typeof p.creator_name === "string" && p.creator_name.trim()) ||
           "Codex Store";
 
-        const category =
-          (typeof iface.category === "string" && iface.category.trim()) || "Other";
+        const category = (typeof iface.category === "string" && iface.category.trim()) || "Other";
 
-        const version =
-          (typeof release.version === "string" && release.version.trim()) || "1.0.0";
+        const version = (typeof release.version === "string" && release.version.trim()) || "1.0.0";
 
         const iconUrl =
           (typeof iface.composer_icon_url === "string" && iface.composer_icon_url.trim()) ||
@@ -237,16 +234,16 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
 
   // 2. Claude Code Official Marketplaces (~/.claude/plugins/marketplaces/*/.claude-plugin/marketplace.json)
   const seenClaudeSlugs = new Set<string>();
-  const mpRoot = path.join(getRealHomeDir(), ".claude", "plugins", "marketplaces");
+  const mpRoot = NodePath.join(getRealHomeDir(), ".claude", "plugins", "marketplaces");
   if (await pathExists(mpRoot)) {
-    const mpDirs = await fs.readdir(mpRoot, { withFileTypes: true }).catch(() => []);
+    const mpDirs = await NodeFSP.readdir(mpRoot, { withFileTypes: true }).catch(() => []);
     for (const mp of mpDirs) {
       if (!mp.isDirectory() || mp.name.startsWith(".")) continue;
-      const mpDir = path.join(mpRoot, mp.name);
-      const mpFile = path.join(mpDir, ".claude-plugin", "marketplace.json");
+      const mpDir = NodePath.join(mpRoot, mp.name);
+      const mpFile = NodePath.join(mpDir, ".claude-plugin", "marketplace.json");
       if (!(await pathExists(mpFile))) continue;
       try {
-        const raw = await fs.readFile(mpFile, "utf8");
+        const raw = await NodeFSP.readFile(mpFile, "utf8");
         const parsed = JSON.parse(raw) as { plugins?: unknown[] };
         const plugins = Array.isArray(parsed.plugins) ? parsed.plugins : [];
         for (const rawPlug of plugins) {
@@ -287,14 +284,13 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
             ? rawCat.charAt(0).toUpperCase() + rawCat.slice(1)
             : "Developer Tools";
 
-          const version =
-            (typeof p.version === "string" && p.version.trim()) || "1.0.0";
+          const version = (typeof p.version === "string" && p.version.trim()) || "1.0.0";
 
           let localSourceDir: string | undefined;
           let repositoryUrl: string | undefined;
           let gitSubdir: string | undefined;
           if (typeof p.source === "string" && p.source.trim()) {
-            const candidate = path.resolve(mpDir, p.source.trim());
+            const candidate = NodePath.resolve(mpDir, p.source.trim());
             if (candidate.startsWith(mpDir) && (await pathExists(candidate))) {
               localSourceDir = candidate;
             }
@@ -309,9 +305,7 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
           }
 
           const websiteUrl =
-            (typeof p.homepage === "string" && p.homepage.trim()) ||
-            repositoryUrl ||
-            undefined;
+            (typeof p.homepage === "string" && p.homepage.trim()) || repositoryUrl || undefined;
 
           const item: T3StorePluginItem = {
             storeId,
@@ -358,7 +352,7 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
   }
 
   // 3. Claude Plugin Store Directory (~3,785 plugins)
-  const claudeDirFile = path.join(
+  const claudeDirFile = NodePath.join(
     getRealHomeDir(),
     ".claude",
     "plugins",
@@ -366,7 +360,7 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
   );
   if (await pathExists(claudeDirFile)) {
     try {
-      const raw = await fs.readFile(claudeDirFile, "utf8");
+      const raw = await NodeFSP.readFile(claudeDirFile, "utf8");
       const parsed = JSON.parse(raw) as { listings?: unknown[] };
       const listings = Array.isArray(parsed.listings) ? parsed.listings : [];
       for (const rawListing of listings) {
@@ -386,15 +380,10 @@ async function buildStoreIndex(): Promise<IndexedStoreEntry[]> {
         const summary =
           (typeof l.summary === "string" && l.summary.trim()) || "Claude Directory plugin";
         const release =
-          l.release && typeof l.release === "object"
-            ? (l.release as Record<string, unknown>)
-            : {};
-        const version =
-          (typeof release.version === "string" && release.version.trim()) || "1.0.0";
+          l.release && typeof l.release === "object" ? (l.release as Record<string, unknown>) : {};
+        const version = (typeof release.version === "string" && release.version.trim()) || "1.0.0";
         const source =
-          l.source && typeof l.source === "object"
-            ? (l.source as Record<string, unknown>)
-            : {};
+          l.source && typeof l.source === "object" ? (l.source as Record<string, unknown>) : {};
         const repo =
           source.repository && typeof source.repository === "object"
             ? (source.repository as Record<string, unknown>)
@@ -578,8 +567,8 @@ async function tryDownloadIcon(url: string, destFile: string): Promise<boolean> 
     if (!response.ok) return false;
     const buf = new Uint8Array(await response.arrayBuffer());
     if (buf.byteLength === 0 || buf.byteLength > 2 * 1024 * 1024) return false;
-    await fs.mkdir(path.dirname(destFile), { recursive: true });
-    await fs.writeFile(destFile, buf);
+    await NodeFSP.mkdir(NodePath.dirname(destFile), { recursive: true });
+    await NodeFSP.writeFile(destFile, buf);
     return true;
   } catch {
     return false;
@@ -596,50 +585,56 @@ export async function installPluginFromStore(
     throw new Error(`Store plugin '${storeId}' was not found in the catalog.`);
   }
   const item = found.item;
-  const destDir = path.join(baseDir, "plugins", "store", item.slug);
-  await fs.mkdir(path.dirname(destDir), { recursive: true });
+  const destDir = NodePath.join(baseDir, "plugins", "store", item.slug);
+  await NodeFSP.mkdir(NodePath.dirname(destDir), { recursive: true });
 
   // Fast path: local official Claude marketplace directory on disk
   if (found.localSourceDir && (await pathExists(found.localSourceDir))) {
-    await fs.rm(destDir, { recursive: true, force: true });
-    await fs.cp(found.localSourceDir, destDir, {
+    await NodeFSP.rm(destDir, { recursive: true, force: true });
+    await NodeFSP.cp(found.localSourceDir, destDir, {
       recursive: true,
       force: true,
-      filter: (src) => path.basename(src) !== ".git" && path.basename(src) !== "node_modules",
+      filter: (src) =>
+        NodePath.basename(src) !== ".git" && NodePath.basename(src) !== "node_modules",
     });
     return { installedSlug: item.slug, displayName: item.displayName };
   }
 
   // For Claude Store plugins backed by a public GitHub repo, try shallow git clone first
-  if (item.store === "claude-store" && item.repositoryUrl && /^https:\/\/github\.com\//i.test(item.repositoryUrl)) {
+  if (
+    item.store === "claude-store" &&
+    item.repositoryUrl &&
+    /^https:\/\/github\.com\//i.test(item.repositoryUrl)
+  ) {
     const tmpClone = `${destDir}.tmp-${Date.now()}`;
     try {
-      await execFileAsync(
-        "/usr/bin/git",
-        ["clone", "--depth", "1", item.repositoryUrl, tmpClone],
-        { timeout: 25_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
-      );
-      const sourceRoot = found.gitSubdir ? path.join(tmpClone, found.gitSubdir) : tmpClone;
+      await execFileAsync("/usr/bin/git", ["clone", "--depth", "1", item.repositoryUrl, tmpClone], {
+        timeout: 25_000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      });
+      const sourceRoot = found.gitSubdir ? NodePath.join(tmpClone, found.gitSubdir) : tmpClone;
       if (!(await pathExists(sourceRoot))) {
         throw new Error(`Subdirectory '${found.gitSubdir}' not found in repository`);
       }
-      await fs.rm(destDir, { recursive: true, force: true });
+      await NodeFSP.rm(destDir, { recursive: true, force: true });
       if (found.gitSubdir) {
-        await fs.cp(sourceRoot, destDir, { recursive: true, force: true });
-        await fs.rm(tmpClone, { recursive: true, force: true }).catch(() => {});
+        await NodeFSP.cp(sourceRoot, destDir, { recursive: true, force: true });
+        await NodeFSP.rm(tmpClone, { recursive: true, force: true }).catch(() => {});
       } else {
-        await fs.rm(path.join(tmpClone, ".git"), { recursive: true, force: true }).catch(() => {});
-        await fs.rename(tmpClone, destDir);
+        await NodeFSP.rm(NodePath.join(tmpClone, ".git"), { recursive: true, force: true }).catch(
+          () => {},
+        );
+        await NodeFSP.rename(tmpClone, destDir);
       }
       // Ensure .codex-plugin/plugin.json or .claude-plugin/plugin.json exists so metadata is complete
-      const manifestPath = path.join(destDir, ".codex-plugin", "plugin.json");
+      const manifestPath = NodePath.join(destDir, ".codex-plugin", "plugin.json");
       if (
         !(await pathExists(manifestPath)) &&
-        !(await pathExists(path.join(destDir, ".claude-plugin", "plugin.json"))) &&
-        !(await pathExists(path.join(destDir, "plugin.json")))
+        !(await pathExists(NodePath.join(destDir, ".claude-plugin", "plugin.json"))) &&
+        !(await pathExists(NodePath.join(destDir, "plugin.json")))
       ) {
-        await fs.mkdir(path.dirname(manifestPath), { recursive: true });
-        await fs.writeFile(
+        await NodeFSP.mkdir(NodePath.dirname(manifestPath), { recursive: true });
+        await NodeFSP.writeFile(
           manifestPath,
           `${JSON.stringify(
             {
@@ -667,18 +662,18 @@ export async function installPluginFromStore(
       }
       return { installedSlug: item.slug, displayName: item.displayName };
     } catch {
-      await fs.rm(tmpClone, { recursive: true, force: true }).catch(() => {});
+      await NodeFSP.rm(tmpClone, { recursive: true, force: true }).catch(() => {});
       // Fall through to manifest generation below
     }
   }
 
   // Generate complete T3/Codex plugin directory
-  await fs.rm(destDir, { recursive: true, force: true });
-  await fs.mkdir(path.join(destDir, ".codex-plugin"), { recursive: true });
+  await NodeFSP.rm(destDir, { recursive: true, force: true });
+  await NodeFSP.mkdir(NodePath.join(destDir, ".codex-plugin"), { recursive: true });
 
   let localIconRel: string | undefined;
   if (item.iconUrl) {
-    const iconFile = path.join(destDir, "assets", "icon.png");
+    const iconFile = NodePath.join(destDir, "assets", "icon.png");
     if (await tryDownloadIcon(item.iconUrl, iconFile)) {
       localIconRel = "./assets/icon.png";
     }
@@ -712,8 +707,8 @@ export async function installPluginFromStore(
     },
   };
 
-  await fs.writeFile(
-    path.join(destDir, ".codex-plugin", "plugin.json"),
+  await NodeFSP.writeFile(
+    NodePath.join(destDir, ".codex-plugin", "plugin.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
     "utf8",
   );
@@ -731,8 +726,8 @@ export async function installPluginFromStore(
 
   for (const skill of skillsToWrite) {
     const skillSlug = normalizeSlug(skill.name) || item.slug;
-    const skillDir = path.join(destDir, "skills", skillSlug);
-    await fs.mkdir(skillDir, { recursive: true });
+    const skillDir = NodePath.join(destDir, "skills", skillSlug);
+    await NodeFSP.mkdir(skillDir, { recursive: true });
     const safeDesc = skill.description.replace(/\r?\n/g, " ").replace(/"/g, '\\"');
     const md = [
       "---",
@@ -740,7 +735,7 @@ export async function installPluginFromStore(
       `description: "${safeDesc}"`,
       "---",
       "",
-      `# ${item.displayName} — ${skill.name}`,
+      `# ${item.displayName}: ${skill.name}`,
       "",
       skill.description || item.longDescription,
       "",
@@ -749,7 +744,7 @@ export async function installPluginFromStore(
         ? ["## Example Prompts", ...item.defaultPrompts.map((pr) => `- ${pr}`), ""]
         : []),
     ].join("\n");
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), md, "utf8");
+    await NodeFSP.writeFile(NodePath.join(skillDir, "SKILL.md"), md, "utf8");
   }
 
   return { installedSlug: item.slug, displayName: item.displayName };

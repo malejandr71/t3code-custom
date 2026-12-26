@@ -1,6 +1,7 @@
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-fetch, effecttsgo/global-timers -- Plain async plugin, skill and MCP registry outside any Effect runtime: reads and writes plugin files, stamps store records, and probes MCP endpoints with fetch under abort deadlines.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
 import { ensureBuiltInGoogleFlowInstalled } from "./BuiltInGoogleFlow.ts";
 import {
@@ -199,18 +200,22 @@ export interface CreatePluginInput {
   readonly brandColor?: string | undefined;
   readonly websiteUrl?: string | undefined;
   readonly defaultPrompts?: ReadonlyArray<string> | undefined;
-  readonly skills?: ReadonlyArray<{
-    readonly name: string;
-    readonly description: string;
-    readonly instructions: string;
-  }> | undefined;
-  readonly mcpServer?: {
-    readonly name: string;
-    readonly type: "http" | "streamable-http" | "stdio";
-    readonly url?: string | undefined;
-    readonly command?: string | undefined;
-    readonly args?: ReadonlyArray<string> | undefined;
-  } | undefined;
+  readonly skills?:
+    | ReadonlyArray<{
+        readonly name: string;
+        readonly description: string;
+        readonly instructions: string;
+      }>
+    | undefined;
+  readonly mcpServer?:
+    | {
+        readonly name: string;
+        readonly type: "http" | "streamable-http" | "stdio";
+        readonly url?: string | undefined;
+        readonly command?: string | undefined;
+        readonly args?: ReadonlyArray<string> | undefined;
+      }
+    | undefined;
 }
 
 export interface CustomMcpEntry {
@@ -237,10 +242,7 @@ interface InternalPluginEntry {
   readonly iconPath?: string | undefined;
 }
 
-const DEFAULT_DISABLED_INTERNAL_SLUGS = new Set([
-  "codex-app-tools",
-  "unified-computer-use",
-]);
+const DEFAULT_DISABLED_INTERNAL_SLUGS = new Set(["codex-app-tools", "unified-computer-use"]);
 
 const MAX_INJECTED_SKILL_BYTES = 14_000;
 const MAX_TOTAL_INJECTED_BYTES = 36_000;
@@ -254,24 +256,24 @@ export function normalizeSlug(raw: string): string {
 }
 
 function getRealHomeDir(): string {
-  return process.env.T3CODE_REAL_HOME || os.homedir();
+  return process.env.T3CODE_REAL_HOME || NodeOS.homedir();
 }
 
 export function getT3PluginsDir(baseDir: string): string {
-  return path.join(baseDir, "plugins");
+  return NodePath.join(baseDir, "plugins");
 }
 
 export function getT3SkillsDir(baseDir: string): string {
-  return path.join(baseDir, "skills");
+  return NodePath.join(baseDir, "skills");
 }
 
 function getPluginsStatePath(baseDir: string): string {
-  return path.join(baseDir, "userdata", "plugins-state.json");
+  return NodePath.join(baseDir, "userdata", "plugins-state.json");
 }
 
 async function pathExists(target: string): Promise<boolean> {
   try {
-    await fs.access(target);
+    await NodeFSP.access(target);
     return true;
   } catch {
     return false;
@@ -280,7 +282,7 @@ async function pathExists(target: string): Promise<boolean> {
 
 async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
   try {
-    const raw = await fs.readFile(filePath, "utf8");
+    const raw = await NodeFSP.readFile(filePath, "utf8");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
@@ -343,8 +345,7 @@ async function loadState(baseDir: string): Promise<PersistedPluginsState> {
       });
     }
   }
-  const lastSyncedAt =
-    typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : undefined;
+  const lastSyncedAt = typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : undefined;
   return {
     enabledById: parseBoolRecord(parsed.enabledById),
     skillEnabledById: parseBoolRecord(parsed.skillEnabledById),
@@ -357,8 +358,8 @@ async function loadState(baseDir: string): Promise<PersistedPluginsState> {
 
 async function saveState(baseDir: string, state: PersistedPluginsState): Promise<void> {
   const statePath = getPluginsStatePath(baseDir);
-  await fs.mkdir(path.dirname(statePath), { recursive: true });
-  await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  await NodeFSP.mkdir(NodePath.dirname(statePath), { recursive: true });
+  await NodeFSP.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
 }
 
 function parseSkillFrontmatter(content: string): { name?: string; description?: string } {
@@ -395,14 +396,14 @@ async function findSkillFiles(rootDir: string, maxDepth = 4): Promise<string[]> 
     if (depth > maxDepth) return;
     let entries;
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
+      entries = await NodeFSP.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (entry.name === "node_modules" || entry.name === ".git") continue;
       if (entry.isDirectory() && entry.name.startsWith(".")) continue;
-      const full = path.join(dir, entry.name);
+      const full = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, depth + 1);
       } else if (entry.isFile() && entry.name === "SKILL.md") {
@@ -419,15 +420,15 @@ async function findMarkdownInstructionFiles(
   rootDir: string,
   subDir: "commands" | "agents",
 ): Promise<string[]> {
-  const targetDir = path.join(rootDir, subDir);
+  const targetDir = NodePath.join(rootDir, subDir);
   if (!(await pathExists(targetDir))) return [];
   const results: string[] = [];
   async function walk(dir: string, depth: number) {
     if (depth > 2) return;
-    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-      const full = path.join(dir, entry.name);
+      const full = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, depth + 1);
       } else if (
@@ -451,29 +452,32 @@ function extractFirstParagraph(content: string): string | undefined {
   for (const rawLine of stripped.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#") || line.startsWith("```") || line.startsWith("---")) continue;
-    return line.replace(/[*_`[\]]/g, "").trim().slice(0, 180);
+    return line
+      .replace(/[*_`[\]]/g, "")
+      .trim()
+      .slice(0, 180);
   }
   return undefined;
 }
 
 async function resolvePluginRootDir(dir: string): Promise<string | null> {
   if (
-    (await pathExists(path.join(dir, ".codex-plugin", "plugin.json"))) ||
-    (await pathExists(path.join(dir, ".gemini-plugin", "plugin.json"))) ||
-    (await pathExists(path.join(dir, ".antigravity-plugin", "plugin.json"))) ||
-    (await pathExists(path.join(dir, ".claude-plugin", "plugin.json"))) ||
-    (await pathExists(path.join(dir, "plugin.json"))) ||
-    (await pathExists(path.join(dir, "skills"))) ||
-    (await pathExists(path.join(dir, "commands"))) ||
-    (await pathExists(path.join(dir, "agents"))) ||
-    (await pathExists(path.join(dir, ".mcp.json"))) ||
-    (await pathExists(path.join(dir, "mcp.json")))
+    (await pathExists(NodePath.join(dir, ".codex-plugin", "plugin.json"))) ||
+    (await pathExists(NodePath.join(dir, ".gemini-plugin", "plugin.json"))) ||
+    (await pathExists(NodePath.join(dir, ".antigravity-plugin", "plugin.json"))) ||
+    (await pathExists(NodePath.join(dir, ".claude-plugin", "plugin.json"))) ||
+    (await pathExists(NodePath.join(dir, "plugin.json"))) ||
+    (await pathExists(NodePath.join(dir, "skills"))) ||
+    (await pathExists(NodePath.join(dir, "commands"))) ||
+    (await pathExists(NodePath.join(dir, "agents"))) ||
+    (await pathExists(NodePath.join(dir, ".mcp.json"))) ||
+    (await pathExists(NodePath.join(dir, "mcp.json")))
   ) {
     return dir;
   }
   let entries;
   try {
-    entries = await fs.readdir(dir, { withFileTypes: true });
+    entries = await NodeFSP.readdir(dir, { withFileTypes: true });
   } catch {
     return null;
   }
@@ -483,16 +487,16 @@ async function resolvePluginRootDir(dir: string): Promise<string | null> {
     .sort()
     .reverse();
   for (const sub of subdirs) {
-    const candidate = path.join(dir, sub);
+    const candidate = NodePath.join(dir, sub);
     if (
-      (await pathExists(path.join(candidate, ".codex-plugin", "plugin.json"))) ||
-      (await pathExists(path.join(candidate, ".claude-plugin", "plugin.json"))) ||
-      (await pathExists(path.join(candidate, "plugin.json"))) ||
-      (await pathExists(path.join(candidate, "skills"))) ||
-      (await pathExists(path.join(candidate, "commands"))) ||
-      (await pathExists(path.join(candidate, "agents"))) ||
-      (await pathExists(path.join(candidate, ".mcp.json"))) ||
-      (await pathExists(path.join(candidate, "mcp.json")))
+      (await pathExists(NodePath.join(candidate, ".codex-plugin", "plugin.json"))) ||
+      (await pathExists(NodePath.join(candidate, ".claude-plugin", "plugin.json"))) ||
+      (await pathExists(NodePath.join(candidate, "plugin.json"))) ||
+      (await pathExists(NodePath.join(candidate, "skills"))) ||
+      (await pathExists(NodePath.join(candidate, "commands"))) ||
+      (await pathExists(NodePath.join(candidate, "agents"))) ||
+      (await pathExists(NodePath.join(candidate, ".mcp.json"))) ||
+      (await pathExists(NodePath.join(candidate, "mcp.json")))
     ) {
       return candidate;
     }
@@ -506,14 +510,14 @@ async function findMcpJsonFiles(rootDir: string, maxDepth = 3): Promise<string[]
     if (depth > maxDepth) return;
     let entries;
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
+      entries = await NodeFSP.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (entry.name === "node_modules" || entry.name === ".git") continue;
       if (entry.isDirectory() && entry.name.startsWith(".")) continue;
-      const full = path.join(dir, entry.name);
+      const full = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(full, depth + 1);
       } else if (entry.isFile() && (entry.name === ".mcp.json" || entry.name === "mcp.json")) {
@@ -537,10 +541,10 @@ async function parseMcpServers(
 ): Promise<T3PluginMcpServer[]> {
   const candidates: string[] = [];
   if (typeof manifestMcpRef === "string" && manifestMcpRef.trim().length > 0) {
-    candidates.push(path.resolve(pluginRoot, manifestMcpRef));
+    candidates.push(NodePath.resolve(pluginRoot, manifestMcpRef));
   }
-  candidates.push(path.join(pluginRoot, ".mcp.json"));
-  candidates.push(path.join(pluginRoot, "mcp.json"));
+  candidates.push(NodePath.join(pluginRoot, ".mcp.json"));
+  candidates.push(NodePath.join(pluginRoot, "mcp.json"));
   candidates.push(...(await findMcpJsonFiles(pluginRoot, 3)));
 
   const seen = new Set<string>();
@@ -548,7 +552,7 @@ async function parseMcpServers(
   const servers: T3PluginMcpServer[] = [];
 
   for (const candidate of candidates) {
-    const resolved = path.resolve(candidate);
+    const resolved = NodePath.resolve(candidate);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
     const json = await readJsonSafe(resolved);
@@ -617,11 +621,11 @@ async function loadPluginFromDirectory(input: {
   if (!rootPath) return null;
 
   const manifest =
-    (await readJsonSafe(path.join(rootPath, ".codex-plugin", "plugin.json"))) ??
-    (await readJsonSafe(path.join(rootPath, ".gemini-plugin", "plugin.json"))) ??
-    (await readJsonSafe(path.join(rootPath, ".antigravity-plugin", "plugin.json"))) ??
-    (await readJsonSafe(path.join(rootPath, ".claude-plugin", "plugin.json"))) ??
-    (await readJsonSafe(path.join(rootPath, "plugin.json"))) ??
+    (await readJsonSafe(NodePath.join(rootPath, ".codex-plugin", "plugin.json"))) ??
+    (await readJsonSafe(NodePath.join(rootPath, ".gemini-plugin", "plugin.json"))) ??
+    (await readJsonSafe(NodePath.join(rootPath, ".antigravity-plugin", "plugin.json"))) ??
+    (await readJsonSafe(NodePath.join(rootPath, ".claude-plugin", "plugin.json"))) ??
+    (await readJsonSafe(NodePath.join(rootPath, "plugin.json"))) ??
     {};
 
   const extensions =
@@ -699,8 +703,7 @@ async function loadPluginFromDirectory(input: {
             ? "Claude Code"
             : "OpenAI / Codex");
 
-  const version =
-    (typeof manifest.version === "string" && manifest.version.trim()) || "1.0.0";
+  const version = (typeof manifest.version === "string" && manifest.version.trim()) || "1.0.0";
 
   const brandColor =
     typeof iface.brandColor === "string" && iface.brandColor.trim()
@@ -744,7 +747,7 @@ async function loadPluginFromDirectory(input: {
   ];
   for (const rel of iconCandidates) {
     if (typeof rel !== "string" || !rel.trim() || /^https?:\/\//i.test(rel)) continue;
-    const resolved = path.resolve(rootPath, rel);
+    const resolved = NodePath.resolve(rootPath, rel);
     if (resolved.startsWith(rootPath) && (await pathExists(resolved))) {
       iconPath = resolved;
       break;
@@ -761,12 +764,12 @@ async function loadPluginFromDirectory(input: {
   for (const skillFile of skillFiles) {
     let raw = "";
     try {
-      raw = await fs.readFile(skillFile, "utf8");
+      raw = await NodeFSP.readFile(skillFile, "utf8");
     } catch {
       continue;
     }
     const fm = parseSkillFrontmatter(raw);
-    const parentName = path.basename(path.dirname(skillFile));
+    const parentName = NodePath.basename(NodePath.dirname(skillFile));
     const skillName = fm.name || parentName;
     const key = skillName.toLowerCase();
     if (seenSkillNames.has(key)) continue;
@@ -777,7 +780,7 @@ async function loadPluginFromDirectory(input: {
       description: desc,
       shortDescription: desc.length > 140 ? `${desc.slice(0, 137)}...` : desc,
       path: skillFile,
-      relativePath: path.relative(rootPath, skillFile),
+      relativePath: NodePath.relative(rootPath, skillFile),
     });
   }
 
@@ -787,12 +790,12 @@ async function loadPluginFromDirectory(input: {
     for (const mdFile of mdFiles) {
       let raw = "";
       try {
-        raw = await fs.readFile(mdFile, "utf8");
+        raw = await NodeFSP.readFile(mdFile, "utf8");
       } catch {
         continue;
       }
       const fm = parseSkillFrontmatter(raw);
-      const baseName = path.basename(mdFile, path.extname(mdFile));
+      const baseName = NodePath.basename(mdFile, NodePath.extname(mdFile));
       const skillName = fm.name || baseName;
       const key = skillName.toLowerCase();
       if (seenSkillNames.has(key)) continue;
@@ -803,7 +806,7 @@ async function loadPluginFromDirectory(input: {
         description: desc,
         shortDescription: desc.length > 140 ? `${desc.slice(0, 137)}...` : desc,
         path: mdFile,
-        relativePath: path.relative(rootPath, mdFile),
+        relativePath: NodePath.relative(rootPath, mdFile),
       });
     }
   }
@@ -816,16 +819,14 @@ async function loadPluginFromDirectory(input: {
       ? input.state.enabledById[id]!
       : defaultEnabled;
 
-  const originMeta = await readJsonSafe(path.join(rootPath, ".t3-app-origin.json"));
+  const originMeta = await readJsonSafe(NodePath.join(rootPath, ".t3-app-origin.json"));
   const originProvider =
     typeof originMeta?.originProvider === "string" && originMeta.originProvider.trim()
       ? originMeta.originProvider.trim()
       : undefined;
 
   const hasIcon = iconPath !== undefined || remoteIconUrl !== undefined;
-  const iconUrl = iconPath
-    ? `/api/plugins/${encodeURIComponent(id)}/icon`
-    : remoteIconUrl;
+  const iconUrl = iconPath ? `/api/plugins/${encodeURIComponent(id)}/icon` : remoteIconUrl;
 
   return {
     iconPath,
@@ -865,12 +866,12 @@ function codexPluginSourceDirs(): ReadonlyArray<{
   const home = getRealHomeDir();
   return [
     {
-      dir: path.join(home, ".codex", "plugins", "cache", "openai-curated-remote"),
+      dir: NodePath.join(home, ".codex", "plugins", "cache", "openai-curated-remote"),
       source: "codex-curated",
       groupDirName: "codex-curated",
     },
     {
-      dir: path.join(
+      dir: NodePath.join(
         home,
         ".cache",
         "codex-runtimes",
@@ -888,7 +889,7 @@ function codexPluginSourceDirs(): ReadonlyArray<{
       groupDirName: "codex-bundled",
     },
     {
-      dir: path.join(home, ".codex", "plugins", "cache", "openai-bundled"),
+      dir: NodePath.join(home, ".codex", "plugins", "cache", "openai-bundled"),
       source: "codex-bundled",
       groupDirName: "codex-bundled",
     },
@@ -907,19 +908,19 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
   const candidates: ClaudePluginCandidate[] = [];
 
   // A. Claude Code Official Marketplace plugins (installed & uninstalled: plugins/ + external_plugins/)
-  const mpRoot = path.join(home, ".claude", "plugins", "marketplaces");
+  const mpRoot = NodePath.join(home, ".claude", "plugins", "marketplaces");
   if (await pathExists(mpRoot)) {
-    const marketplaces = await fs.readdir(mpRoot, { withFileTypes: true }).catch(() => []);
+    const marketplaces = await NodeFSP.readdir(mpRoot, { withFileTypes: true }).catch(() => []);
     for (const mp of marketplaces) {
       if (!mp.isDirectory() || mp.name.startsWith(".")) continue;
       for (const bucket of ["plugins", "external_plugins"]) {
-        const bucketDir = path.join(mpRoot, mp.name, bucket);
+        const bucketDir = NodePath.join(mpRoot, mp.name, bucket);
         if (!(await pathExists(bucketDir))) continue;
-        const plugs = await fs.readdir(bucketDir, { withFileTypes: true }).catch(() => []);
+        const plugs = await NodeFSP.readdir(bucketDir, { withFileTypes: true }).catch(() => []);
         for (const pl of plugs) {
           if (!pl.isDirectory() || pl.name.startsWith(".")) continue;
           candidates.push({
-            dirPath: path.join(bucketDir, pl.name),
+            dirPath: NodePath.join(bucketDir, pl.name),
             fallbackSlug: pl.name,
             source: "claude-official",
             groupDirName: "claude-official",
@@ -930,17 +931,19 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
   }
 
   // B. Claude Code installed plugin cache (~/.claude/plugins/cache/<mp>/<plugin>)
-  const claudeCacheDir = path.join(home, ".claude", "plugins", "cache");
+  const claudeCacheDir = NodePath.join(home, ".claude", "plugins", "cache");
   if (await pathExists(claudeCacheDir)) {
-    const marketplaces = await fs.readdir(claudeCacheDir, { withFileTypes: true }).catch(() => []);
+    const marketplaces = await NodeFSP.readdir(claudeCacheDir, { withFileTypes: true }).catch(
+      () => [],
+    );
     for (const mp of marketplaces) {
       if (!mp.isDirectory() || mp.name.startsWith(".")) continue;
-      const mpDir = path.join(claudeCacheDir, mp.name);
-      const plugs = await fs.readdir(mpDir, { withFileTypes: true }).catch(() => []);
+      const mpDir = NodePath.join(claudeCacheDir, mp.name);
+      const plugs = await NodeFSP.readdir(mpDir, { withFileTypes: true }).catch(() => []);
       for (const pl of plugs) {
         if (!pl.isDirectory() || pl.name.startsWith(".")) continue;
         candidates.push({
-          dirPath: path.join(mpDir, pl.name),
+          dirPath: NodePath.join(mpDir, pl.name),
           fallbackSlug: pl.name,
           source: "claude-plugin",
           groupDirName: "claude-code",
@@ -950,15 +953,15 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
   }
 
   // C. Plugin-structured directories inside ~/.claude/skills (e.g. paradev, superset)
-  const claudeSkillsDir = path.join(home, ".claude", "skills");
+  const claudeSkillsDir = NodePath.join(home, ".claude", "skills");
   if (await pathExists(claudeSkillsDir)) {
-    const entries = await fs.readdir(claudeSkillsDir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(claudeSkillsDir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "synced") continue;
-      const full = path.join(claudeSkillsDir, entry.name);
+      const full = NodePath.join(claudeSkillsDir, entry.name);
       if (
-        (await pathExists(path.join(full, ".claude-plugin", "plugin.json"))) ||
-        (await pathExists(path.join(full, "plugin.json")))
+        (await pathExists(NodePath.join(full, ".claude-plugin", "plugin.json"))) ||
+        (await pathExists(NodePath.join(full, "plugin.json")))
       ) {
         candidates.push({
           dirPath: full,
@@ -971,22 +974,22 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
   }
 
   // D. Claude Desktop App RPM plugins + built-in skills-plugin
-  const lamDir = path.join(home, ".config", "Claude", "local-agent-mode-sessions");
+  const lamDir = NodePath.join(home, ".config", "Claude", "local-agent-mode-sessions");
   if (await pathExists(lamDir)) {
     const walkLam = async (dir: string, depth: number) => {
       if (depth > 4) return;
-      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      const entries = await NodeFSP.readdir(dir, { withFileTypes: true }).catch(() => []);
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name.startsWith("local_")) {
           continue;
         }
-        const full = path.join(dir, entry.name);
+        const full = NodePath.join(dir, entry.name);
         if (entry.name === "rpm") {
-          const rpmPlugs = await fs.readdir(full, { withFileTypes: true }).catch(() => []);
+          const rpmPlugs = await NodeFSP.readdir(full, { withFileTypes: true }).catch(() => []);
           for (const rp of rpmPlugs) {
             if (!rp.isDirectory() || rp.name.startsWith(".")) continue;
             candidates.push({
-              dirPath: path.join(full, rp.name),
+              dirPath: NodePath.join(full, rp.name),
               fallbackSlug: rp.name,
               source: "claude-app",
               groupDirName: "claude-app",
@@ -995,8 +998,8 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
           continue;
         }
         if (
-          (await pathExists(path.join(full, ".claude-plugin", "plugin.json"))) &&
-          full.includes(`${path.sep}skills-plugin${path.sep}`)
+          (await pathExists(NodePath.join(full, ".claude-plugin", "plugin.json"))) &&
+          full.includes(`${NodePath.sep}skills-plugin${NodePath.sep}`)
         ) {
           candidates.push({
             dirPath: full,
@@ -1013,19 +1016,19 @@ async function discoverClaudePluginCandidates(): Promise<ClaudePluginCandidate[]
   }
 
   // E. Claude synced account plugins (~/.claude/plugins/synced/<bucket>/<plugin>)
-  const syncedPlugsDir = path.join(home, ".claude", "plugins", "synced");
+  const syncedPlugsDir = NodePath.join(home, ".claude", "plugins", "synced");
   if (await pathExists(syncedPlugsDir)) {
-    const buckets = await fs.readdir(syncedPlugsDir, { withFileTypes: true }).catch(() => []);
+    const buckets = await NodeFSP.readdir(syncedPlugsDir, { withFileTypes: true }).catch(() => []);
     for (const bucket of buckets) {
       if (!bucket.isDirectory() || bucket.name.startsWith(".")) continue;
-      const bDir = path.join(syncedPlugsDir, bucket.name);
-      const plugs = await fs.readdir(bDir, { withFileTypes: true }).catch(() => []);
+      const bDir = NodePath.join(syncedPlugsDir, bucket.name);
+      const plugs = await NodeFSP.readdir(bDir, { withFileTypes: true }).catch(() => []);
       for (const pl of plugs) {
         if (!pl.isDirectory() || pl.name.startsWith(".")) continue;
-        const full = path.join(bDir, pl.name);
+        const full = NodePath.join(bDir, pl.name);
         if (
-          (await pathExists(path.join(full, ".claude-plugin", "plugin.json"))) ||
-          (await pathExists(path.join(full, "plugin.json")))
+          (await pathExists(NodePath.join(full, ".claude-plugin", "plugin.json"))) ||
+          (await pathExists(NodePath.join(full, "plugin.json")))
         ) {
           candidates.push({
             dirPath: full,
@@ -1076,10 +1079,10 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
   // 1. T3 Code's own plugins directory (~/.t3/plugins)
   const t3PluginsDir = getT3PluginsDir(baseDir);
   if (await pathExists(t3PluginsDir)) {
-    const topEntries = await fs.readdir(t3PluginsDir, { withFileTypes: true }).catch(() => []);
+    const topEntries = await NodeFSP.readdir(t3PluginsDir, { withFileTypes: true }).catch(() => []);
     for (const top of topEntries) {
       if (!top.isDirectory() || top.name.startsWith(".")) continue;
-      const topPath = path.join(t3PluginsDir, top.name);
+      const topPath = NodePath.join(t3PluginsDir, top.name);
       const sourceForGroup: T3PluginSource =
         top.name === "app"
           ? "t3-app"
@@ -1100,9 +1103,9 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
                         : "t3-local";
 
       const isDirectPlugin =
-        (await pathExists(path.join(topPath, ".codex-plugin", "plugin.json"))) ||
-        (await pathExists(path.join(topPath, ".claude-plugin", "plugin.json"))) ||
-        (await pathExists(path.join(topPath, "plugin.json")));
+        (await pathExists(NodePath.join(topPath, ".codex-plugin", "plugin.json"))) ||
+        (await pathExists(NodePath.join(topPath, ".claude-plugin", "plugin.json"))) ||
+        (await pathExists(NodePath.join(topPath, "plugin.json")));
       if (isDirectPlugin) {
         register(
           await loadPluginFromDirectory({
@@ -1114,12 +1117,12 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
           }),
         );
       } else {
-        const children = await fs.readdir(topPath, { withFileTypes: true }).catch(() => []);
+        const children = await NodeFSP.readdir(topPath, { withFileTypes: true }).catch(() => []);
         for (const child of children) {
           if (!child.isDirectory() || child.name.startsWith(".")) continue;
           register(
             await loadPluginFromDirectory({
-              dirPath: path.join(topPath, child.name),
+              dirPath: NodePath.join(topPath, child.name),
               fallbackSlug: child.name,
               source: sourceForGroup,
               installedInT3: true,
@@ -1134,12 +1137,12 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
   // 2. Live discovery from Codex & ChatGPT directories
   for (const src of codexPluginSourceDirs()) {
     if (!(await pathExists(src.dir))) continue;
-    const entries = await fs.readdir(src.dir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(src.dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
       register(
         await loadPluginFromDirectory({
-          dirPath: path.join(src.dir, entry.name),
+          dirPath: NodePath.join(src.dir, entry.name),
           fallbackSlug: entry.name,
           source: src.source,
           installedInT3: false,
@@ -1151,14 +1154,16 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
 
   // 3. Live discovery from ~/.gemini/config/plugins
   const home = getRealHomeDir();
-  const geminiPluginsDir = path.join(home, ".gemini", "config", "plugins");
+  const geminiPluginsDir = NodePath.join(home, ".gemini", "config", "plugins");
   if (await pathExists(geminiPluginsDir)) {
-    const entries = await fs.readdir(geminiPluginsDir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(geminiPluginsDir, { withFileTypes: true }).catch(
+      () => [],
+    );
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
       register(
         await loadPluginFromDirectory({
-          dirPath: path.join(geminiPluginsDir, entry.name),
+          dirPath: NodePath.join(geminiPluginsDir, entry.name),
           fallbackSlug: entry.name,
           source: "gemini-plugin",
           installedInT3: false,
@@ -1187,7 +1192,7 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
     register(
       await loadPluginFromDirectory({
         dirPath: customPath,
-        fallbackSlug: path.basename(customPath),
+        fallbackSlug: NodePath.basename(customPath),
         source: "t3-local",
         installedInT3: true,
         state,
@@ -1270,8 +1275,8 @@ function originLabelForPluginSource(source: T3PluginSource): string {
 
 export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationResult> {
   const t3PluginsDir = getT3PluginsDir(baseDir);
-  const appPluginsDir = path.join(t3PluginsDir, "app");
-  await fs.mkdir(appPluginsDir, { recursive: true });
+  const appPluginsDir = NodePath.join(t3PluginsDir, "app");
+  await NodeFSP.mkdir(appPluginsDir, { recursive: true });
   const state = await loadState(baseDir);
   const home = getRealHomeDir();
   const now = new Date().toISOString();
@@ -1279,7 +1284,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
   let migratedPluginsCount = 0;
 
   const copyFilter = (srcPath: string): boolean => {
-    const base = path.basename(srcPath);
+    const base = NodePath.basename(srcPath);
     return (
       base !== ".git" &&
       base !== ".in_use" &&
@@ -1305,13 +1310,13 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
       state,
     });
     if (!parsed) return;
-    const destDir = path.join(appPluginsDir, parsed.record.id);
-    const originMetaPath = path.join(destDir, ".t3-app-origin.json");
+    const destDir = NodePath.join(appPluginsDir, parsed.record.id);
+    const originMetaPath = NodePath.join(destDir, ".t3-app-origin.json");
     if (await pathExists(originMetaPath)) {
       return;
     }
     if (!(await pathExists(destDir))) {
-      await fs.cp(resolvedRoot, destDir, {
+      await NodeFSP.cp(resolvedRoot, destDir, {
         recursive: true,
         force: true,
         dereference: false,
@@ -1319,32 +1324,30 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
         filter: copyFilter,
       });
     }
-    await fs
-      .writeFile(
-        originMetaPath,
-        `${JSON.stringify(
-          {
-            originProvider: originLabelForPluginSource(source),
-            originalSource: source,
-            originalPath: resolvedRoot,
-            migratedAt: now,
-          },
-          null,
-          2,
-        )}\n`,
-        "utf8",
-      )
-      .catch(() => undefined);
+    await NodeFSP.writeFile(
+      originMetaPath,
+      `${JSON.stringify(
+        {
+          originProvider: originLabelForPluginSource(source),
+          originalSource: source,
+          originalPath: resolvedRoot,
+          migratedAt: now,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    ).catch(() => undefined);
     migratedPluginsCount += 1;
   };
 
   // 1. Promote ALL Codex & ChatGPT plugins into ~/.t3/plugins/app/<id>
   for (const src of codexPluginSourceDirs()) {
     if (!(await pathExists(src.dir))) continue;
-    const entries = await fs.readdir(src.dir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(src.dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      await promotePluginDir(path.join(src.dir, entry.name), entry.name, src.source);
+      await promotePluginDir(NodePath.join(src.dir, entry.name), entry.name, src.source);
     }
   }
 
@@ -1354,12 +1357,18 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
   }
 
   // 3. Promote ALL Gemini / Antigravity plugins
-  const geminiPluginsDir = path.join(home, ".gemini", "config", "plugins");
+  const geminiPluginsDir = NodePath.join(home, ".gemini", "config", "plugins");
   if (await pathExists(geminiPluginsDir)) {
-    const entries = await fs.readdir(geminiPluginsDir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(geminiPluginsDir, { withFileTypes: true }).catch(
+      () => [],
+    );
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      await promotePluginDir(path.join(geminiPluginsDir, entry.name), entry.name, "gemini-plugin");
+      await promotePluginDir(
+        NodePath.join(geminiPluginsDir, entry.name),
+        entry.name,
+        "gemini-plugin",
+      );
     }
   }
 
@@ -1373,12 +1382,12 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
     { dir: "claude-app", source: "claude-app" },
   ];
   for (const bucket of legacyBuckets) {
-    const bucketDir = path.join(t3PluginsDir, bucket.dir);
+    const bucketDir = NodePath.join(t3PluginsDir, bucket.dir);
     if (!(await pathExists(bucketDir))) continue;
-    const entries = await fs.readdir(bucketDir, { withFileTypes: true }).catch(() => []);
+    const entries = await NodeFSP.readdir(bucketDir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      await promotePluginDir(path.join(bucketDir, entry.name), entry.name, bucket.source);
+      await promotePluginDir(NodePath.join(bucketDir, entry.name), entry.name, bucket.source);
     }
   }
 
@@ -1509,8 +1518,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
         authType = "oauth";
       }
 
-      const isEnabled =
-        def.disabled === true || def.enabled === false ? false : defaultEnabled;
+      const isEnabled = def.disabled === true || def.enabled === false ? false : defaultEnabled;
 
       promoteMcpCandidate({
         name,
@@ -1532,7 +1540,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
   };
 
   // 5b. Claude Code (~/.claude.json top-level + project-scoped)
-  const claudeJson = await readJsonSafe(path.join(home, ".claude.json"));
+  const claudeJson = await readJsonSafe(NodePath.join(home, ".claude.json"));
   if (claudeJson) {
     if (claudeJson.mcpServers && typeof claudeJson.mcpServers === "object") {
       ingestJsonMcpMap(
@@ -1552,7 +1560,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
           ingestJsonMcpMap(
             proj.mcpServers as Record<string, unknown>,
             "migrated-claude",
-            `Claude (${path.basename(projPath) || "project"})`,
+            `Claude (${NodePath.basename(projPath) || "project"})`,
             true,
           );
         }
@@ -1561,9 +1569,9 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
   }
 
   // 5c. Codex (~/.codex/config.toml)
-  const codexTomlPath = path.join(home, ".codex", "config.toml");
+  const codexTomlPath = NodePath.join(home, ".codex", "config.toml");
   if (await pathExists(codexTomlPath)) {
-    const raw = await fs.readFile(codexTomlPath, "utf8").catch(() => "");
+    const raw = await NodeFSP.readFile(codexTomlPath, "utf8").catch(() => "");
     for (const mcp of parseTomlMcpServers(raw)) {
       const isCodexInternal = mcp.name === "node_repl";
       const transport: T3AppMcpTransport = mcp.url ? "http" : "stdio";
@@ -1600,27 +1608,27 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
     readonly detail: string;
   }> = [
     {
-      file: path.join(home, ".config", "Claude", "claude_desktop_config.json"),
+      file: NodePath.join(home, ".config", "Claude", "claude_desktop_config.json"),
       origin: "migrated-claude-app",
       detail: "Claude Desktop",
     },
     {
-      file: path.join(home, ".gemini", "settings.json"),
+      file: NodePath.join(home, ".gemini", "settings.json"),
       origin: "migrated-gemini",
       detail: "Gemini / AGY",
     },
     {
-      file: path.join(home, ".kimi", "mcp.json"),
+      file: NodePath.join(home, ".kimi", "mcp.json"),
       origin: "migrated-kimi",
       detail: "Kimi Code",
     },
     {
-      file: path.join(home, ".config", "opencode", "opencode.json"),
+      file: NodePath.join(home, ".config", "opencode", "opencode.json"),
       origin: "migrated-opencode",
       detail: "OpenCode",
     },
     {
-      file: path.join(home, ".config", "opencode", "config.json"),
+      file: NodePath.join(home, ".config", "opencode", "config.json"),
       origin: "migrated-opencode",
       detail: "OpenCode",
     },
@@ -1648,7 +1656,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
       const transport: T3AppMcpTransport = mcp.type === "stdio" ? "stdio" : "http";
       const resolvedCommand =
         mcp.command && mcp.command.startsWith("./")
-          ? path.resolve(p.rootPath, mcp.command)
+          ? NodePath.resolve(p.rootPath, mcp.command)
           : mcp.command;
       promoteMcpCandidate({
         name: mcp.name,
@@ -1691,9 +1699,7 @@ export async function migrateAllToT3App(baseDir: string): Promise<T3MigrationRes
   };
 }
 
-export async function syncCodexPluginsToT3(
-  baseDir: string,
-): Promise<T3MigrationResult> {
+export async function syncCodexPluginsToT3(baseDir: string): Promise<T3MigrationResult> {
   return migrateAllToT3App(baseDir);
 }
 
@@ -1702,8 +1708,8 @@ export async function installLocalPlugin(
   sourceDirectoryPath: string,
 ): Promise<{ readonly installedPluginId: string; readonly catalog: T3PluginsCatalogResponse }> {
   const expanded = sourceDirectoryPath.startsWith("~/")
-    ? path.join(getRealHomeDir(), sourceDirectoryPath.slice(2))
-    : path.resolve(sourceDirectoryPath);
+    ? NodePath.join(getRealHomeDir(), sourceDirectoryPath.slice(2))
+    : NodePath.resolve(sourceDirectoryPath);
   const resolvedRoot = await resolvePluginRootDir(expanded);
   if (!resolvedRoot) {
     throw new Error(
@@ -1713,7 +1719,7 @@ export async function installLocalPlugin(
   const state = await loadState(baseDir);
   const parsed = await loadPluginFromDirectory({
     dirPath: resolvedRoot,
-    fallbackSlug: path.basename(expanded),
+    fallbackSlug: NodePath.basename(expanded),
     source: "t3-local",
     installedInT3: true,
     state,
@@ -1721,10 +1727,10 @@ export async function installLocalPlugin(
   if (!parsed) {
     throw new Error(`Could not read plugin metadata from '${expanded}'.`);
   }
-  const destDir = path.join(getT3PluginsDir(baseDir), "local", parsed.record.id);
-  await fs.mkdir(path.dirname(destDir), { recursive: true });
-  await fs.rm(destDir, { recursive: true, force: true });
-  await fs.cp(resolvedRoot, destDir, { recursive: true, force: true });
+  const destDir = NodePath.join(getT3PluginsDir(baseDir), "local", parsed.record.id);
+  await NodeFSP.mkdir(NodePath.dirname(destDir), { recursive: true });
+  await NodeFSP.rm(destDir, { recursive: true, force: true });
+  await NodeFSP.cp(resolvedRoot, destDir, { recursive: true, force: true });
   state.enabledById[parsed.record.id] = true;
   await saveState(baseDir, state);
   return {
@@ -1755,8 +1761,8 @@ export async function createCustomPlugin(
     .map((p) => p.trim())
     .filter((p) => p.length > 0);
 
-  const destDir = path.join(getT3PluginsDir(baseDir), "local", slug);
-  await fs.mkdir(path.join(destDir, ".codex-plugin"), { recursive: true });
+  const destDir = NodePath.join(getT3PluginsDir(baseDir), "local", slug);
+  await NodeFSP.mkdir(NodePath.join(destDir, ".codex-plugin"), { recursive: true });
 
   const hasMcp =
     input.mcpServer &&
@@ -1785,8 +1791,8 @@ export async function createCustomPlugin(
     },
   };
 
-  await fs.writeFile(
-    path.join(destDir, ".codex-plugin", "plugin.json"),
+  await NodeFSP.writeFile(
+    NodePath.join(destDir, ".codex-plugin", "plugin.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
     "utf8",
   );
@@ -1806,14 +1812,14 @@ export async function createCustomPlugin(
   for (const skill of skills) {
     const skillName = skill.name.trim() || slug;
     const skillFolder = normalizeSlug(skillName) || slug;
-    const skillDir = path.join(destDir, "skills", skillFolder);
-    await fs.mkdir(skillDir, { recursive: true });
+    const skillDir = NodePath.join(destDir, "skills", skillFolder);
+    await NodeFSP.mkdir(skillDir, { recursive: true });
     const safeDesc = (skill.description.trim() || shortDescription)
       .replace(/\r?\n/g, " ")
       .replace(/"/g, '\\"');
     const body = skill.instructions.trim() || `# ${skillName}\n\n${skill.description.trim()}`;
     const skillMd = `---\nname: ${skillName}\ndescription: "${safeDesc}"\n---\n\n${body}\n`;
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), skillMd, "utf8");
+    await NodeFSP.writeFile(NodePath.join(skillDir, "SKILL.md"), skillMd, "utf8");
   }
 
   // Write optional .mcp.json
@@ -1829,8 +1835,8 @@ export async function createCustomPlugin(
             type: input.mcpServer.type,
             url: input.mcpServer.url!.trim(),
           };
-    await fs.writeFile(
-      path.join(destDir, ".mcp.json"),
+    await NodeFSP.writeFile(
+      NodePath.join(destDir, ".mcp.json"),
       `${JSON.stringify({ mcpServers: { [mcpName]: mcpEntry } }, null, 2)}\n`,
       "utf8",
     );
@@ -1851,9 +1857,9 @@ export async function removeLocalPlugin(
   pluginId: string,
 ): Promise<T3PluginsCatalogResponse> {
   for (const group of ["app", "local", "store"]) {
-    const dir = path.join(getT3PluginsDir(baseDir), group, pluginId);
+    const dir = NodePath.join(getT3PluginsDir(baseDir), group, pluginId);
     if (await pathExists(dir)) {
-      await fs.rm(dir, { recursive: true, force: true });
+      await NodeFSP.rm(dir, { recursive: true, force: true });
     }
   }
   const state = await loadState(baseDir);
@@ -1870,8 +1876,8 @@ export async function readPluginIcon(
   const match = entries.find((e) => e.record.id === pluginId);
   if (!match?.iconPath) return null;
   try {
-    const bytes = new Uint8Array(await fs.readFile(match.iconPath));
-    const ext = path.extname(match.iconPath).toLowerCase();
+    const bytes = new Uint8Array(await NodeFSP.readFile(match.iconPath));
+    const ext = NodePath.extname(match.iconPath).toLowerCase();
     const mimeType =
       ext === ".svg"
         ? "image/svg+xml"
@@ -1897,16 +1903,12 @@ export async function readPluginSkillContent(
   const skill = match.record.skills.find((s) => s.name === skillName);
   if (!skill) return null;
   try {
-    const content = await fs.readFile(skill.path, "utf8");
+    const content = await NodeFSP.readFile(skill.path, "utf8");
     return { skill, content };
   } catch {
     return null;
   }
 }
-
-// ============================================================================
-// GLOBAL SKILLS REGISTRY (ALL skills across T3, Codex, Claude, Gemini, Agents)
-// ============================================================================
 
 export async function listAllGlobalSkills(baseDir: string): Promise<T3GlobalSkillsResponse> {
   const state = await loadState(baseDir);
@@ -1925,9 +1927,9 @@ export async function listAllGlobalSkills(baseDir: string): Promise<T3GlobalSkil
   if (await pathExists(t3SkillsDir)) {
     const files = await findSkillFiles(t3SkillsDir, 3);
     for (const file of files) {
-      const raw = await fs.readFile(file, "utf8").catch(() => "");
+      const raw = await NodeFSP.readFile(file, "utf8").catch(() => "");
       const fm = parseSkillFrontmatter(raw);
-      const name = fm.name || path.basename(path.dirname(file));
+      const name = fm.name || NodePath.basename(NodePath.dirname(file));
       const desc = fm.description || "Custom T3 skill";
       const id = `t3-local:${normalizeSlug(name)}`;
       addSkill({
@@ -1955,15 +1957,15 @@ export async function listAllGlobalSkills(baseDir: string): Promise<T3GlobalSkil
           ? "claude-app"
           : p.source === "claude-plugin" || p.source === "claude-official"
             ? "claude"
-            : p.source === "codex-bundled" || p.source === "codex-runtime" || p.source === "codex-curated"
+            : p.source === "codex-bundled" ||
+                p.source === "codex-runtime" ||
+                p.source === "codex-curated"
               ? "codex"
               : "t3-plugin";
     for (const skill of p.skills) {
       const id = `${src}:${p.id}:${normalizeSlug(skill.name)}`;
       const enabled =
-        typeof state.skillEnabledById[id] === "boolean"
-          ? state.skillEnabledById[id]!
-          : p.enabled;
+        typeof state.skillEnabledById[id] === "boolean" ? state.skillEnabledById[id]! : p.enabled;
       addSkill({
         id,
         name: skill.name,
@@ -1984,14 +1986,18 @@ export async function listAllGlobalSkills(baseDir: string): Promise<T3GlobalSkil
     readonly source: T3GlobalSkillSource;
     readonly owner: string;
   }> = [
-    { dir: path.join(home, ".claude", "skills"), source: "claude", owner: "Claude Code Skills" },
     {
-      dir: path.join(home, ".config", "Claude", "local-agent-mode-sessions", "skills-plugin"),
+      dir: NodePath.join(home, ".claude", "skills"),
+      source: "claude",
+      owner: "Claude Code Skills",
+    },
+    {
+      dir: NodePath.join(home, ".config", "Claude", "local-agent-mode-sessions", "skills-plugin"),
       source: "claude-app",
       owner: "Claude Desktop App",
     },
-    { dir: path.join(home, ".agents", "skills"), source: "agents", owner: "Shared Agents" },
-    { dir: path.join(home, ".codex", "skills"), source: "codex", owner: "Codex Skills" },
+    { dir: NodePath.join(home, ".agents", "skills"), source: "agents", owner: "Shared Agents" },
+    { dir: NodePath.join(home, ".codex", "skills"), source: "codex", owner: "Codex Skills" },
     { dir: "/usr/lib/chatgpt/resources/skills", source: "codex", owner: "ChatGPT Built-in" },
     { dir: "/run/media/okaab/Storage/Projects/skills", source: "projects", owner: "Projects" },
   ];
@@ -2000,9 +2006,9 @@ export async function listAllGlobalSkills(baseDir: string): Promise<T3GlobalSkil
     if (!(await pathExists(root.dir))) continue;
     const files = await findSkillFiles(root.dir, 4);
     for (const file of files) {
-      const raw = await fs.readFile(file, "utf8").catch(() => "");
+      const raw = await NodeFSP.readFile(file, "utf8").catch(() => "");
       const fm = parseSkillFrontmatter(raw);
-      const name = fm.name || path.basename(path.dirname(file));
+      const name = fm.name || NodePath.basename(NodePath.dirname(file));
       const desc = fm.description || `${root.owner} skill`;
       const id = `${root.source}:standalone:${normalizeSlug(name)}`;
       addSkill({
@@ -2056,7 +2062,7 @@ export async function readGlobalSkillContent(
   const match = skills.find((s) => s.id === skillId);
   if (!match) return null;
   try {
-    const content = await fs.readFile(match.path, "utf8");
+    const content = await NodeFSP.readFile(match.path, "utf8");
     return { skill: match, content };
   } catch {
     return null;
@@ -2078,10 +2084,10 @@ export async function createStandaloneSkill(
   const desc = input.description.trim() || `${name} skill`;
   const safeDesc = desc.replace(/\r?\n/g, " ").replace(/"/g, '\\"');
   const body = input.instructions.trim() || `# ${name}\n\n${desc}`;
-  const dir = path.join(getT3SkillsDir(baseDir), slug);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(
-    path.join(dir, "SKILL.md"),
+  const dir = NodePath.join(getT3SkillsDir(baseDir), slug);
+  await NodeFSP.mkdir(dir, { recursive: true });
+  await NodeFSP.writeFile(
+    NodePath.join(dir, "SKILL.md"),
     `---\nname: ${name}\ndescription: "${safeDesc}"\n---\n\n${body}\n`,
     "utf8",
   );
@@ -2098,9 +2104,9 @@ export async function removeStandaloneSkill(
 ): Promise<T3GlobalSkillsResponse> {
   if (skillId.startsWith("t3-local:")) {
     const slug = skillId.slice("t3-local:".length);
-    const dir = path.join(getT3SkillsDir(baseDir), slug);
+    const dir = NodePath.join(getT3SkillsDir(baseDir), slug);
     if (await pathExists(dir)) {
-      await fs.rm(dir, { recursive: true, force: true });
+      await NodeFSP.rm(dir, { recursive: true, force: true });
     }
   }
   const state = await loadState(baseDir);
@@ -2108,10 +2114,6 @@ export async function removeStandaloneSkill(
   await saveState(baseDir, state);
   return listAllGlobalSkills(baseDir);
 }
-
-// ============================================================================
-// GLOBAL MCP SERVERS REGISTRY (ALL MCPs across Codex, Claude, Gemini, Plugins)
-// ============================================================================
 
 interface ParsedTomlMcpServer {
   name: string;
@@ -2152,13 +2154,7 @@ function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
         currentName = mcpMatch[1].replace(/^["']|["']$/g, "");
         const sub = mcpMatch[2]?.trim();
         subTable =
-          sub === "env"
-            ? "env"
-            : sub === "http_headers"
-              ? "http_headers"
-              : sub
-                ? "other"
-                : null;
+          sub === "env" ? "env" : sub === "http_headers" ? "http_headers" : sub ? "other" : null;
         if (!servers.has(currentName)) {
           servers.set(currentName, { name: currentName });
         }
@@ -2178,9 +2174,9 @@ function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
         const val = kvMatch[3];
         if (key && val !== undefined) {
           if (subTable === "env") {
-            entry.env = { ...(entry.env ?? {}), [key]: val };
+            entry.env = { ...entry.env, [key]: val };
           } else {
-            entry.httpHeaders = { ...(entry.httpHeaders ?? {}), [key]: val };
+            entry.httpHeaders = { ...entry.httpHeaders, [key]: val };
           }
         }
       }
@@ -2198,9 +2194,8 @@ function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
     if (bearerEnvMatch?.[1]) entry.bearerTokenEnvVar = bearerEnvMatch[1];
     const enabledMatch = /^enabled\s*=\s*(true|false)/.exec(line);
     if (enabledMatch?.[1]) entry.enabled = enabledMatch[1] === "true";
-    const timeoutMatch = /^(?:tool_timeout_sec|startup_timeout_sec)\s*=\s*([0-9]+(?:\.[0-9]+)?)/.exec(
-      line,
-    );
+    const timeoutMatch =
+      /^(?:tool_timeout_sec|startup_timeout_sec)\s*=\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
     if (timeoutMatch?.[1]) {
       const secs = Number(timeoutMatch[1]);
       if (Number.isFinite(secs) && secs > 0) entry.timeoutMs = Math.round(secs * 1000);
@@ -2213,14 +2208,14 @@ function parseTomlMcpServers(tomlContent: string): ParsedTomlMcpServer[] {
     if (inlineHeadersMatch?.[1] !== undefined) {
       const parsed = parseInlineTomlStringMap(inlineHeadersMatch[1]);
       if (Object.keys(parsed).length > 0) {
-        entry.httpHeaders = { ...(entry.httpHeaders ?? {}), ...parsed };
+        entry.httpHeaders = { ...entry.httpHeaders, ...parsed };
       }
     }
     const inlineEnvMatch = /^env\s*=\s*\{([^}]*)\}/.exec(line);
     if (inlineEnvMatch?.[1] !== undefined) {
       const parsed = parseInlineTomlStringMap(inlineEnvMatch[1]);
       if (Object.keys(parsed).length > 0) {
-        entry.env = { ...(entry.env ?? {}), ...parsed };
+        entry.env = { ...entry.env, ...parsed };
       }
     }
   }
@@ -2347,9 +2342,9 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
   }
 
   // 4. Un-migrated Codex config.toml (~/.codex/config.toml)
-  const codexTomlPath = path.join(home, ".codex", "config.toml");
+  const codexTomlPath = NodePath.join(home, ".codex", "config.toml");
   if (await pathExists(codexTomlPath)) {
-    const raw = await fs.readFile(codexTomlPath, "utf8").catch(() => "");
+    const raw = await NodeFSP.readFile(codexTomlPath, "utf8").catch(() => "");
     for (const mcp of parseTomlMcpServers(raw)) {
       const id = `codex:config:${normalizeSlug(mcp.name)}`;
       registerMcp({
@@ -2375,16 +2370,20 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
     readonly source: T3GlobalMcpSource;
     readonly owner: string;
   }> = [
-    { file: path.join(home, ".claude.json"), source: "claude", owner: "Claude Code" },
+    { file: NodePath.join(home, ".claude.json"), source: "claude", owner: "Claude Code" },
     {
-      file: path.join(home, ".config", "Claude", "claude_desktop_config.json"),
+      file: NodePath.join(home, ".config", "Claude", "claude_desktop_config.json"),
       source: "claude-app",
       owner: "Claude Desktop",
     },
-    { file: path.join(home, ".gemini", "settings.json"), source: "gemini", owner: "Gemini CLI" },
-    { file: path.join(home, ".kimi", "mcp.json"), source: "kimi", owner: "Kimi Code" },
     {
-      file: path.join(home, ".config", "opencode", "opencode.json"),
+      file: NodePath.join(home, ".gemini", "settings.json"),
+      source: "gemini",
+      owner: "Gemini CLI",
+    },
+    { file: NodePath.join(home, ".kimi", "mcp.json"), source: "kimi", owner: "Kimi Code" },
+    {
+      file: NodePath.join(home, ".config", "opencode", "opencode.json"),
       source: "opencode",
       owner: "OpenCode",
     },
@@ -2464,7 +2463,7 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
           registerJsonMcpMap(
             proj.mcpServers as Record<string, unknown>,
             "claude",
-            `Claude (${path.basename(projPath) || "project"})`,
+            `Claude (${NodePath.basename(projPath) || "project"})`,
             js.file,
           );
         }
@@ -2570,9 +2569,7 @@ export async function upsertAppMcpServer(
   const authType: T3AppMcpAuthType = input.authType ?? existing?.authType ?? "none";
 
   const bearerToken =
-    authType === "bearer"
-      ? input.bearerToken?.trim() || existing?.bearerToken
-      : undefined;
+    authType === "bearer" ? input.bearerToken?.trim() || existing?.bearerToken : undefined;
   const bearerTokenEnvVar =
     authType === "env-bearer"
       ? input.bearerTokenEnvVar?.trim() || existing?.bearerTokenEnvVar
@@ -2582,14 +2579,10 @@ export async function upsertAppMcpServer(
       ? input.apiKeyHeader?.trim() || existing?.apiKeyHeader || "X-API-Key"
       : undefined;
   const apiKeyValue =
-    authType === "api-key"
-      ? input.apiKeyValue?.trim() || existing?.apiKeyValue
-      : undefined;
+    authType === "api-key" ? input.apiKeyValue?.trim() || existing?.apiKeyValue : undefined;
 
   const headers =
-    input.headers !== undefined
-      ? normalizeCleanStringMap(input.headers)
-      : existing?.headers;
+    input.headers !== undefined ? normalizeCleanStringMap(input.headers) : existing?.headers;
   const headersHelper =
     input.headersHelper !== undefined
       ? input.headersHelper.trim() || undefined
@@ -2626,7 +2619,9 @@ export async function upsertAppMcpServer(
     ...(transport === "stdio" && args && args.length > 0 ? { args } : {}),
     ...(transport === "stdio" && input.cwd?.trim() ? { cwd: input.cwd.trim() } : {}),
     ...(transport === "stdio" && env ? { env } : {}),
-    ...(typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+    ...(typeof input.timeoutMs === "number" &&
+    Number.isFinite(input.timeoutMs) &&
+    input.timeoutMs > 0
       ? { timeoutMs: Math.round(input.timeoutMs) }
       : existing?.timeoutMs
         ? { timeoutMs: existing.timeoutMs }
@@ -2682,20 +2677,20 @@ export async function removeCustomMcpServer(
 
 async function resolveExecutableAsync(cmd: string): Promise<string | null> {
   if (!cmd) return null;
-  if (path.isAbsolute(cmd)) {
+  if (NodePath.isAbsolute(cmd)) {
     try {
-      await fs.access(cmd, 0o1);
+      await NodeFSP.access(cmd, 0o1);
       return cmd;
     } catch {
       return null;
     }
   }
   const pathEnv = process.env.PATH || "";
-  for (const dir of pathEnv.split(path.delimiter)) {
+  for (const dir of pathEnv.split(NodePath.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, cmd);
+    const candidate = NodePath.join(dir, cmd);
     try {
-      await fs.access(candidate, 0o1);
+      await NodeFSP.access(candidate, 0o1);
       return candidate;
     } catch {
       // continue
@@ -2773,7 +2768,9 @@ export async function testAppMcpConnection(
     ...(input.apiKeyValue?.trim() || existing?.apiKeyValue
       ? { apiKeyValue: input.apiKeyValue?.trim() || existing?.apiKeyValue }
       : {}),
-    ...(input.headers ?? existing?.headers ? { headers: input.headers ?? existing?.headers } : {}),
+    ...((input.headers ?? existing?.headers)
+      ? { headers: input.headers ?? existing?.headers }
+      : {}),
     ...(input.headersHelper?.trim() || existing?.headersHelper
       ? { headersHelper: input.headersHelper?.trim() || existing?.headersHelper }
       : {}),
@@ -2815,7 +2812,7 @@ export async function testAppMcpConnection(
         needsAuth: true,
         status: response.status,
         latencyMs,
-        message: `Endpoint reachable (HTTP ${response.status}) — requires authentication (OAuth / Bearer / API Key).`,
+        message: `Endpoint reachable (HTTP ${response.status}). Requires authentication (OAuth / Bearer / API Key).`,
       };
     }
 
@@ -2845,7 +2842,7 @@ export async function testAppMcpConnection(
             needsAuth: true,
             status: getRes.status,
             latencyMs: totalMs,
-            message: `SSE endpoint reachable (HTTP ${getRes.status}) — requires authentication.`,
+            message: `SSE endpoint reachable (HTTP ${getRes.status}). Requires authentication.`,
           };
         }
       } finally {
@@ -2906,10 +2903,6 @@ export async function testAppMcpConnection(
     clearTimeout(timeoutHandle);
   }
 }
-
-// ============================================================================
-// PROMPT ENRICHMENT FOR ACTIVE PLUGINS, SKILLS ($skill), AND MCPs (@mcp:name)
-// ============================================================================
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2986,13 +2979,13 @@ export async function enrichPromptWithActivePlugins(
         for (const skill of plugin.skills.slice(0, 3)) {
           if (remainingBytes <= 1024) break;
           try {
-            const content = await fs.readFile(skill.path, "utf8");
+            const content = await NodeFSP.readFile(skill.path, "utf8");
             const slice = content.slice(0, Math.min(MAX_INJECTED_SKILL_BYTES, remainingBytes));
             remainingBytes -= slice.length;
             injectedSkillPaths.add(skill.path);
             lines.push(`\n### Skill Instructions: ${skill.name}\n${slice}`);
             if (content.length > slice.length) {
-              lines.push(`\n[Truncated — read full instructions from ${skill.path}]`);
+              lines.push(`\n[Truncated: read full instructions from ${skill.path}]`);
             }
           } catch {
             // ignore
@@ -3035,13 +3028,15 @@ export async function enrichPromptWithActivePlugins(
       );
       if (!sPattern.test(prompt)) continue;
       try {
-        const content = await fs.readFile(skill.path, "utf8");
+        const content = await NodeFSP.readFile(skill.path, "utf8");
         const slice = content.slice(0, Math.min(MAX_INJECTED_SKILL_BYTES, remainingBytes));
         remainingBytes -= slice.length;
         injectedSkillPaths.add(skill.path);
         sections.push(
           `## Skill: $${skill.name} (${skill.ownerName})\nFile: ${skill.path}\n\n${slice}${
-            content.length > slice.length ? `\n\n[Truncated — read full instructions from ${skill.path}]` : ""
+            content.length > slice.length
+              ? `\n\n[Truncated: read full instructions from ${skill.path}]`
+              : ""
           }`,
         );
       } catch {
