@@ -1,9 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off
 // oxlint-disable effecttsgo/node-builtin-import -- Spawns the embedded Python scripts against a mock HTTP MCP daemon.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
-import type { AddressInfo } from "node:net";
+import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
@@ -128,7 +127,7 @@ async function startMockDaemon(): Promise<MockDaemon> {
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = server.address() as AddressInfo;
+  const { port } = server.address() as NodeNet.AddressInfo;
   return {
     url: `http://127.0.0.1:${port}/mcp`,
     calls,
@@ -143,7 +142,7 @@ async function startMockDaemon(): Promise<MockDaemon> {
 async function unusedPortUrl(): Promise<string> {
   const server = NodeHttp.createServer();
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = server.address() as AddressInfo;
+  const { port } = server.address() as NodeNet.AddressInfo;
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return `http://127.0.0.1:${port}/mcp`;
 }
@@ -189,6 +188,7 @@ class StdioMcp {
   ): Promise<RpcMessage> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      // oxlint-disable-next-line t3code/no-real-time-wait-in-tests, effecttsgo/global-timers -- Deadline so a hung Python child fails with its stderr instead of stalling the run.
       const timer = setTimeout(
         () => reject(new Error(`timed out waiting for ${method}; stderr:\n${this.stderr}`)),
         timeoutMs,

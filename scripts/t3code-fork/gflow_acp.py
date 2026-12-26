@@ -4,7 +4,7 @@
 Wraps `gflow` (ffroliva/gflow-cli) as a standard Agent Client Protocol (ACP) stdio
 provider so Google Flow appears as a first-class multi-account provider in T3 Code:
 - Dynamic model catalog pulled from `gflow models --profile <p> --json` (uses live Flow
-  catalog per account with static fallback — never artificially caps account capabilities)
+  catalog per account with static fallback; never artificially caps account capabilities)
 - Strict per-model ACP configOptions (`category: "model_config"` / `"thought_level"`) so
   image models (Nano Banana 3/2.1/Pro/Lite, Imagen 4) show image-native controls
   (Resolution 1K/2K/4K auto-upscale, all 14 aspect ratios, Outputs 1-4, Thinking level,
@@ -836,7 +836,7 @@ def extract_error_summary(stdout: str, stderr: str) -> str:
             err.get("detail"),
             err.get("remediation_hint"),
         ]
-        msg = " — ".join(str(p).strip() for p in parts if p)
+        msg = "; ".join(str(p).strip() for p in parts if p)
         if msg:
             return msg
     raw = (stderr or stdout or "").strip()
@@ -1546,7 +1546,7 @@ class GoogleFlowAgent:
                     }
                 )
 
-            # Video Upscale (works across ALL video models — 1080p, 4K Ultra, 720p, 270p GIF)
+            # Video Upscale (works across ALL video models: 1080p, 4K Ultra, 720p, 270p GIF)
             vid_upscale = str(session.get("video_upscale") or "none")
             if vid_upscale not in {v for v, _, _ in VIDEO_UPSCALE_OPTIONS}:
                 vid_upscale = "none"
@@ -1891,20 +1891,20 @@ class GoogleFlowAgent:
                 "- **Image models** (Nano Banana 3 / 2.1 / Pro / 2 Lite, Imagen 4): `Resolution` (`1K`, `2K Auto Upscale`, `4K Ultra Auto Upscale`), all 14 `Aspect Ratio`s, `Outputs` (1–4), `Thinking` (`Auto/Low/Medium/High`), `Mode` (`Image`, `RGBA Layers`, `Layered SVG`).\n"
                 "- **Video models** (Gemini Omni 1.2 Flash, Veo 3.1 Lite / LP): `Aspect Ratio` (`16:9`, `9:16`), full `Duration` (`Auto` or `3s–15s` / `4–8s`), `Gen Quality` (`Auto/720p/360p` on Omni), `Upscale` (`Off`, `1080p Full HD`, `4K Ultra`, `720p`, `270p GIF`), `Outputs` (1–4).\n\n"
                 "**Slash Commands:**\n"
-                "- `/upscale [image|video] [media_id] <2k|4k|1080p|720p|270p>` — upscale the last (or specified) image or video\n"
-                "- `/layers [path_or_uuid] [prompt]` — extract aligned transparent RGBA PNG layers\n"
-                "- `/svg <prompt>` — generate a structured layered SVG\n"
-                "- `/edit [video_path_or_uuid] <prompt>` — edit a video clip with a text prompt\n"
-                "- `/extend [video_path_or_uuid] <prompt>` — seamlessly extend a video clip\n"
-                "- `/voice <text>` — synthesize speech via `gflow voice tts`\n"
-                "- `/credits` — live Google Flow credit balance\n"
-                "- `/models` — refresh & show live models for this account\n"
-                "- `/capabilities` — full `gflow` capabilities matrix\n"
-                "- `/history [images|videos]` — list recent generated media with IDs\n"
-                "- `/characters [voices|project_id]` — list Flow Characters or TTS voice presets\n"
-                "- `/projects` — list Flow projects\n"
-                "- `/status` — verify Flow session status\n"
-                "- `/gflow <args...>` — run any `gflow` CLI command directly on this profile\n\n"
+                "- `/upscale [image|video] [media_id] <2k|4k|1080p|720p|270p>`: upscale the last (or specified) image or video\n"
+                "- `/layers [path_or_uuid] [prompt]`: extract aligned transparent RGBA PNG layers\n"
+                "- `/svg <prompt>`: generate a structured layered SVG\n"
+                "- `/edit [video_path_or_uuid] <prompt>`: edit a video clip with a text prompt\n"
+                "- `/extend [video_path_or_uuid] <prompt>`: seamlessly extend a video clip\n"
+                "- `/voice <text>`: synthesize speech via `gflow voice tts`\n"
+                "- `/credits`: live Google Flow credit balance\n"
+                "- `/models`: refresh & show live models for this account\n"
+                "- `/capabilities`: full `gflow` capabilities matrix\n"
+                "- `/history [images|videos]`: list recent generated media with IDs\n"
+                "- `/characters [voices|project_id]`: list Flow Characters or TTS voice presets\n"
+                "- `/projects`: list Flow projects\n"
+                "- `/status`: verify Flow session status\n"
+                "- `/gflow <args...>`: run any `gflow` CLI command directly on this profile\n\n"
                 "**Inline Directives (usable in any prompt):**\n"
                 "`start:/path.png` `end:/path.png` `ref:/path.png` `entity:<char_id>` `project:<id>` `project_name:\"Title\"` `instruction:\"...\"` `ui:classic|agentic|auto` `model:<alias>` `upscale:<2k|4k|1080p>`"
             )
@@ -1924,7 +1924,7 @@ class GoogleFlowAgent:
             if turn.cancelled.is_set():
                 return "cancelled"
             body = (out or err).strip()
-            update(session_id, "agent_message_chunk", f"**Google Flow Status (`{self.profile}`)** — exit `{rc}`\n\n```\n{body}\n```")
+            update(session_id, "agent_message_chunk", f"**Google Flow Status (`{self.profile}`)** (exit `{rc}`)\n\n```\n{body}\n```")
             return "end_turn"
 
         if low in ("/models", "/models refresh"):
@@ -2210,7 +2210,7 @@ class GoogleFlowAgent:
             if turn.cancelled.is_set():
                 return "cancelled"
             files = self._collect_outputs(out_dir, before_files, parse_gflow_json(out))
-            lines = [f"**`gflow {' '.join(cli_args)}`** — exit `{rc}`", ""]
+            lines = [f"**`gflow {' '.join(cli_args)}`** (exit `{rc}`)", ""]
             for fp in files:
                 fn = os.path.basename(fp)
                 lines.append(f"![{fn}]({fp})")
