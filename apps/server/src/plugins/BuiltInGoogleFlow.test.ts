@@ -6,7 +6,12 @@ import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vite-plus/test";
-import { ensureBuiltInGoogleFlowInstalled } from "./BuiltInGoogleFlow.ts";
+import {
+  ensureBuiltInGoogleFlowInstalled,
+  GFLOW_ACP_PY,
+  GFLOW_DIRECTOR_PY,
+  GFLOW_MCP_SERVER_PY,
+} from "./BuiltInGoogleFlow.ts";
 
 const SCRIPTS_DIR = NodePath.resolve(import.meta.dirname, "../../../../scripts/t3code-fork");
 const MCP_SERVER = NodePath.join(SCRIPTS_DIR, "gflow_mcp_server.py");
@@ -278,20 +283,12 @@ describe("Google Flow embedded scripts", () => {
   });
 
   it("embeds the current script sources in BuiltInGoogleFlow.ts", () => {
-    const ts = NodeFS.readFileSync(
-      NodePath.join(import.meta.dirname, "BuiltInGoogleFlow.ts"),
-      "utf8",
-    );
-    for (const [constName, file] of [
-      ["GFLOW_MCP_SERVER_PY", MCP_SERVER],
-      ["GFLOW_ACP_PY", ACP_BRIDGE],
-      ["GFLOW_DIRECTOR_PY", DIRECTOR],
+    for (const [constName, embedded, file] of [
+      ["GFLOW_MCP_SERVER_PY", GFLOW_MCP_SERVER_PY, MCP_SERVER],
+      ["GFLOW_ACP_PY", GFLOW_ACP_PY, ACP_BRIDGE],
+      ["GFLOW_DIRECTOR_PY", GFLOW_DIRECTOR_PY, DIRECTOR],
     ] as const) {
-      const prefix = `const ${constName} = `;
-      const line = ts.split("\n").find((l) => l.startsWith(prefix));
-      expect(line, constName).toBeDefined();
-      const literal = line!.slice(prefix.length, line!.endsWith(";") ? -1 : undefined);
-      expect(JSON.parse(literal) as string).toBe(NodeFS.readFileSync(file, "utf8"));
+      expect(embedded, constName).toBe(NodeFS.readFileSync(file, "utf8"));
     }
   });
 
