@@ -301,7 +301,7 @@ export function PluginsSettingsPanel() {
             </div>
             <p className="text-sm text-muted-foreground">
               Install from the full Codex &amp; Claude Store, manage all skills &amp; MCP servers,
-              or build your own plugin — invoke with{" "}
+              or build your own plugin. Invoke with{" "}
               <code className="rounded bg-muted px-1 py-0.5 text-xs">@Plugin</code>,{" "}
               <code className="rounded bg-muted px-1 py-0.5 text-xs">$skill</code>, or{" "}
               <code className="rounded bg-muted px-1 py-0.5 text-xs">@mcp:name</code>.

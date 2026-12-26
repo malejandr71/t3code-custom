@@ -552,7 +552,7 @@ export function CreateMcpDialog({
       await onSave(buildPayload());
       toastManager.add({
         title: isEditing ? `Updated "${name.trim()}"` : `Connected "${name.trim()}"`,
-        description: "Saved at T3 Code App level — active across all providers.",
+        description: "Saved at T3 Code App level, active across all providers.",
         type: "success",
       });
       onOpenChange(false);
@@ -755,7 +755,7 @@ export function CreateMcpDialog({
                             type="password"
                             placeholder={
                               isEditing && initialMcp?.envKeys?.includes(row.key)
-                                ? "(saved — leave blank to keep)"
+                                ? "(saved, leave blank to keep)"
                                 : "value"
                             }
                             className="flex-1 font-mono text-xs"
@@ -854,7 +854,7 @@ export function CreateMcpDialog({
                             className="font-mono text-xs"
                           />
                           <p className="text-[11px] text-muted-foreground">
-                            Matches Codex&apos;s <code>bearer_token_env_var</code> — reads the token
+                            Matches Codex&apos;s <code>bearer_token_env_var</code> and reads the token
                             from your shell environment at runtime.
                           </p>
                         </div>
@@ -933,7 +933,7 @@ export function CreateMcpDialog({
                                 type="password"
                                 placeholder={
                                   isEditing && initialMcp?.headerKeys?.includes(row.key)
-                                    ? "(saved — leave blank to keep)"
+                                    ? "(saved, leave blank to keep)"
                                     : "Header value"
                                 }
                                 className="flex-1 font-mono text-xs"

@@ -360,7 +360,7 @@ export function GlobalSkillsTab({
           })}
           {filtered.length > 150 ? (
             <p className="py-2 text-center text-xs text-muted-foreground">
-              Showing first 150 of {filtered.length} matching skills — use search to narrow down.
+              Showing first 150 of {filtered.length} matching skills. Use search to narrow down.
             </p>
           ) : null}
         </div>
