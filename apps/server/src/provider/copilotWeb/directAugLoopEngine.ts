@@ -121,6 +121,7 @@ export interface DirectAugLoopEngineOptions {
   readonly maxLanes?: number;
   readonly idleCloseMs?: number;
   readonly turnTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
   readonly log?: (line: string) => void;
   /** Test seam: override WebSocket creation (e.g. connect to a local mock server). */
   readonly createWebSocket?: (
@@ -158,12 +159,13 @@ interface PendingQuery {
   firstFrameAt?: number;
   frameCount: number;
   thoughtChunks: number;
+  realThoughtChunks: number;
   modelUsed?: string;
   effort?: string;
   responseId?: string;
   onDelta?: ((delta: string) => void) | undefined;
-  onThought?: ((thought: string) => void) | undefined;
-  /** Query-matched status/progress frame: refreshes liveness only. */
+  onThought?: ((thought: string, hardcoded: boolean) => void) | undefined;
+  /** First query-matched ack frame: refreshes pre-output liveness once. */
   onProgress?: (() => void) | undefined;
   resolve: (result: {
     text: string;
@@ -916,6 +918,7 @@ export class DirectAugLoopEngine {
   private readonly maxLaneCount: number;
   private readonly idleCloseMs: number;
   private readonly turnTimeoutMs: number;
+  private readonly firstResponseTimeoutMs: number | undefined;
   private readonly log: (line: string) => void;
   private readonly createWebSocket: (
     url: string,
@@ -956,6 +959,7 @@ export class DirectAugLoopEngine {
     this.maxLaneCount = Math.max(1, options.maxLanes ?? 2);
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+    this.firstResponseTimeoutMs = options.firstResponseTimeoutMs;
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
     this.undiciDispatcher = new UndiciAgent({
       connect: {
@@ -2172,9 +2176,10 @@ export class DirectAugLoopEngine {
         body.agentTelemetry?.agentModelTypeUsed;
       if (usedModel) pending.modelUsed = usedModel;
       pending.frameCount += 1;
-      if (pending.firstFrameAt === undefined) pending.firstFrameAt = Date.now();
-      // Liveness comes only from frames for this queryId, never from other multiplexed lanes.
-      if (typeof body.responseStatus === "string" || typeof body.chunkType === "string") {
+      if (pending.firstFrameAt === undefined) {
+        pending.firstFrameAt = Date.now();
+        // Refresh liveness once when the server first acknowledges this queryId; repeated empty
+        // partial frames or canned spinner ticks must not reset the stall timer indefinitely.
         pending.onProgress?.();
       }
       const effort =
@@ -2190,11 +2195,13 @@ export class DirectAugLoopEngine {
           pending.accumulated += body.chunkContent;
           pending.onDelta?.(body.chunkContent);
         } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
+          const isHardcoded = body.chunkType === "thoughts_hardcoded";
           pending.thoughtChunks += 1;
+          if (!isHardcoded) pending.realThoughtChunks += 1;
           const cleaned = cleanThoughtChunk(body.chunkContent);
           if (cleaned) {
             pending.thoughts = pending.thoughts ? `${pending.thoughts}\n${cleaned}` : cleaned;
-            pending.onThought?.(pending.thoughts);
+            pending.onThought?.(pending.thoughts, isHardcoded);
           }
         }
       }
@@ -2511,39 +2518,75 @@ export class DirectAugLoopEngine {
         });
 
         const heavyEffort = effort === "max" || effort === "xhigh";
-        // Unit tests pass a short turnTimeoutMs; production uses effort-scaled deadlines.
-        // Opus 5.5 xhigh/max routinely think for 2-6.5 minutes before emitting final output.
+        const isHigh = effort === "high";
         const shortTestTimeout = this.turnTimeoutMs < 60_000;
         const firstOutputTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 420_000
-            : 150_000;
-        const idleTimeoutMs = shortTestTimeout
+            ? 300_000
+            : isHigh
+              ? 180_000
+              : 120_000;
+        const streamIdleTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 420_000
-            : 180_000;
-        let sawOutput = false;
+            ? 180_000
+            : 120_000;
+        const firstResponseDeadlineMs =
+          this.firstResponseTimeoutMs ??
+          (shortTestTimeout
+            ? this.turnTimeoutMs * 3
+            : heavyEffort
+              ? 480_000
+              : isHigh
+                ? 300_000
+                : 180_000);
+        let sawResponse = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let firstResponseTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearTurnTimers = () => {
+          if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = undefined;
+          }
+          if (firstResponseTimer) {
+            clearTimeout(firstResponseTimer);
+            firstResponseTimer = undefined;
+          }
+        };
+        const rejectTimedOut = (reason: string, message: string) => {
+          const pending = this.shared.pendingQueries.get(queryId);
+          if (!pending) return;
+          clearTurnTimers();
+          this.shared.pendingQueries.delete(queryId);
+          this.log(
+            `[copilot-web:direct] Turn timed out (lane ${rt.lane}, ${Math.round((Date.now() - t0) / 1_000)}s): requested=${turn.model.id} effort=${effort ?? "default"} reason=${reason} frames=${pending.frameCount} thoughts=${pending.thoughtChunks} realThoughts=${pending.realThoughtChunks} chars=${pending.accumulated.length}`,
+          );
+          pending.reject(new CopilotTransientError(message));
+        };
         const armStallTimeout = () => {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          timeoutTimer = setTimeout(
-            () => {
-              const pending = this.shared.pendingQueries.get(queryId);
-              if (!pending) return;
-              this.shared.pendingQueries.delete(queryId);
-              pending.reject(
-                new CopilotTransientError(
-                  sawOutput
-                    ? `Direct AugLoop turn timed out after ${Math.round(idleTimeoutMs / 1_000)}s idle.`
-                    : `Direct AugLoop turn timed out after ${Math.round(firstOutputTimeoutMs / 1_000)}s waiting for first output.`,
-                ),
-              );
-            },
-            sawOutput ? idleTimeoutMs : firstOutputTimeoutMs,
-          );
+          const waitMs = sawResponse ? streamIdleTimeoutMs : firstOutputTimeoutMs;
+          timeoutTimer = setTimeout(() => {
+            rejectTimedOut(
+              sawResponse ? "stream_idle" : "no_progress",
+              sawResponse
+                ? `Direct AugLoop turn timed out after ${Math.round(streamIdleTimeoutMs / 1_000)}s idle.`
+                : `Direct AugLoop turn timed out after ${Math.round(firstOutputTimeoutMs / 1_000)}s waiting for first output.`,
+            );
+          }, waitMs);
           timeoutTimer.unref();
+        };
+        const armFirstResponseDeadline = () => {
+          if (firstResponseTimer) clearTimeout(firstResponseTimer);
+          firstResponseTimer = setTimeout(() => {
+            if (sawResponse) return;
+            rejectTimedOut(
+              "first_response_deadline",
+              `Direct AugLoop turn timed out after ${Math.round(firstResponseDeadlineMs / 1_000)}s waiting for first response text.`,
+            );
+          }, firstResponseDeadlineMs);
+          firstResponseTimer.unref();
         };
 
         const turnPromise = new Promise<{
@@ -2559,18 +2602,24 @@ export class DirectAugLoopEngine {
             startedAt: t0,
             frameCount: 0,
             thoughtChunks: 0,
+            realThoughtChunks: 0,
             onDelta: (delta) => {
               emittedDelta = true;
-              sawOutput = true;
+              sawResponse = true;
+              if (firstResponseTimer) {
+                clearTimeout(firstResponseTimer);
+                firstResponseTimer = undefined;
+              }
               armStallTimeout();
               turn.onDelta?.(delta);
             },
-            onThought: (thought) => {
-              sawOutput = true;
-              armStallTimeout();
+            onThought: (thought, hardcoded) => {
+              if (!hardcoded && !sawResponse) armStallTimeout();
               turn.onThought?.(thought);
             },
-            onProgress: () => armStallTimeout(),
+            onProgress: () => {
+              if (!sawResponse) armStallTimeout();
+            },
             resolve,
             reject,
           });
@@ -2665,12 +2714,13 @@ export class DirectAugLoopEngine {
           });
 
           armStallTimeout();
+          armFirstResponseDeadline();
 
           let result: Awaited<typeof turnPromise>;
           try {
             result = await turnPromise;
           } finally {
-            if (timeoutTimer) clearTimeout(timeoutTimer);
+            clearTurnTimers();
           }
 
           const resolvedEffort = normalizeEffort(result.effort);

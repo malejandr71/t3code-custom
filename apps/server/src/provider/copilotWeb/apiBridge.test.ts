@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- Unit & HTTP integration tests for the Copilot Web multi-protocol bridge (real local HTTP server).
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers -- Unit & HTTP integration tests for the Copilot Web multi-protocol bridge (real local HTTP server).
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -3011,6 +3011,34 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
         const jBoot = (await rBoot.json()) as { content: Array<{ text?: string }> };
         NodeAssert.equal(jBoot.content[0]?.text, "Recovered via Word.");
 
+        // 3b) Pre-response timeout on PowerPoint (`waiting for first response text`) fails over to Word -> 200.
+        fbTurns.length = 0;
+        script = async (opts) => {
+          if ((opts.model.backend ?? "powerpoint") === "powerpoint") {
+            throw new CopilotTransientError(
+              "Direct AugLoop turn timed out after 300s waiting for first response text.",
+            );
+          }
+          return "Recovered after first-response timeout.";
+        };
+        const rTimeoutFb = await fetch(`${fbUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            output_config: { effort: "high" },
+            stream: false,
+            messages: [{ role: "user", content: "heavy high-effort turn" }],
+          }),
+        });
+        NodeAssert.equal(rTimeoutFb.status, 200);
+        const jTimeoutFb = (await rTimeoutFb.json()) as { content: Array<{ text?: string }> };
+        NodeAssert.equal(jTimeoutFb.content[0]?.text, "Recovered after first-response timeout.");
+        NodeAssert.deepEqual(
+          fbTurns.map((t) => t.model.backend ?? "powerpoint"),
+          ["powerpoint", "word"],
+        );
+
         // 4) Strict model fidelity: gpt-6.2-astra has NO Word counterpart -> NEVER substitutes!
         fbTurns.length = 0;
         script = async () => "I can only help with this presentation in PowerPoint.";
@@ -3230,6 +3258,112 @@ NodeTest.describe("Copilot Web lanes over HTTP (one Copilot tab per thread)", ()
       } finally {
         await started.close();
         NodeFS.rmSync(fbDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "extends turn deadline while real response deltas actively stream, fails over on pre-response timeout, and logs 504 telemetry when silently stalled",
+    async () => {
+      const dlDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-deadline-test-"));
+      const dlLogs: string[] = [];
+      let mode: "stream_past_deadline" | "silent_504" = "stream_past_deadline";
+      const dlEngine: CopilotTurnEngine = {
+        maxLanes: () => 2,
+        hasBackend: (b) => b === "powerpoint" || b === "word",
+        sendTurn: async (opts) => {
+          if (mode === "stream_past_deadline") {
+            return await new Promise((resolve, reject) => {
+              let full = "";
+              let step = 0;
+              // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- Exercises real streaming deadline grace extension over HTTP.
+              const iv = setInterval(() => {
+                if (opts.signal?.aborted) {
+                  clearInterval(iv);
+                  reject(new CopilotTurnCancelledError());
+                  return;
+                }
+                step += 1;
+                const chunk = `part-${step} `;
+                full += chunk;
+                opts.onDelta?.(chunk);
+                if (step >= 6) {
+                  clearInterval(iv);
+                  resolve({
+                    text: full.trim(),
+                    deckUrl: "https://powerpoint.cloud.microsoft/",
+                    modelUsed: opts.model.id,
+                  });
+                }
+              }, 35);
+            });
+          }
+          return await new Promise((_, reject) => {
+            opts.signal?.addEventListener("abort", () => reject(new CopilotTurnCancelledError()), {
+              once: true,
+            });
+          });
+        },
+        recoverPage: async () => {},
+        close: async () => {},
+      };
+      const started = await startCopilotApiBridge(
+        {
+          port: 0,
+          profileDir: dlDir,
+          token: "t",
+          turnDeadlineMs: 120,
+          log: (l) => dlLogs.push(l),
+        },
+        () => dlEngine,
+      );
+      try {
+        const dlUrl = `http://127.0.0.1:${started.port}`;
+
+        // 1) Actively streaming deltas past 120ms deadline (~210ms total) completes with 200.
+        mode = "stream_past_deadline";
+        const rStream = await fetch(`${dlUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            messages: [{ role: "user", content: "generate large output" }],
+          }),
+        });
+        NodeAssert.equal(rStream.status, 200);
+        const jStream = (await rStream.json()) as { content: Array<{ text?: string }> };
+        NodeAssert.equal(jStream.content[0]?.text, "part-1 part-2 part-3 part-4 part-5 part-6");
+        NodeAssert.ok(
+          dlLogs.some((l) => l.includes("extending turn deadline")),
+          `expected streaming deadline extension log, got: ${dlLogs.join("\n")}`,
+        );
+
+        // 2) Silent hang with 0 deltas aborts at deadline, returns 504, and logs full telemetry.
+        mode = "silent_504";
+        const r504 = await fetch(`${dlUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": "t", "content-type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-opus-5.5",
+            stream: false,
+            output_config: { effort: "high" },
+            messages: [{ role: "user", content: "hang silently" }],
+          }),
+        });
+        NodeAssert.equal(r504.status, 504);
+        NodeAssert.ok(
+          dlLogs.some(
+            (l) =>
+              l.includes("turn deadline exceeded") &&
+              l.includes("effort=high") &&
+              l.includes("responseChars=0"),
+          ),
+          `expected diagnostic 504 log, got: ${dlLogs.join("\n")}`,
+        );
+      } finally {
+        await started.close();
+        NodeFS.rmSync(dlDir, { recursive: true, force: true });
       }
     },
   );

@@ -666,4 +666,69 @@ describe("DirectWordAugLoopEngine", () => {
       NodeFS.rmSync(profileDir, { recursive: true, force: true });
     }
   });
+
+  it("ignores duplicate Progress heartbeats and enforces firstResponseTimeoutMs when Progress never yields Chat output", async () => {
+    const profileDir = makeTempProfile();
+    const logs: string[] = [];
+    const timers: Array<ReturnType<typeof setInterval>> = [];
+    let mode: "dup_progress" | "changing_progress" = "dup_progress";
+
+    const mock = makeStandardMockSocket((body, s) => {
+      let tick = 0;
+      const iv = setInterval(() => {
+        tick += 1;
+        s.serverSend({
+          annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+          ops: [
+            {
+              items: [
+                {
+                  body: {
+                    requestId: body.requestId,
+                    conversationId: "srv-conv-progress",
+                    content: {
+                      messageType: "Progress",
+                      text: mode === "dup_progress" ? "Working on it..." : `Step ${tick}...`,
+                    },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }, 20);
+      timers.push(iv);
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 65,
+      firstResponseTimeoutMs: 130,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "aug-tok",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: (l) => logs.push(l),
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      mode = "dup_progress";
+      await expect(
+        engine.sendTurn({ prompt: "dup progress", model: opus, newConversation: true }),
+      ).rejects.toThrow(/Direct Word AugLoop turn timed out/);
+      expect(logs.some((l) => l.includes("reason=no_progress"))).toBe(true);
+
+      mode = "changing_progress";
+      await expect(
+        engine.sendTurn({ prompt: "changing progress", model: opus, newConversation: true }),
+      ).rejects.toThrow(/waiting for first response text/);
+      expect(logs.some((l) => l.includes("reason=first_response_deadline"))).toBe(true);
+    } finally {
+      for (const iv of timers) clearInterval(iv);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
 });

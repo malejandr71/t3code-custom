@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Unit tests for DirectAugLoopEngine (OAuth2 refresh, wire protocol, conversation isolation, auto-reseed).
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Unit tests for DirectAugLoopEngine (OAuth2 refresh, wire protocol, conversation isolation, auto-reseed).
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -1141,6 +1141,177 @@ NodeTest.describe("DirectAugLoopEngine", () => {
           NodeAssert.equal(conv2.conversationId, conv1.conversationId);
           NodeAssert.equal(conv2.messages.length, 2);
         } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "ignores thoughts_hardcoded spinners for stall resets, enforces firstResponseTimeoutMs when thoughts never yield response text, and clears it once response deltas stream",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-stall-test-"));
+      const logs: string[] = [];
+      let mode: "hardcoded" | "endless_thoughts" | "streaming_response" = "hardcoded";
+      const timers: Array<ReturnType<typeof setInterval>> = [];
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          augToken: "aug-stall",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          turnTimeoutMs: 70,
+          firstResponseTimeoutMs: 140,
+          log: (l) => logs.push(l),
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                const qid = String(body.queryId);
+                let tick = 0;
+                const iv = setInterval(() => {
+                  tick += 1;
+                  if (mode === "hardcoded") {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "thoughts_hardcoded",
+                                chunkContent: "Thinking it through",
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else if (mode === "endless_thoughts") {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "thoughts",
+                                chunkContent: `Step ${tick}`,
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else if (tick <= 6) {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "partial",
+                                chunkType: "response",
+                                chunkContent: `chunk-${tick} `,
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  } else {
+                    clearInterval(iv);
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "complete",
+                                finalResponse: {
+                                  assistantResponse:
+                                    "chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 chunk-6",
+                                  agentTelemetry: { agentModelTypeUsed: "Opus55Med" },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }
+                }, 25);
+                timers.push(iv);
+              }
+            };
+            return sock;
+          },
+        });
+        const opus = resolveCopilotWebModel("claude-opus-5.5");
+        try {
+          mode = "hardcoded";
+          await NodeAssert.rejects(
+            engine.sendTurn({ model: opus, lane: 0, prompt: "stall hardcoded", effort: "high" }),
+            (err: unknown) =>
+              err instanceof CopilotTransientError &&
+              /Direct AugLoop turn timed out/.test(err.message),
+          );
+          NodeAssert.ok(
+            logs.some((l) => l.includes("reason=no_progress") && l.includes("realThoughts=0")),
+            `expected no_progress log with realThoughts=0, got: ${logs.join("\n")}`,
+          );
+
+          mode = "endless_thoughts";
+          await NodeAssert.rejects(
+            engine.sendTurn({ model: opus, lane: 0, prompt: "stall thoughts", effort: "high" }),
+            (err: unknown) =>
+              err instanceof CopilotTransientError &&
+              /waiting for first response text/.test(err.message),
+          );
+          NodeAssert.ok(
+            logs.some((l) => l.includes("reason=first_response_deadline")),
+            `expected first_response_deadline log, got: ${logs.join("\n")}`,
+          );
+
+          mode = "streaming_response";
+          const ok = await engine.sendTurn({
+            model: opus,
+            lane: 0,
+            prompt: "stream long answer",
+            effort: "high",
+          });
+          NodeAssert.equal(ok.text, "chunk-1 chunk-2 chunk-3 chunk-4 chunk-5 chunk-6");
+        } finally {
+          for (const iv of timers) clearInterval(iv);
           await engine.close();
         }
       } finally {

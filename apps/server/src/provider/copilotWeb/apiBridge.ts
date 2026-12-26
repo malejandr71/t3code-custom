@@ -2304,16 +2304,75 @@ export async function startCopilotApiBridge(
   }> => {
     const isM365Backend = params.model.backend === "m365-chat";
     const primaryBackend: CopilotWebBackend = params.model.backend ?? "powerpoint";
-    const isHeavyEffort = params.effort === "max" || params.effort === "xhigh";
+    const effectiveEffort = params.effort ?? params.model.effort;
+    const isHeavyEffort = effectiveEffort === "max" || effectiveEffort === "xhigh";
+    const isHighEffort = effectiveEffort === "high";
     const maxRepairs = isM365Backend ? (isHeavyEffort ? 1 : 3) : 2;
     const turnStartedAt = Date.now();
     const clientSignal = params.signal;
-    const turnBudgetMs = options.turnDeadlineMs ?? (isHeavyEffort ? 720_000 : 300_000);
-    const deadline = AbortSignal.timeout(turnBudgetMs);
+    const turnBudgetMs =
+      options.turnDeadlineMs ?? (isHeavyEffort ? 900_000 : isHighEffort ? 600_000 : 360_000);
+    const streamGraceStepMs =
+      options.turnDeadlineMs !== undefined && options.turnDeadlineMs < 30_000
+        ? Math.max(20, Math.floor(options.turnDeadlineMs / 2))
+        : 30_000;
+    const streamGraceMaxMs =
+      options.turnDeadlineMs !== undefined && options.turnDeadlineMs < 30_000
+        ? options.turnDeadlineMs * 2
+        : 180_000;
+    const deadlineAc = new AbortController();
+    const deadline = deadlineAc.signal;
+    let lastDeltaAt = 0;
+    let lastAttemptChars = 0;
+    let loggedDeadline = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let currentModel = params.model;
+    let currentLane = params.lane;
+    let siblingLease: LaneLease | undefined;
+    let usedSiblingBackend = false;
+    let siblingAttempts = 0;
+    let activeSiblingBackend: CopilotWebBackend | undefined;
+    let promptText = params.prompt;
+    let newConversation = params.newConversation;
+    let currentAllowEditing = params.allowEditing;
+    let repairs = 0;
+    let schemaLookups = 0;
+    let unknownToolRetries = 0;
+    let transientRetries = 0;
+    let thoughtAcc = "";
+    let streamedProse = "";
+    const scheduleDeadline = (delayMs: number) => {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(() => {
+        const now = Date.now();
+        if (
+          lastDeltaAt > 0 &&
+          now - lastDeltaAt < streamGraceStepMs &&
+          now - turnStartedAt < turnBudgetMs + streamGraceMaxMs
+        ) {
+          log(
+            `[copilot-bridge] extending turn deadline (+${Math.round(streamGraceStepMs / 1_000)}s) while response is actively streaming on ${currentModel.id} (backend=${currentModel.backend ?? "powerpoint"}, lane=${currentLane}, chars=${lastAttemptChars})`,
+          );
+          scheduleDeadline(streamGraceStepMs);
+          return;
+        }
+        deadlineAc.abort();
+      }, delayMs);
+      deadlineTimer.unref();
+    };
+    scheduleDeadline(turnBudgetMs);
     params = { ...params, signal: AbortSignal.any([clientSignal, deadline]) };
     const checkAbort = () => {
       if (clientSignal.aborted) throw new CopilotTurnCancelledError();
-      if (deadline.aborted) throw new CopilotTurnDeadlineError(turnBudgetMs);
+      if (deadline.aborted) {
+        if (!loggedDeadline) {
+          loggedDeadline = true;
+          log(
+            `[copilot-bridge] turn deadline exceeded (${Math.round((Date.now() - turnStartedAt) / 1_000)}s/${Math.round(turnBudgetMs / 1_000)}s) on ${currentModel.id} (backend=${currentModel.backend ?? "powerpoint"}, lane=${currentLane}, effort=${effectiveEffort ?? "default"}, promptChars=${promptText.length}, responseChars=${lastAttemptChars}, thoughtChars=${thoughtAcc.length}, usedSibling=${usedSiblingBackend})`,
+          );
+        }
+        throw new CopilotTurnDeadlineError(turnBudgetMs);
+      }
     };
     const requireAstra63 = params.model.xavierModelId === "Gpt63";
     const strictGpt63 = process.env.COPILOT_WEB_STRICT_GPT63 === "1";
@@ -2343,21 +2402,6 @@ export async function startCopilotApiBridge(
     const requestText =
       params.latestUserRequestText ??
       (userMessageIdx >= 0 ? params.prompt.slice(userMessageIdx) : undefined);
-    let currentModel = params.model;
-    let currentLane = params.lane;
-    let siblingLease: LaneLease | undefined;
-    let usedSiblingBackend = false;
-    let siblingAttempts = 0;
-    let activeSiblingBackend: CopilotWebBackend | undefined;
-    let promptText = params.prompt;
-    let newConversation = params.newConversation;
-    let currentAllowEditing = params.allowEditing;
-    let repairs = 0;
-    let schemaLookups = 0;
-    let unknownToolRetries = 0;
-    let transientRetries = 0;
-    let thoughtAcc = "";
-    let streamedProse = "";
     const freshUserTurn = Boolean(params.freshUserTurn);
     const harnessName = params.harnessName ?? "agent";
     let pendingImages: ReadonlyArray<CopilotTurnImage> = params.images ?? [];
@@ -2400,8 +2444,7 @@ export async function startCopilotApiBridge(
           acquireSignal,
         );
       } catch (err) {
-        if (clientSignal.aborted) throw new CopilotTurnCancelledError();
-        if (deadline.aborted) throw new CopilotTurnDeadlineError(turnBudgetMs);
+        checkAbort();
         log(
           `[copilot-bridge] sibling failover lease (${primaryBackend} -> ${candBackend}) skipped: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -2432,6 +2475,8 @@ export async function startCopilotApiBridge(
         const hasFallbackRemaining = hasSiblingAvailable();
         let accumulated = "";
         let rawText = "";
+        lastAttemptChars = 0;
+        lastDeltaAt = 0;
         const imageNames = pendingImages.map((img, idx) => {
           const low = img.mimeType.trim().toLowerCase().split(";", 1)[0] ?? "";
           const ext =
@@ -2465,6 +2510,8 @@ export async function startCopilotApiBridge(
             },
             onDelta: (delta) => {
               accumulated += delta;
+              lastAttemptChars = accumulated.length;
+              lastDeltaAt = Date.now();
               if (!params.onDelta || (requireAstra63 && strictGpt63)) return;
               const prose =
                 params.tools.length > 0 ? extractCopilotStreamableProse(accumulated) : accumulated;
@@ -2722,7 +2769,7 @@ export async function startCopilotApiBridge(
           params.tools.length > 0 &&
           isCopilotToolAvoidance(parsed.visibleText, freshUserTurn, requestText, activeIsWord);
         const maxOfficeRefusalRetries = isHeavyEffort ? 1 : 2;
-        const officeRecoveryBudgetMs = isHeavyEffort ? 420_000 : 180_000;
+        const officeRecoveryBudgetMs = isHeavyEffort ? 600_000 : isHighEffort ? 360_000 : 180_000;
         const withinRecoveryBudget = Date.now() - turnStartedAt < officeRecoveryBudgetMs;
 
         // Fail over to the sibling Office backend on dropped image attachment, heavy PowerPoint
@@ -2879,6 +2926,7 @@ export async function startCopilotApiBridge(
         };
       }
     } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
       siblingLease?.release();
     }
   };

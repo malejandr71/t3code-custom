@@ -52,6 +52,7 @@ export interface DirectWordAugLoopEngineOptions {
   readonly maxLanes?: number;
   readonly idleCloseMs?: number;
   readonly turnTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
   readonly log?: (line: string) => void;
   /** Test seam: override WebSocket creation. */
   readonly createWebSocket?: (
@@ -83,11 +84,13 @@ interface PendingWordRequest {
   firstFrameAt?: number;
   frameCount: number;
   thoughtChunks: number;
+  lastProgressText?: string;
+  progressChanges: number;
   conversationId?: string;
   modelUsed?: string;
   modelAdjusted?: unknown;
   onDelta?: ((delta: string) => void) | undefined;
-  onThought?: ((thought: string) => void) | undefined;
+  onThought?: ((thought: string, changed: boolean) => void) | undefined;
   onProgress?: (() => void) | undefined;
   resolve: (result: {
     text: string;
@@ -282,6 +285,7 @@ export class DirectWordAugLoopEngine {
   private readonly maxLaneCount: number;
   private readonly idleCloseMs: number;
   private readonly turnTimeoutMs: number;
+  private readonly firstResponseTimeoutMs: number | undefined;
   private readonly log: (line: string) => void;
   private readonly createWebSocket: (
     url: string,
@@ -319,6 +323,7 @@ export class DirectWordAugLoopEngine {
     this.maxLaneCount = Math.max(1, options.maxLanes ?? 4);
     this.idleCloseMs = options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? TURN_TIMEOUT_MS;
+    this.firstResponseTimeoutMs = options.firstResponseTimeoutMs;
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
     this.undiciDispatcher = new UndiciAgent({
       connect: {
@@ -862,17 +867,23 @@ export class DirectWordAugLoopEngine {
       if (usedModel) pending.modelUsed = usedModel;
 
       pending.frameCount += 1;
-      if (pending.firstFrameAt === undefined) pending.firstFrameAt = Date.now();
-      pending.onProgress?.();
+      if (pending.firstFrameAt === undefined) {
+        pending.firstFrameAt = Date.now();
+        pending.onProgress?.();
+      }
 
       const msgType = content.messageType ?? "";
       const status = content.status ?? "";
 
       if (msgType === "Progress") {
         if (typeof content.text === "string" && content.text.trim()) {
+          const nextProgress = content.text.trim();
+          const changed = nextProgress !== pending.lastProgressText;
+          pending.lastProgressText = nextProgress;
           pending.thoughtChunks += 1;
-          pending.thoughts = content.text.trim();
-          pending.onThought?.(pending.thoughts);
+          if (changed) pending.progressChanges += 1;
+          pending.thoughts = nextProgress;
+          pending.onThought?.(pending.thoughts, changed);
         }
         return;
       }
@@ -1157,42 +1168,80 @@ export class DirectWordAugLoopEngine {
         const effort = normalizeEffort(turn.effort ?? process.env.WORD_COPILOT_EFFORT);
         const isChatMode = turn.allowEditing === false;
         const heavyEffort = effort === "max" || effort === "xhigh";
+        const isHigh = effort === "high";
         const shortTestTimeout = this.turnTimeoutMs < 60_000;
         const firstOutputTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 420_000
-            : 180_000;
-        const idleTimeoutMs = shortTestTimeout
+            ? 360_000
+            : isHigh
+              ? 240_000
+              : 150_000;
+        const streamIdleTimeoutMs = shortTestTimeout
           ? this.turnTimeoutMs
           : heavyEffort
-            ? 420_000
-            : 180_000;
+            ? 180_000
+            : 120_000;
+        const firstResponseDeadlineMs =
+          this.firstResponseTimeoutMs ??
+          (shortTestTimeout
+            ? this.turnTimeoutMs * 3
+            : heavyEffort
+              ? 480_000
+              : isHigh
+                ? 300_000
+                : 180_000);
 
         const t0 = Date.now();
         const itemId = NodeCrypto.randomUUID();
         const requestId = NodeCrypto.randomUUID();
-        let sawOutput = false;
+        let sawResponse = false;
         let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+        let firstResponseTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearTurnTimers = () => {
+          if (timeoutTimer) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = undefined;
+          }
+          if (firstResponseTimer) {
+            clearTimeout(firstResponseTimer);
+            firstResponseTimer = undefined;
+          }
+        };
+        const rejectTimedOut = (reason: string, message: string) => {
+          const pending = this.shared.pendingRequests.get(requestId);
+          if (!pending) return;
+          clearTurnTimers();
+          this.shared.pendingRequests.delete(requestId);
+          this.log(
+            `[word-copilot:direct] Turn timed out (lane ${rt.lane}, ${Math.round((Date.now() - t0) / 1_000)}s): requested=${turn.model.id} effort=${effort ?? "default"} reason=${reason} frames=${pending.frameCount} progress=${pending.thoughtChunks} progressChanges=${pending.progressChanges} chars=${pending.accumulated.length}`,
+          );
+          pending.reject(new CopilotTransientError(message));
+        };
 
         const armStallTimeout = () => {
           if (timeoutTimer) clearTimeout(timeoutTimer);
-          timeoutTimer = setTimeout(
-            () => {
-              const pending = this.shared.pendingRequests.get(requestId);
-              if (!pending) return;
-              this.shared.pendingRequests.delete(requestId);
-              pending.reject(
-                new CopilotTransientError(
-                  sawOutput
-                    ? `Direct Word AugLoop turn timed out after ${Math.round(idleTimeoutMs / 1_000)}s idle.`
-                    : `Direct Word AugLoop turn timed out after ${Math.round(firstOutputTimeoutMs / 1_000)}s waiting for first output.`,
-                ),
-              );
-            },
-            sawOutput ? idleTimeoutMs : firstOutputTimeoutMs,
-          );
+          const waitMs = sawResponse ? streamIdleTimeoutMs : firstOutputTimeoutMs;
+          timeoutTimer = setTimeout(() => {
+            rejectTimedOut(
+              sawResponse ? "stream_idle" : "no_progress",
+              sawResponse
+                ? `Direct Word AugLoop turn timed out after ${Math.round(streamIdleTimeoutMs / 1_000)}s idle.`
+                : `Direct Word AugLoop turn timed out after ${Math.round(firstOutputTimeoutMs / 1_000)}s waiting for first output.`,
+            );
+          }, waitMs);
           timeoutTimer.unref();
+        };
+        const armFirstResponseDeadline = () => {
+          if (firstResponseTimer) clearTimeout(firstResponseTimer);
+          firstResponseTimer = setTimeout(() => {
+            if (sawResponse) return;
+            rejectTimedOut(
+              "first_response_deadline",
+              `Direct Word AugLoop turn timed out after ${Math.round(firstResponseDeadlineMs / 1_000)}s waiting for first response text.`,
+            );
+          }, firstResponseDeadlineMs);
+          firstResponseTimer.unref();
         };
 
         const turnPromise = new Promise<{
@@ -1209,18 +1258,24 @@ export class DirectWordAugLoopEngine {
             startedAt: t0,
             frameCount: 0,
             thoughtChunks: 0,
+            progressChanges: 0,
             onDelta: (delta) => {
               emittedDelta = true;
-              sawOutput = true;
+              sawResponse = true;
+              if (firstResponseTimer) {
+                clearTimeout(firstResponseTimer);
+                firstResponseTimer = undefined;
+              }
               armStallTimeout();
               turn.onDelta?.(delta);
             },
-            onThought: (thought) => {
-              sawOutput = true;
-              armStallTimeout();
+            onThought: (thought, changed) => {
+              if (changed && !sawResponse) armStallTimeout();
               turn.onThought?.(thought);
             },
-            onProgress: () => armStallTimeout(),
+            onProgress: () => {
+              if (!sawResponse) armStallTimeout();
+            },
             resolve,
             reject,
           });
@@ -1318,12 +1373,13 @@ export class DirectWordAugLoopEngine {
           });
 
           armStallTimeout();
+          armFirstResponseDeadline();
 
           let result: Awaited<typeof turnPromise>;
           try {
             result = await turnPromise;
           } finally {
-            if (timeoutTimer) clearTimeout(timeoutTimer);
+            clearTurnTimers();
           }
 
           const finalText = result.text.trim();
@@ -1360,16 +1416,25 @@ export class DirectWordAugLoopEngine {
           rt.conversationId = undefined;
           rt.clientConversationId = undefined;
           rt.epoch = this.epochCounter += 1;
+          const errMessage = err instanceof Error ? err.message : String(err);
+          // On multi-minute production turn timeouts, bubble straight to the bridge so sibling
+          // cross-backend failover runs immediately instead of burning another 3-8 minutes on Word.
+          if (
+            this.turnTimeoutMs >= 60_000 &&
+            /Direct Word AugLoop turn timed out/i.test(errMessage)
+          ) {
+            throw err;
+          }
           // Word conversations live server-side: never silently replay a bare delta prompt into a
           // fresh empty conversation. Let the bridge rebuild the full prompt with protocol & tools.
           if (!turn.newConversation) {
             this.log(
-              `[word-copilot:direct] Transient failure on delta turn lane ${rt.lane} (${err instanceof Error ? err.message : String(err)}); delegating full-prompt recovery to bridge.`,
+              `[word-copilot:direct] Transient failure on delta turn lane ${rt.lane} (${errMessage}); delegating full-prompt recovery to bridge.`,
             );
             throw err;
           }
           this.log(
-            `[word-copilot:direct] Transient failure on lane ${rt.lane} (${err instanceof Error ? err.message : String(err)}); reconnecting once...`,
+            `[word-copilot:direct] Transient failure on lane ${rt.lane} (${errMessage}); reconnecting once...`,
           );
           continue;
         }
