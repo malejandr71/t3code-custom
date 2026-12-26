@@ -19429,6 +19429,229 @@
   "dfabc4c20ab78d41": "Żadna licencja nie pasuje do tego wyszukiwania.",
   "a6f0345697704afa": "Wczytywanie uwag open source…",
   "b52370a0dcac31a2": "Podgląd animacji panelu powtórek",
+  "c9a65887f6ab9967": "Środowisko uruchomieniowe Codex",
+  "744f8082bb0953f1": "Wybrane przez Codex",
+  "ccf7722795ad7509": "Oficjalne Claude",
+  "91f870184ab8ed7b": "Sklep",
+  "9d05421baf6e6d4b": "Lokalne",
+  "aaad0baf3fdc202c": "Nie udało się zaktualizować wtyczki",
+  "fc15971118e51db7": "Przeniesiono wtyczki i MCP do T3 App",
+  "7e55dfa2556673d0": [
+    "Teraz na poziomie T3 Code App u wszystkich dostawców. Wtyczki: ",
+    ["plugins"],
+    ", serwery MCP: ",
+    ["mcps"],
+    " (nowe wtyczki: +",
+    ["newPlugins"],
+    ", nowe serwery MCP: +",
+    ["newMcps"],
+    ")."
+  ],
+  "f9bb39590f3c3d8e": "Migracja nie powiodła się",
+  "6349a0ebc48a9aa4": "Zainstalowano wtyczkę",
+  "c6a986b0cd08af75": ["Zainstalowano „", ["id"], "” w T3 Code."],
+  "98c23df0e0b2d81c": "Instalacja nie powiodła się",
+  "f93da03652b8fe10": "Skopiowano do schowka",
+  "3a4588ebb3890bab": "Nie udało się skopiować do schowka",
+  "dd0a3bf1f736a93c": "Migrowanie...",
+  "548d779a1ec7cfb6": "Migruj wszystko → T3 App",
+  "adc0f3375712abe5": "Zainstalowane",
+  "337107a646abd348": "Sklep z wtyczkami",
+  "f3ec2ba97ff96a85": "Wszystkie skille",
+  "e9c893ca12399b00": "Serwery MCP",
+  "6072a3c8d535332d": "Szukaj zainstalowanych wtyczek, skilli lub kategorii...",
+  "22ebb4c6fef6d72d": "Wszystkie kategorie",
+  "a99fc482d1ce0615": ["Przełącz ", ["name"]],
+  "61eb4b3061c7057d": ["Usunięto ", ["name"]],
+  "b240f316cb19f956": "Zapisane w ~/.t3/plugins",
+  "bddf7a5a31224c47": "Wykryte na urządzeniu",
+  "acfd35f6e75ca49e": "Importowanie...",
+  "502001a045af94de": "Importuj wtyczkę",
+  "e0640f7fca0a0b10": "Wtyczki, sklep, skille i MCP",
+  "aac99d877d0d60fe": [
+    "Instaluj z pełnego sklepu Codex i Claude, zarządzaj wszystkimi skillami i serwerami MCP albo utwórz własną wtyczkę. Wywołuj za pomocą ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": "@Plugin"
+    },
+    ", ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "$skill"
+    },
+    " lub ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": "@mcp:name"
+    },
+    "."
+  ],
+  "16d336c00d3ebaa3": "Utwórz wtyczkę",
+  "85e825c85ffbd85b": "Importuj folder",
+  "2a1650ba87571c55": "Brak pasujących wtyczek",
+  "0f70b4ae11a5a0c5": "Przejdź do karty Sklep z wtyczkami, aby zainstalować jedną z 19 925 wtyczek, albo utwórz nową.",
+  "e6b917ec718bbbbb": [
+    "Wypróbuj z @",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "a377b7d96092b193": [
+    "Skille (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "5a6a692e58c84bb4": [
+    "Serwery MCP (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "0416d0d060ec17f9": "Lokalizacja: ",
+  "055ee895c54f1094": "Importuj lokalny folder wtyczki",
+  "4065c33e0e200de2": [
+    "Podaj ścieżkę do folderu wtyczki Codex lub agenta zawierającego ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": ".codex-plugin/plugin.json"
+    },
+    ", ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "plugin.json"
+    },
+    " lub ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": "skills/"
+    },
+    "."
+  ],
+  "a30ee2b8047bd10a": "Własne T3",
+  "31f6a2b1e73c31b6": "Wtyczka T3",
+  "d8ff1121327da885": "Wspólni agenci",
+  "5716e54c5e65c604": "Pomocnik nagłówków",
+  "84a1e5be55b266c0": "Token Bearer",
+  "0c0f79decbca46c5": "Bearer ze zmiennej środowiskowej",
+  "023d3ac640ae4101": ["Klucz API (", ["header"], ")"],
+  "cf89c6df711fce6a": "Klucz API",
+  "187345785e592eb1": ["Nagłówki (", ["count"], ")"],
+  "fa14a54d0c654cc2": ["Utworzono $", ["name"]],
+  "7b90d1752e5e34dd": ["Zapisano w ", ["path"], " i włączono u wszystkich dostawców."],
+  "2a8a1d43df950b49": "Nie udało się utworzyć skilla",
+  "49cc7d9839155db5": ["Szukaj wśród ", ["count"], " skilli ($name, autor, opis)..."],
+  "722c96239451e838": ["Kopiuj $", ["name"]],
+  "e0940e1019b5b969": ["Skopiowano $", ["name"]],
+  "5a0794d80ea42018": ["Usunięto $", ["name"]],
+  "e5744796a1784474": "Nie udało się zaktualizować skilla",
+  "2820a239cdeceed1": "Nazwa skilla (np. code-review-ar)",
+  "594a5f5ae261d8dc": "Krótki opis",
+  "cf7e5bb640a3e6c3": "Utwórz skill",
+  "e7bf405fae784b88": ["Nie udało się wylogować z ", ["serverName"]],
+  "41ace34f50febc6a": ["Wylogowano z ", ["serverName"]],
+  "5f6bf1371c5bf75d": "Przeniesiono na poziom T3 Code App",
+  "e6e73701ebf57ef1": [
+    "Teraz zarządzane na poziomie T3 App u wszystkich dostawców. Serwery MCP: ",
+    ["mcps"],
+    ". Wtyczki: ",
+    ["plugins"],
+    "."
+  ],
+  "df9ed92108a8ab19": ["Połączono z ", ["name"], " (", ["latency"], " ms)"],
+  "4050ba4a3f5ac681": [["name"], " jest osiągalny · Wymaga uwierzytelnienia"],
+  "26a089f4be95da1e": ["Sprawdzanie ", ["name"], " nie powiodło się"],
+  "446746b0e441a494": ["Nie udało się przetestować ", ["name"]],
+  "ff72d619d8916fbe": "Migruj od dostawców",
+  "d696b2adaf09c4c5": [
+    "Szukaj wśród ",
+    ["count"],
+    " serwerów MCP (nazwa, URL punktu końcowego, polecenie)..."
+  ],
+  "197cea22cd1da496": "Wylogowywanie…",
+  "505a2a9deaa8fa0e": "Wyloguj",
+  "044b2cc9f591b198": "Testuj połączenie",
+  "6795c889b25e640f": "Edytuj serwer MCP",
+  "9a7a060f8516545f": "Usuń serwer MCP",
+  "abf47dc750fde7fb": "Nie udało się zaktualizować serwera MCP",
+  "ce87ef61801e9c02": ["Skopiowano ", ["mention"]],
+  "02faeb1a4245c274": "Utwórz skill",
+  "fe36778a8f4690cd": [
+    "Wszystkie (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "0031c5581a98ac09": [
+    "Wyświetlono pierwsze 150 z ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " pasujących skilli. Zawęź wyszukiwanie."
+  ],
+  "88a04e2794724262": [
+    "Tworzy wielokrotnego użytku ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": "SKILL.md"
+    },
+    " w ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "~/.t3/skills"
+    },
+    ", dostępny przez ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": [
+        "$",
+        {
+          "i": 4,
+          "v": "v"
+        }
+      ]
+    },
+    " u każdego dostawcy."
+  ],
+  "6cd6dd6c53c4c24b": [
+    {
+      "t": "strong",
+      "i": 1,
+      "c": [
+        "Aktywne serwery MCP T3 App: ",
+        {
+          "i": 2,
+          "v": "v"
+        }
+      ]
+    },
+    " są automatycznie wstrzykiwane do ",
+    {
+      "t": "strong",
+      "i": 3,
+      "c": "wszystkich dostawców"
+    },
+    " (Claude, Codex, Kimi, ZCode, OpenCode, Antigravity)."
+  ],
+  "e19730fe6a39caf9": "Dodaj własny MCP",
+  "8cadccc2ba950f0d": "Wszyscy dostawcy",
   "1ecf552066a9867c": ["Wyślij ", ["signal"]],
   "7048eb1a797cac72": [
     "Wyślij ",
@@ -23928,7 +24151,7 @@
   "809a44f7d19a7a67": "Zarządzaj użyciem",
   "8926cd2b89fd6a50": "Check status",
   "9b0af7e7051bb974": "Sign in to this provider to check subscription limits.",
-  "e65e6605f4e212db": "Connected — this provider does not report live percentage quota windows.",
+  "f92a25241fc68a5b": "Połączono. Ten dostawca nie raportuje na żywo okien limitu w procentach.",
   "a00e74aaa421c524": "zostało",
   "79dc57b3b1a40f91": [
     {

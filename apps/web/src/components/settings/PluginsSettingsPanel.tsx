@@ -10,11 +10,13 @@ import {
   RefreshCwIcon,
   SearchIcon,
   ServerIcon,
-  SparklesIcon,
+  ScrollTextIcon,
   StoreIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
+import { T, Var, msg, useGT, useMessages } from "gt-react";
+import type { MessageResolver } from "../../i18n/messages";
 import {
   resolvePluginApiUrl,
   useGlobalMcpServers,
@@ -36,6 +38,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { CreatePluginDialog } from "./CreatePluginDialog";
@@ -46,28 +49,33 @@ import { useSettingsScope } from "./SettingsScopeContext";
 
 type MainTab = "installed" | "store" | "skills" | "mcps";
 
-function sourceLabel(source: T3PluginSource): string {
+const PLUGIN_SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"] as const;
+
+function sourceLabel(source: T3PluginSource, resolve: MessageResolver): string {
   switch (source) {
     case "t3-app":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name stays English
       return "T3 App";
     case "codex-bundled":
       return "Codex";
     case "codex-runtime":
-      return "Codex Runtime";
+      return resolve(msg("Codex Runtime"));
     case "codex-curated":
-      return "Codex Curated";
+      return resolve(msg("Codex Curated"));
     case "gemini-plugin":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name stays English
       return "Gemini / AGY";
     case "claude-plugin":
       return "Claude Code";
     case "claude-official":
-      return "Claude Official";
+      return resolve(msg("Claude Official"));
     case "claude-app":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name stays English
       return "Claude App";
     case "t3-store":
-      return "Store";
+      return resolve(msg("Store"));
     case "t3-local":
-      return "Local";
+      return resolve(msg("Local"));
   }
 }
 
@@ -116,6 +124,8 @@ export function PluginAvatar({
 }
 
 export function PluginsSettingsPanel() {
+  const gt = useGT();
+  const m = useMessages();
   const { environment } = useSettingsScope();
   const envId = environment?.environmentId ?? null;
   const hash = useLocation({ select: (loc) => loc.hash });
@@ -149,12 +159,16 @@ export function PluginsSettingsPanel() {
   );
   const [createDialogOpen, setCreateDialogOpen] = useState(hash === "create");
 
-  useEffect(() => {
+  const [appliedHash, setAppliedHash] = useState<typeof hash | null>(null);
+  // A hash link (#store, #skills, #mcps, #create) switches the tab or opens the dialog;
+  // it is applied during render when the hash changes, so no effect pass is needed
+  if (hash !== appliedHash) {
+    setAppliedHash(hash);
     if (hash === "store") setActiveTab("store");
     else if (hash === "skills") setActiveTab("skills");
     else if (hash === "mcps") setActiveTab("mcps");
     else if (hash === "create") setCreateDialogOpen(true);
-  }, [hash]);
+  }
 
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
@@ -168,33 +182,29 @@ export function PluginsSettingsPanel() {
   const [localPathDraft, setLocalPathDraft] = useState("");
   const [isInstalling, setIsInstalling] = useState(false);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    for (const p of plugins) {
-      if (p.category) set.add(p.category);
-    }
-    return ["all", ...Array.from(set).sort()];
-  }, [plugins]);
+  const categorySet = new Set<string>();
+  for (const p of plugins) {
+    if (p.category) categorySet.add(p.category);
+  }
+  const categories = ["all", ...Array.from(categorySet).sort()];
 
-  const filteredPlugins = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return plugins.filter((plugin) => {
-      if (statusFilter === "enabled" && !plugin.enabled) return false;
-      if (statusFilter === "disabled" && plugin.enabled) return false;
-      if (selectedCategory !== "all" && plugin.category !== selectedCategory) return false;
-      if (!q) return true;
-      return (
-        plugin.displayName.toLowerCase().includes(q) ||
-        plugin.slug.toLowerCase().includes(q) ||
-        plugin.shortDescription.toLowerCase().includes(q) ||
-        plugin.category.toLowerCase().includes(q) ||
-        plugin.developerName.toLowerCase().includes(q) ||
-        sourceLabel(plugin.source).toLowerCase().includes(q) ||
-        plugin.skills.some((s) => s.name.toLowerCase().includes(q)) ||
-        plugin.mcpServers.some((m) => m.name.toLowerCase().includes(q))
-      );
-    });
-  }, [plugins, search, selectedCategory, statusFilter]);
+  const q = search.trim().toLowerCase();
+  const filteredPlugins = plugins.filter((plugin) => {
+    if (statusFilter === "enabled" && !plugin.enabled) return false;
+    if (statusFilter === "disabled" && plugin.enabled) return false;
+    if (selectedCategory !== "all" && plugin.category !== selectedCategory) return false;
+    if (!q) return true;
+    return (
+      plugin.displayName.toLowerCase().includes(q) ||
+      plugin.slug.toLowerCase().includes(q) ||
+      plugin.shortDescription.toLowerCase().includes(q) ||
+      plugin.category.toLowerCase().includes(q) ||
+      plugin.developerName.toLowerCase().includes(q) ||
+      sourceLabel(plugin.source, m).toLowerCase().includes(q) ||
+      plugin.skills.some((s) => s.name.toLowerCase().includes(q)) ||
+      plugin.mcpServers.some((m) => m.name.toLowerCase().includes(q))
+    );
+  });
 
   const handleToggle = async (plugin: T3PluginRecord, nextEnabled: boolean) => {
     setBusyPluginId(plugin.id);
@@ -209,13 +219,12 @@ export function PluginsSettingsPanel() {
       });
     } catch (err) {
       toastManager.add({
-        title: "Failed to update plugin",
+        title: gt`Failed to update plugin`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setBusyPluginId(null);
     }
+    setBusyPluginId(null);
   };
 
   const handleSyncFromCodex = async () => {
@@ -224,19 +233,18 @@ export function PluginsSettingsPanel() {
       const result = await syncFromCodex();
       void refreshMcps();
       toastManager.add({
-        title: "Migrated Plugins & MCPs to T3 App",
-        description: `${result.totalAppPluginsCount} plugin(s) & ${result.totalAppMcpsCount} MCP server(s) are now at T3 Code App level across all providers (+${result.migratedPluginsCount} new plugin(s), +${result.migratedMcpsCount} new MCP(s)).`,
+        title: gt`Migrated Plugins & MCPs to T3 App`,
+        description: gt`Now at T3 Code App level across all providers. Plugins: ${{ plugins: result.totalAppPluginsCount }}, MCP servers: ${{ mcps: result.totalAppMcpsCount }} (new plugins: +${{ newPlugins: result.migratedPluginsCount }}, new MCP servers: +${{ newMcps: result.migratedMcpsCount }}).`,
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Migration failed",
+        title: gt`Migration failed`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setIsSyncing(false);
     }
+    setIsSyncing(false);
   };
 
   const handleInstallLocal = async () => {
@@ -245,21 +253,20 @@ export function PluginsSettingsPanel() {
     try {
       const result = await installLocalPlugin(localPathDraft.trim());
       toastManager.add({
-        title: "Plugin installed",
-        description: `Installed "${result.installedPluginId}" into T3 Code.`,
+        title: gt`Plugin installed`,
+        description: gt`Installed "${{ id: result.installedPluginId }}" into T3 Code.`,
         type: "success",
       });
       setLocalPathDraft("");
       setInstallDialogOpen(false);
     } catch (err) {
       toastManager.add({
-        title: "Install failed",
+        title: gt`Install failed`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setIsInstalling(false);
     }
+    setIsInstalling(false);
   };
 
   const handleToggleSkillPreview = async (pluginId: string, skillName: string) => {
@@ -281,9 +288,9 @@ export function PluginsSettingsPanel() {
   const copyPrompt = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      toastManager.add({ title: "Copied to clipboard", description: text, type: "success" });
+      toastManager.add({ title: gt`Copied to clipboard`, description: text, type: "success" });
     } catch {
-      toastManager.add({ title: "Could not copy to clipboard", type: "error" });
+      toastManager.add({ title: gt`Could not copy to clipboard`, type: "error" });
     }
   };
 
@@ -296,25 +303,31 @@ export function PluginsSettingsPanel() {
             <div className="flex items-center gap-2">
               <BlocksIcon className="size-5 text-primary" />
               <h1 className="text-lg font-semibold tracking-tight text-foreground">
-                Plugins, Store, Skills &amp; MCPs
+                <T>Plugins, Store, Skills &amp; MCPs</T>
               </h1>
             </div>
             <p className="text-sm text-muted-foreground">
-              Install from the full Codex &amp; Claude Store, manage all skills &amp; MCP servers,
-              or build your own plugin. Invoke with{" "}
-              <code className="rounded bg-muted px-1 py-0.5 text-xs">@Plugin</code>,{" "}
-              <code className="rounded bg-muted px-1 py-0.5 text-xs">$skill</code>, or{" "}
-              <code className="rounded bg-muted px-1 py-0.5 text-xs">@mcp:name</code>.
+              <T>
+                Install from the full Codex &amp; Claude Store, manage all skills &amp; MCP servers,
+                or build your own plugin. Invoke with{" "}
+                <code className="rounded bg-muted px-1 py-0.5 text-xs">@Plugin</code>,{" "}
+                <code className="rounded bg-muted px-1 py-0.5 text-xs">$skill</code>, or{" "}
+                <code className="rounded bg-muted px-1 py-0.5 text-xs">@mcp:name</code>.
+              </T>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" variant="default" onClick={() => setCreateDialogOpen(true)}>
               <PlusIcon className="size-3.5" />
-              <span>Create Plugin</span>
+              <span>
+                <T>Create Plugin</T>
+              </span>
             </Button>
             <Button size="sm" variant="outline" onClick={() => setInstallDialogOpen(true)}>
               <FolderPlusIcon className="size-3.5" />
-              <span>Import Folder</span>
+              <span>
+                <T>Import Folder</T>
+              </span>
             </Button>
             <Button
               size="sm"
@@ -323,41 +336,39 @@ export function PluginsSettingsPanel() {
               onClick={() => void handleSyncFromCodex()}
             >
               <RefreshCwIcon className={cn("size-3.5", isSyncing && "animate-spin")} />
-              <span>{isSyncing ? "Migrating..." : "Migrate All → T3 App"}</span>
+              <span>{isSyncing ? gt`Migrating...` : gt`Migrate All → T3 App`}</span>
             </Button>
           </div>
         </div>
 
         {/* Main 4-Tab Bar */}
         <div className="flex flex-wrap items-center gap-1 rounded-xl bg-muted/60 p-1">
-          {(
-            [
-              {
-                id: "installed" as const,
-                label: "Installed",
-                icon: BlocksIcon,
-                badge: catalog ? `${catalog.enabledCount}/${catalog.totalCount}` : undefined,
-              },
-              {
-                id: "store" as const,
-                label: "Plugin Store",
-                icon: StoreIcon,
-                badge: "20k+",
-              },
-              {
-                id: "skills" as const,
-                label: "All Skills",
-                icon: SparklesIcon,
-                badge: skillsData ? String(skillsData.totalCount) : undefined,
-              },
-              {
-                id: "mcps" as const,
-                label: "MCP Servers",
-                icon: ServerIcon,
-                badge: mcpsData ? String(mcpsData.totalCount) : undefined,
-              },
-            ]
-          ).map((tab) => {
+          {[
+            {
+              id: "installed" as const,
+              label: gt({ context: "plugins settings tab" })`Installed`,
+              icon: BlocksIcon,
+              badge: catalog ? `${catalog.enabledCount}/${catalog.totalCount}` : undefined,
+            },
+            {
+              id: "store" as const,
+              label: gt({ context: "plugins settings tab" })`Plugin Store`,
+              icon: StoreIcon,
+              badge: "20k+",
+            },
+            {
+              id: "skills" as const,
+              label: gt({ context: "plugins settings tab" })`All Skills`,
+              icon: ScrollTextIcon,
+              badge: skillsData ? String(skillsData.totalCount) : undefined,
+            },
+            {
+              id: "mcps" as const,
+              label: gt({ context: "plugins settings tab" })`MCP Servers`,
+              icon: ServerIcon,
+              badge: mcpsData ? String(mcpsData.totalCount) : undefined,
+            },
+          ].map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
             return (
@@ -396,15 +407,16 @@ export function PluginsSettingsPanel() {
             {/* Search & Filters */}
             <div className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative min-w-56 flex-1">
-                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-                  <Input
+                <InputGroup className="min-w-56 flex-1">
+                  <InputGroupAddon>
+                    <SearchIcon aria-hidden />
+                  </InputGroupAddon>
+                  <InputGroupInput
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
-                    placeholder="Search installed plugins, skills, or categories..."
-                    className="pl-8"
+                    placeholder={gt`Search installed plugins, skills, or categories...`}
                   />
-                </div>
+                </InputGroup>
                 <div className="flex items-center gap-1 rounded-lg bg-muted/60 p-1">
                   {(["all", "enabled", "disabled"] as const).map((tab) => (
                     <button
@@ -437,7 +449,7 @@ export function PluginsSettingsPanel() {
                         : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground",
                     )}
                   >
-                    {cat === "all" ? "All Categories" : cat}
+                    {cat === "all" ? gt`All Categories` : cat}
                   </button>
                 ))}
               </div>
@@ -447,16 +459,16 @@ export function PluginsSettingsPanel() {
               <div className="flex items-center justify-between rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-sm text-destructive-foreground">
                 <span>{error}</span>
                 <Button size="xs" variant="outline" onClick={() => void refresh()}>
-                  Retry
+                  <T>Retry</T>
                 </Button>
               </div>
             ) : null}
 
             {isLoading && plugins.length === 0 ? (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {Array.from({ length: 6 }).map((_, idx) => (
+                {PLUGIN_SKELETON_KEYS.map((skeletonKey) => (
                   <div
-                    key={idx}
+                    key={skeletonKey}
                     className="h-28 animate-pulse rounded-xl bg-muted/40 ring-1 ring-black/5 dark:ring-white/6"
                   />
                 ))}
@@ -464,9 +476,13 @@ export function PluginsSettingsPanel() {
             ) : filteredPlugins.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border px-6 py-10 text-center">
                 <BlocksIcon className="mx-auto size-8 text-muted-foreground/60" />
-                <p className="mt-2 text-sm font-medium text-foreground">No matching plugins</p>
+                <p className="mt-2 text-sm font-medium text-foreground">
+                  <T>No matching plugins</T>
+                </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Browse the Plugin Store tab to install from 19,925 plugins or create a new one.
+                  <T>
+                    Browse the Plugin Store tab to install from 19,925 plugins or create a new one.
+                  </T>
                 </p>
               </div>
             ) : (
@@ -495,10 +511,10 @@ export function PluginsSettingsPanel() {
                               variant={plugin.source === "t3-app" ? "default" : "outline"}
                               size="sm"
                             >
-                              {sourceLabel(plugin.source)}
+                              {sourceLabel(plugin.source, m)}
                             </Badge>
                             {plugin.originProvider ? (
-                              <span className="text-[10px] text-muted-foreground">
+                              <span className="text-3xs text-muted-foreground">
                                 from {plugin.originProvider}
                               </span>
                             ) : null}
@@ -508,28 +524,25 @@ export function PluginsSettingsPanel() {
                           </p>
                         </div>
                       </div>
-                      <div
-                        onClick={(event) => event.stopPropagation()}
-                        className="shrink-0 pt-0.5"
-                      >
+                      <div onClick={(event) => event.stopPropagation()} className="shrink-0 pt-0.5">
                         <Switch
                           size="sm"
                           checked={plugin.enabled}
                           disabled={busyPluginId === plugin.id}
-                          aria-label={`Toggle ${plugin.displayName}`}
+                          aria-label={gt`Toggle ${{ name: plugin.displayName }}`}
                           onCheckedChange={(checked) => void handleToggle(plugin, checked)}
                         />
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-2xs text-muted-foreground">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant="secondary" size="sm">
                           {plugin.category}
                         </Badge>
                         {plugin.skills.length > 0 ? (
                           <span className="inline-flex items-center gap-1">
-                            <SparklesIcon className="size-3" />
+                            <ScrollTextIcon className="size-3" />
                             {plugin.skills.length} skill{plugin.skills.length === 1 ? "" : "s"}
                           </span>
                         ) : null}
@@ -540,7 +553,7 @@ export function PluginsSettingsPanel() {
                           </span>
                         ) : null}
                       </div>
-                      <code className="rounded bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      <code className="rounded bg-muted/70 px-1.5 py-0.5 text-3xs text-muted-foreground">
                         @{plugin.slug}
                       </code>
                     </div>
@@ -568,12 +581,12 @@ export function PluginsSettingsPanel() {
                 <div className="flex items-center gap-3">
                   <PluginAvatar plugin={activePlugin} httpBaseUrl={httpBaseUrl} size="lg" />
                   <div>
-                    <DialogTitle className="flex items-center gap-2">
-                      <span>{activePlugin.displayName}</span>
+                    <div className="flex items-center gap-2">
+                      <DialogTitle>{activePlugin.displayName}</DialogTitle>
                       <Badge variant="secondary" size="sm">
                         v{activePlugin.version}
                       </Badge>
-                    </DialogTitle>
+                    </div>
                     <DialogDescription className="mt-0.5">
                       {activePlugin.developerName} · {activePlugin.category} ·{" "}
                       <code>@{activePlugin.slug}</code>
@@ -597,14 +610,16 @@ export function PluginsSettingsPanel() {
                 {activePlugin.defaultPrompts.length > 0 ? (
                   <div className="space-y-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      Try with @{activePlugin.displayName}
+                      <T>
+                        Try with @<Var>{activePlugin.displayName}</Var>
+                      </T>
                     </h3>
                     <div className="flex flex-col gap-1.5">
-                      {activePlugin.defaultPrompts.map((prompt, idx) => {
+                      {activePlugin.defaultPrompts.map((prompt) => {
                         const mentionPrompt = `@${activePlugin.displayName} ${prompt}`;
                         return (
                           <button
-                            key={idx}
+                            key={prompt}
                             type="button"
                             onClick={() => void copyPrompt(mentionPrompt)}
                             className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-muted/50 px-3 py-2 text-left text-xs text-foreground transition-colors hover:bg-muted"
@@ -621,7 +636,9 @@ export function PluginsSettingsPanel() {
                 {activePlugin.skills.length > 0 ? (
                   <div className="space-y-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      Skills ({activePlugin.skills.length})
+                      <T>
+                        Skills (<Var>{activePlugin.skills.length}</Var>)
+                      </T>
                     </h3>
                     <div className="flex flex-col gap-1.5">
                       {activePlugin.skills.map((skill) => {
@@ -641,7 +658,7 @@ export function PluginsSettingsPanel() {
                             >
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                                  <SparklesIcon className="size-3 text-primary" />
+                                  <ScrollTextIcon className="size-3 text-primary" />
                                   <span>${skill.name}</span>
                                 </div>
                                 <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
@@ -655,7 +672,7 @@ export function PluginsSettingsPanel() {
                               )}
                             </button>
                             {isOpen ? (
-                              <pre className="max-h-60 overflow-auto border-t border-border/50 bg-muted/40 p-3 font-mono text-[11px] whitespace-pre-wrap text-foreground/85">
+                              <pre className="max-h-60 overflow-auto border-t border-border/50 bg-muted/40 p-3 font-mono text-2xs whitespace-pre-wrap text-foreground/85">
                                 {skillContentByKey[key] ?? "Loading SKILL.md..."}
                               </pre>
                             ) : null}
@@ -669,7 +686,9 @@ export function PluginsSettingsPanel() {
                 {activePlugin.mcpServers.length > 0 ? (
                   <div className="space-y-2">
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                      MCP Servers ({activePlugin.mcpServers.length})
+                      <T>
+                        MCP Servers (<Var>{activePlugin.mcpServers.length}</Var>)
+                      </T>
                     </h3>
                     <div className="flex flex-col gap-1.5">
                       {activePlugin.mcpServers.map((mcp) => (
@@ -679,7 +698,7 @@ export function PluginsSettingsPanel() {
                         >
                           <div className="min-w-0">
                             <div className="font-medium text-foreground">{mcp.name}</div>
-                            <div className="truncate font-mono text-[11px] text-muted-foreground">
+                            <div className="truncate font-mono text-2xs text-muted-foreground">
                               {mcp.url ??
                                 `${mcp.command ?? ""} ${(mcp.args ?? []).join(" ")}`.trim()}
                             </div>
@@ -693,8 +712,10 @@ export function PluginsSettingsPanel() {
                   </div>
                 ) : null}
 
-                <div className="rounded-lg bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
-                  <span className="font-medium text-foreground/80">Location: </span>
+                <div className="rounded-lg bg-muted/40 px-3 py-2 text-2xs text-muted-foreground">
+                  <span className="font-medium text-foreground/80">
+                    <T>Location: </T>
+                  </span>
                   <code className="break-all">{activePlugin.rootPath}</code>
                 </div>
               </div>
@@ -710,22 +731,26 @@ export function PluginsSettingsPanel() {
                       await removePlugin(activePlugin.id);
                       setActivePlugin(null);
                       toastManager.add({
-                        title: `Removed ${activePlugin.displayName}`,
+                        title: gt`Removed ${{ name: activePlugin.displayName }}`,
                         type: "success",
                       });
                     }}
                   >
                     <Trash2Icon className="size-3.5" />
-                    <span>Remove</span>
+                    <span>
+                      <T>Remove</T>
+                    </span>
                   </Button>
                 ) : (
                   <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                     <CheckIcon className="size-3.5 text-primary" />
-                    {activePlugin.installedInT3 ? "Stored in ~/.t3/plugins" : "Discovered on device"}
+                    {activePlugin.installedInT3
+                      ? gt`Stored in ~/.t3/plugins`
+                      : gt`Discovered on device`}
                   </span>
                 )}
                 <Button size="sm" variant="outline" onClick={() => setActivePlugin(null)}>
-                  Close
+                  <T>Close</T>
                 </Button>
               </div>
             </DialogFooter>
@@ -737,11 +762,15 @@ export function PluginsSettingsPanel() {
       <Dialog open={installDialogOpen} onOpenChange={setInstallDialogOpen}>
         <DialogPopup className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>Import Local Plugin Folder</DialogTitle>
+            <DialogTitle>
+              <T>Import Local Plugin Folder</T>
+            </DialogTitle>
             <DialogDescription>
-              Enter the path to a Codex or Agent Plugin folder containing{" "}
-              <code>.codex-plugin/plugin.json</code>, <code>plugin.json</code>, or{" "}
-              <code>skills/</code>.
+              <T>
+                Enter the path to a Codex or Agent Plugin folder containing{" "}
+                <code>.codex-plugin/plugin.json</code>, <code>plugin.json</code>, or{" "}
+                <code>skills/</code>.
+              </T>
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -756,14 +785,14 @@ export function PluginsSettingsPanel() {
           </DialogPanel>
           <DialogFooter>
             <Button size="sm" variant="outline" onClick={() => setInstallDialogOpen(false)}>
-              Cancel
+              <T>Cancel</T>
             </Button>
             <Button
               size="sm"
               disabled={!localPathDraft.trim() || isInstalling}
               onClick={() => void handleInstallLocal()}
             >
-              {isInstalling ? "Importing..." : "Import Plugin"}
+              {isInstalling ? gt`Importing...` : gt`Import Plugin`}
             </Button>
           </DialogFooter>
         </DialogPopup>

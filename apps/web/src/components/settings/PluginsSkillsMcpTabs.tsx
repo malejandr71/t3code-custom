@@ -1,6 +1,7 @@
 import type { EnvironmentId, McpGatewayServer } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useMessages } from "gt-react";
+import { T, Var, msg, useGT, useMessages } from "gt-react";
+import type { MessageResolver } from "../../i18n/messages";
 import {
   ArrowUpRightIcon,
   CheckCircle2Icon,
@@ -17,11 +18,11 @@ import {
   RefreshCwIcon,
   SearchIcon,
   ServerIcon,
-  SparklesIcon,
+  ScrollTextIcon,
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   useGlobalMcpServers,
   useGlobalSkills,
@@ -46,66 +47,79 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { CreateMcpDialog } from "./CreateMcpDialog";
 
-function skillSourceLabel(source: T3GlobalSkillSource): string {
+const SKILL_SKELETON_KEYS = ["sk-1", "sk-2", "sk-3", "sk-4", "sk-5", "sk-6"] as const;
+const MCP_SKELETON_KEYS = ["mcp-1", "mcp-2", "mcp-3", "mcp-4", "mcp-5"] as const;
+
+function skillSourceLabel(source: T3GlobalSkillSource, resolve: MessageResolver): string {
   switch (source) {
     case "t3-local":
-      return "T3 Custom";
+      return resolve(msg("T3 Custom"));
     case "t3-plugin":
-      return "T3 Plugin";
+      return resolve(msg("T3 Plugin"));
     case "codex":
       return "Codex";
     case "claude":
       return "Claude Code";
     case "claude-app":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "Claude App";
     case "gemini":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "Gemini / AGY";
     case "agents":
-      return "Shared Agents";
+      return resolve(msg("Shared Agents"));
     case "projects":
-      return "Projects";
+      return resolve(msg("Projects"));
   }
 }
 
-function mcpSourceLabel(source: T3GlobalMcpSource): string {
+function mcpSourceLabel(source: T3GlobalMcpSource, resolve: MessageResolver): string {
   switch (source) {
     case "t3-app":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "T3 App";
     case "t3-custom":
-      return "T3 Custom";
+      return resolve(msg("T3 Custom"));
     case "t3-plugin":
-      return "T3 Plugin";
+      return resolve(msg("T3 Plugin"));
     case "codex":
       return "Codex";
     case "claude":
       return "Claude Code";
     case "claude-app":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "Claude App";
     case "gemini":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "Gemini / AGY";
     case "opencode":
       return "OpenCode";
     case "kimi":
+      // oxlint-disable-next-line t3code/no-untranslated-copy -- product name, stays English
       return "Kimi Code";
   }
 }
 
-function mcpAuthBadgeLabel(mcp: T3GlobalMcpRecord): string | null {
-  if (mcp.headersHelper) return "Headers Helper";
+function mcpAuthBadgeLabel(mcp: T3GlobalMcpRecord, resolve: MessageResolver): string | null {
+  if (mcp.headersHelper) return resolve(msg("Headers Helper"));
   switch (mcp.authType) {
     case "bearer":
-      return "Bearer Token";
+      return resolve(msg("Bearer Token"));
     case "env-bearer":
-      return mcp.bearerTokenEnvVar ? `$${mcp.bearerTokenEnvVar}` : "Env Bearer";
+      return mcp.bearerTokenEnvVar ? `$${mcp.bearerTokenEnvVar}` : resolve(msg("Env Bearer"));
     case "api-key":
-      return mcp.apiKeyHeader ? `API Key (${mcp.apiKeyHeader})` : "API Key";
+      return mcp.apiKeyHeader
+        ? resolve(msg`API Key (${{ header: mcp.apiKeyHeader }})`)
+        : resolve(msg("API Key"));
     case "headers":
-      return `Headers (${mcp.headerKeys?.length ?? 1})`;
+      return resolve(msg`Headers (${{ count: mcp.headerKeys?.length ?? 1 }})`);
     case "oauth":
       return "OAuth";
     default:
@@ -118,6 +132,8 @@ export function GlobalSkillsTab({
 }: {
   readonly environmentId: EnvironmentId | null;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const {
     data,
     skills,
@@ -141,23 +157,18 @@ export function GlobalSkillsTab({
   const [newInstructions, setNewInstructions] = useState("");
   const [isCreating, setIsCreating] = useState(false);
 
-  const sources = useMemo(() => {
-    const entries = Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]);
-    return entries;
-  }, [data?.sourceCounts]);
+  const sources = Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return skills.filter((s) => {
-      if (sourceFilter !== "all" && s.source !== sourceFilter) return false;
-      if (!q) return true;
-      return (
-        s.name.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        s.ownerName.toLowerCase().includes(q)
-      );
-    });
-  }, [skills, query, sourceFilter]);
+  const q = query.trim().toLowerCase();
+  const filtered = skills.filter((s) => {
+    if (sourceFilter !== "all" && s.source !== sourceFilter) return false;
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      s.description.toLowerCase().includes(q) ||
+      s.ownerName.toLowerCase().includes(q)
+    );
+  });
 
   const handleExpand = async (skillId: string) => {
     if (expandedId === skillId) {
@@ -184,8 +195,8 @@ export function GlobalSkillsTab({
         instructions: newInstructions.trim() || `# ${newName.trim()}\n\n${newDesc.trim()}`,
       });
       toastManager.add({
-        title: `Created $${newName.trim()}`,
-        description: "Saved to ~/.t3/skills and enabled across all providers.",
+        title: gt`Created $${{ name: newName.trim() }}`,
+        description: gt`Saved to ${{ path: "~/.t3/skills" }} and enabled across all providers.`,
         type: "success",
       });
       setNewName("");
@@ -194,30 +205,32 @@ export function GlobalSkillsTab({
       setCreateOpen(false);
     } catch (err) {
       toastManager.add({
-        title: "Failed to create skill",
+        title: gt`Failed to create skill`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setIsCreating(false);
     }
+    setIsCreating(false);
   };
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative min-w-56 flex-1">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
+        <InputGroup className="min-w-56 flex-1">
+          <InputGroupAddon>
+            <SearchIcon aria-hidden />
+          </InputGroupAddon>
+          <InputGroupInput
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={`Search all ${data?.totalCount ?? 0} skills ($name, owner, description)...`}
-            className="pl-8"
+            placeholder={gt`Search all ${{ count: data?.totalCount ?? 0 }} skills ($name, owner, description)...`}
           />
-        </div>
+        </InputGroup>
         <Button size="sm" onClick={() => setCreateOpen(true)}>
           <PlusIcon className="size-3.5" />
-          <span>Create Skill</span>
+          <span>
+            <T>Create Skill</T>
+          </span>
         </Button>
       </div>
 
@@ -233,7 +246,9 @@ export function GlobalSkillsTab({
               : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground",
           )}
         >
-          All ({data?.totalCount ?? 0})
+          <T>
+            All (<Var>{data?.totalCount ?? 0}</Var>)
+          </T>
         </button>
         {sources.map(([src, count]) => (
           <button
@@ -247,7 +262,7 @@ export function GlobalSkillsTab({
                 : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground",
             )}
           >
-            {skillSourceLabel(src as T3GlobalSkillSource)} ({count})
+            {skillSourceLabel(src as T3GlobalSkillSource, m)} ({count})
           </button>
         ))}
       </div>
@@ -256,15 +271,15 @@ export function GlobalSkillsTab({
         <div className="flex items-center justify-between rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-sm text-destructive-foreground">
           <span>{error}</span>
           <Button size="xs" variant="outline" onClick={() => void refresh()}>
-            Retry
+            <T>Retry</T>
           </Button>
         </div>
       ) : null}
 
       {isLoading && skills.length === 0 ? (
         <div className="space-y-2">
-          {Array.from({ length: 6 }).map((_, idx) => (
-            <div key={idx} className="h-16 animate-pulse rounded-xl bg-muted/40" />
+          {SKILL_SKELETON_KEYS.map((skeletonKey) => (
+            <div key={skeletonKey} className="h-16 animate-pulse rounded-xl bg-muted/40" />
           ))}
         </div>
       ) : (
@@ -292,10 +307,10 @@ export function GlobalSkillsTab({
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <SparklesIcon className="size-3.5 text-primary" />
+                        <ScrollTextIcon className="size-3.5 text-primary" />
                         <span className="text-sm font-semibold text-foreground">${skill.name}</span>
                         <Badge variant="outline" size="sm">
-                          {skillSourceLabel(skill.source)}
+                          {skillSourceLabel(skill.source, m)}
                         </Badge>
                         <span className="text-xs text-muted-foreground">· {skill.ownerName}</span>
                       </div>
@@ -309,10 +324,13 @@ export function GlobalSkillsTab({
                     <Button
                       size="icon-xs"
                       variant="ghost"
-                      title={`Copy $${skill.name}`}
+                      title={gt`Copy $${{ name: skill.name }}`}
                       onClick={() => {
                         void navigator.clipboard.writeText(`$${skill.name}`);
-                        toastManager.add({ title: `Copied $${skill.name}`, type: "success" });
+                        toastManager.add({
+                          title: gt`Copied $${{ name: skill.name }}`,
+                          type: "success",
+                        });
                       }}
                     >
                       <CopyIcon className="size-3.5" />
@@ -323,7 +341,10 @@ export function GlobalSkillsTab({
                         variant="ghost"
                         onClick={async () => {
                           await removeSkill(skill.id);
-                          toastManager.add({ title: `Removed $${skill.name}`, type: "success" });
+                          toastManager.add({
+                            title: gt`Removed $${{ name: skill.name }}`,
+                            type: "success",
+                          });
                         }}
                       >
                         <Trash2Icon className="size-3.5 text-destructive" />
@@ -337,9 +358,14 @@ export function GlobalSkillsTab({
                         setBusyId(skill.id);
                         try {
                           await toggleSkill(skill.id, checked);
-                        } finally {
-                          setBusyId(null);
+                        } catch (err) {
+                          toastManager.add({
+                            title: gt`Failed to update skill`,
+                            description: err instanceof Error ? err.message : String(err),
+                            type: "error",
+                          });
                         }
+                        setBusyId(null);
                       }}
                     />
                   </div>
@@ -347,10 +373,10 @@ export function GlobalSkillsTab({
 
                 {isOpen ? (
                   <div className="border-t border-border/50 bg-muted/30 p-3">
-                    <div className="mb-2 text-[11px] text-muted-foreground">
+                    <div className="mb-2 text-2xs text-muted-foreground">
                       <code>{skill.path}</code>
                     </div>
-                    <pre className="max-h-72 overflow-auto rounded-lg bg-background/70 p-3 font-mono text-[11px] whitespace-pre-wrap text-foreground/90">
+                    <pre className="max-h-72 overflow-auto rounded-lg bg-background/70 p-3 font-mono text-2xs whitespace-pre-wrap text-foreground/90">
                       {contentById[skill.id] ?? "Loading SKILL.md..."}
                     </pre>
                   </div>
@@ -360,7 +386,10 @@ export function GlobalSkillsTab({
           })}
           {filtered.length > 150 ? (
             <p className="py-2 text-center text-xs text-muted-foreground">
-              Showing first 150 of {filtered.length} matching skills. Use search to narrow down.
+              <T>
+                Showing first 150 of <Var>{filtered.length}</Var> matching skills. Use search to
+                narrow down.
+              </T>
             </p>
           ) : null}
         </div>
@@ -370,10 +399,17 @@ export function GlobalSkillsTab({
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogPopup className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>Create Skill</DialogTitle>
+            <DialogTitle>
+              <T>Create Skill</T>
+            </DialogTitle>
             <DialogDescription>
-              Creates a reusable <code>SKILL.md</code> under <code>~/.t3/skills</code> usable via{" "}
-              <code>${newName.trim() || "my-skill"}</code> in any provider.
+              <T>
+                Creates a reusable <code>SKILL.md</code> under <code>~/.t3/skills</code> usable via{" "}
+                <code>
+                  $<Var>{newName.trim() || "my-skill"}</Var>
+                </code>{" "}
+                in any provider.
+              </T>
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
@@ -381,32 +417,31 @@ export function GlobalSkillsTab({
               <Input
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="Skill name (e.g. code-review-ar)"
+                placeholder={gt`Skill name (e.g. code-review-ar)`}
               />
               <Input
                 value={newDesc}
                 onChange={(e) => setNewDesc(e.target.value)}
-                placeholder="Short description"
+                placeholder={gt`Short description`}
               />
               <Textarea
                 value={newInstructions}
                 onChange={(e) => setNewInstructions(e.target.value)}
                 placeholder="# Instructions&#10;Write the exact instructions for the agent..."
                 rows={6}
-                className="font-mono text-xs"
               />
             </div>
           </DialogPanel>
           <DialogFooter>
             <Button size="sm" variant="outline" onClick={() => setCreateOpen(false)}>
-              Cancel
+              <T>Cancel</T>
             </Button>
             <Button
               size="sm"
               disabled={!newName.trim() || isCreating}
               onClick={() => void handleCreateSkill()}
             >
-              {isCreating ? "Creating..." : "Create Skill"}
+              {isCreating ? gt`Creating...` : gt`Create Skill`}
             </Button>
           </DialogFooter>
         </DialogPopup>
@@ -415,12 +450,9 @@ export function GlobalSkillsTab({
   );
 }
 
-export function GlobalMcpsTab({
-  environmentId,
-}: {
-  readonly environmentId: EnvironmentId | null;
-}) {
+export function GlobalMcpsTab({ environmentId }: { readonly environmentId: EnvironmentId | null }) {
   const m = useMessages();
+  const gt = useGT();
   const {
     data,
     mcps,
@@ -435,7 +467,9 @@ export function GlobalMcpsTab({
   } = useGlobalMcpServers(environmentId, true);
 
   const settings = useAtomValue(
-    environmentId ? serverEnvironment.settingsValueAtom(environmentId) : serverEnvironment.settingsValueAtom("" as EnvironmentId),
+    environmentId
+      ? serverEnvironment.settingsValueAtom(environmentId)
+      : serverEnvironment.settingsValueAtom("" as EnvironmentId),
   );
   const gatewayQuery = useEnvironmentQuery(
     environmentId ? serverEnvironment.mcpGatewayServers({ environmentId, input: {} }) : null,
@@ -468,18 +502,16 @@ export function GlobalMcpsTab({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingMcp, setEditingMcp] = useState<T3GlobalMcpRecord | null>(null);
 
-  const gatewayByKey = useMemo(() => {
-    const byName = new Map<string, McpGatewayServer>();
-    const byUrl = new Map<string, McpGatewayServer>();
-    for (const srv of gatewayQuery.data?.servers ?? []) {
-      byName.set(srv.name.toLowerCase(), srv);
-      const cfg = settings?.mcpServers?.[srv.name];
-      if (cfg?.transport.type === "http") {
-        byUrl.set(cfg.transport.url.trim().toLowerCase().replace(/\/+$/, ""), srv);
-      }
+  const byName = new Map<string, McpGatewayServer>();
+  const byUrl = new Map<string, McpGatewayServer>();
+  for (const srv of gatewayQuery.data?.servers ?? []) {
+    byName.set(srv.name.toLowerCase(), srv);
+    const cfg = settings?.mcpServers?.[srv.name];
+    if (cfg?.transport.type === "http") {
+      byUrl.set(cfg.transport.url.trim().toLowerCase().replace(/\/+$/, ""), srv);
     }
-    return { byName, byUrl };
-  }, [gatewayQuery.data?.servers, settings?.mcpServers]);
+  }
+  const gatewayByKey = { byName, byUrl };
 
   const signInFlow = useMcpSignInDialog(
     environmentId && signInTarget
@@ -538,13 +570,17 @@ export function GlobalMcpsTab({
       : null,
   );
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the external MCP OAuth sign-in after the hook renders with the new target, because begin() reads that render's target
   useEffect(() => {
     if (!signInTarget || signInTarget.nonce === startedSignInNonce.current) return;
     startedSignInNonce.current = signInTarget.nonce;
     void signInFlow.begin();
   }, [signInTarget, signInFlow]);
 
-  const handleStartOAuth = (mcp: T3GlobalMcpRecord, matchedGateway: McpGatewayServer | undefined) => {
+  const handleStartOAuth = (
+    mcp: T3GlobalMcpRecord,
+    matchedGateway: McpGatewayServer | undefined,
+  ) => {
     if (!environmentId || !mcp.url) return;
     const serverName = matchedGateway?.name ?? mcp.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
     setSignInTarget({
@@ -563,61 +599,57 @@ export function GlobalMcpsTab({
       if (res._tag === "Failure") {
         toastManager.add({
           type: "error",
-          title: `Couldn't sign out of ${serverName}`,
+          title: gt`Couldn't sign out of ${{ serverName }}`,
           description: formatEnvironmentQueryError(res.cause, m),
         });
       } else {
-        toastManager.add({ type: "success", title: `Signed out of ${serverName}` });
+        toastManager.add({ type: "success", title: gt`Signed out of ${{ serverName }}` });
         gatewayQuery.refresh();
       }
-    } finally {
-      setSigningOutName(null);
+    } catch (err) {
+      toastManager.add({
+        title: gt`Couldn't sign out of ${{ serverName }}`,
+        description: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
     }
+    setSigningOutName(null);
   };
 
-  const sources = useMemo(
-    () => Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]),
-    [data?.sourceCounts],
-  );
+  const sources = Object.entries(data?.sourceCounts ?? {}).sort((a, b) => b[1] - a[1]);
 
-  const appLevelEnabledCount = useMemo(
-    () => mcps.filter((m) => m.appLevel && m.enabled).length,
-    [mcps],
-  );
+  const appLevelEnabledCount = mcps.filter((m) => m.appLevel && m.enabled).length;
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return mcps.filter((m) => {
-      if (sourceFilter !== "all" && m.source !== sourceFilter) return false;
-      if (!q) return true;
-      return (
-        m.name.toLowerCase().includes(q) ||
-        (m.description ?? "").toLowerCase().includes(q) ||
-        m.ownerName.toLowerCase().includes(q) ||
-        (m.url ?? "").toLowerCase().includes(q) ||
-        (m.command ?? "").toLowerCase().includes(q)
-      );
-    });
-  }, [mcps, query, sourceFilter]);
+  const q = query.trim().toLowerCase();
+  const filtered = mcps.filter((m) => {
+    if (sourceFilter !== "all" && m.source !== sourceFilter) return false;
+    if (!q) return true;
+    return (
+      m.name.toLowerCase().includes(q) ||
+      (m.description ?? "").toLowerCase().includes(q) ||
+      m.ownerName.toLowerCase().includes(q) ||
+      (m.url ?? "").toLowerCase().includes(q) ||
+      (m.command ?? "").toLowerCase().includes(q)
+    );
+  });
 
   const handleMigrateAll = async () => {
     setIsMigrating(true);
     try {
       const result = await migrateMcps();
       toastManager.add({
-        title: "Migrated to T3 Code App level",
-        description: `${result.totalAppMcpsCount} MCP server(s) & ${result.totalAppPluginsCount} plugin(s) are now managed at T3 App level across all providers.`,
+        title: gt`Migrated to T3 Code App level`,
+        description: gt`Now managed at T3 App level across all providers. MCP servers: ${{ mcps: result.totalAppMcpsCount }}. Plugins: ${{ plugins: result.totalAppPluginsCount }}.`,
         type: "success",
       });
     } catch (err) {
       toastManager.add({
-        title: "Migration failed",
+        title: gt`Migration failed`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setIsMigrating(false);
     }
+    setIsMigrating(false);
   };
 
   const handleQuickTest = async (mcp: T3GlobalMcpRecord) => {
@@ -634,22 +666,21 @@ export function GlobalMcpsTab({
       });
       toastManager.add({
         title: res.ok
-          ? `${mcp.name} connected (${res.latencyMs}ms)`
+          ? gt`${{ name: mcp.name }} connected (${{ latency: res.latencyMs }}ms)`
           : res.needsAuth
-            ? `${mcp.name} reachable · Needs Auth`
-            : `${mcp.name} check failed`,
+            ? gt`${{ name: mcp.name }} reachable · Needs Auth`
+            : gt`${{ name: mcp.name }} check failed`,
         description: res.message,
         type: res.ok ? "success" : res.needsAuth ? "info" : "error",
       });
     } catch (err) {
       toastManager.add({
-        title: `Could not test ${mcp.name}`,
+        title: gt`Could not test ${{ name: mcp.name }}`,
         description: err instanceof Error ? err.message : String(err),
         type: "error",
       });
-    } finally {
-      setTestingId(null);
     }
+    setTestingId(null);
   };
 
   return (
@@ -659,9 +690,13 @@ export function GlobalMcpsTab({
         <div className="flex items-center gap-2 text-foreground/90">
           <LayersIcon className="size-4 shrink-0 text-primary" />
           <span>
-            <strong>{appLevelEnabledCount} active T3 App MCP server(s)</strong> automatically
-            injected into <strong>all providers</strong> (Claude, Codex, Kimi, ZCode, OpenCode,
-            Antigravity).
+            <T>
+              <strong>
+                <Var>{appLevelEnabledCount}</Var> active T3 App MCP server(s)
+              </strong>{" "}
+              automatically injected into <strong>all providers</strong> (Claude, Codex, Kimi,
+              ZCode, OpenCode, Antigravity).
+            </T>
           </span>
         </div>
         <Button
@@ -671,20 +706,21 @@ export function GlobalMcpsTab({
           onClick={() => void handleMigrateAll()}
         >
           <RefreshCwIcon className={cn("size-3", isMigrating && "animate-spin")} />
-          <span>{isMigrating ? "Migrating..." : "Migrate from Providers"}</span>
+          <span>{isMigrating ? gt`Migrating...` : gt`Migrate from Providers`}</span>
         </Button>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative min-w-56 flex-1">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
+        <InputGroup className="min-w-56 flex-1">
+          <InputGroupAddon>
+            <SearchIcon aria-hidden />
+          </InputGroupAddon>
+          <InputGroupInput
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={`Search all ${data?.totalCount ?? 0} MCP servers (name, endpoint URL, command)...`}
-            className="pl-8"
+            placeholder={gt`Search all ${{ count: data?.totalCount ?? 0 }} MCP servers (name, endpoint URL, command)...`}
           />
-        </div>
+        </InputGroup>
         <Button
           size="sm"
           onClick={() => {
@@ -693,7 +729,9 @@ export function GlobalMcpsTab({
           }}
         >
           <PlusIcon className="size-3.5" />
-          <span>Add Custom MCP</span>
+          <span>
+            <T>Add Custom MCP</T>
+          </span>
         </Button>
       </div>
 
@@ -709,7 +747,9 @@ export function GlobalMcpsTab({
               : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground",
           )}
         >
-          All ({data?.totalCount ?? 0})
+          <T>
+            All (<Var>{data?.totalCount ?? 0}</Var>)
+          </T>
         </button>
         {sources.map(([src, count]) => (
           <button
@@ -723,7 +763,7 @@ export function GlobalMcpsTab({
                 : "bg-muted/70 text-muted-foreground hover:bg-muted hover:text-foreground",
             )}
           >
-            {mcpSourceLabel(src as T3GlobalMcpSource)} ({count})
+            {mcpSourceLabel(src as T3GlobalMcpSource, m)} ({count})
           </button>
         ))}
       </div>
@@ -732,23 +772,22 @@ export function GlobalMcpsTab({
         <div className="flex items-center justify-between rounded-xl border border-destructive/30 bg-destructive/8 px-4 py-3 text-sm text-destructive-foreground">
           <span>{error}</span>
           <Button size="xs" variant="outline" onClick={() => void refresh()}>
-            Retry
+            <T>Retry</T>
           </Button>
         </div>
       ) : null}
 
       {isLoading && mcps.length === 0 ? (
         <div className="space-y-2">
-          {Array.from({ length: 5 }).map((_, idx) => (
-            <div key={idx} className="h-20 animate-pulse rounded-xl bg-muted/40" />
+          {MCP_SKELETON_KEYS.map((skeletonKey) => (
+            <div key={skeletonKey} className="h-20 animate-pulse rounded-xl bg-muted/40" />
           ))}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           {filtered.map((mcp) => {
-            const target =
-              mcp.url ?? `${mcp.command ?? ""} ${(mcp.args ?? []).join(" ")}`.trim();
-            const authLabel = mcpAuthBadgeLabel(mcp);
+            const target = mcp.url ?? `${mcp.command ?? ""} ${(mcp.args ?? []).join(" ")}`.trim();
+            const authLabel = mcpAuthBadgeLabel(mcp, m);
             const normalizedUrl = mcp.url?.trim().toLowerCase().replace(/\/+$/, "");
             const matchedGateway =
               gatewayByKey.byName.get(mcp.name.toLowerCase()) ??
@@ -781,25 +820,31 @@ export function GlobalMcpsTab({
                           {mcp.type.toUpperCase()}
                         </Badge>
                         {isGatewaySignedIn ? (
-                          <Badge variant="default" size="sm" className="gap-1 bg-emerald-600/90 text-white">
+                          <Badge variant="success" size="sm">
                             <CheckCircle2Icon className="size-2.5" />
-                            <span>Signed in</span>
+                            <span>
+                              <T>Signed in</T>
+                            </span>
                           </Badge>
                         ) : authLabel ? (
-                          <Badge variant="secondary" size="sm" className="gap-1">
+                          <Badge variant="secondary" size="sm">
                             <KeyRoundIcon className="size-2.5" />
                             <span>{authLabel}</span>
                           </Badge>
                         ) : null}
                       </div>
-                      <p
-                        className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground"
-                        title={target}
-                      >
-                        {target}
-                      </p>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <p className="mt-0.5 truncate font-mono text-2xs text-muted-foreground">
+                              {target}
+                            </p>
+                          }
+                        />
+                        <TooltipPopup>{target}</TooltipPopup>
+                      </Tooltip>
                       {mcp.description ? (
-                        <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground/85">
+                        <p className="mt-0.5 line-clamp-1 text-2xs text-muted-foreground/85">
                           {mcp.description}
                         </p>
                       ) : null}
@@ -817,7 +862,9 @@ export function GlobalMcpsTab({
                         >
                           <LogOutIcon className="size-3" />
                           <span>
-                            {signingOutName === matchedGateway.name ? "Signing out…" : "Sign out"}
+                            {signingOutName === matchedGateway.name
+                              ? gt`Signing out…`
+                              : gt`Sign out`}
                           </span>
                         </Button>
                       ) : (
@@ -827,14 +874,16 @@ export function GlobalMcpsTab({
                           onClick={() => handleStartOAuth(mcp, matchedGateway)}
                         >
                           <LogInIcon className="size-3" />
-                          <span>Sign in</span>
+                          <span>
+                            <T>Sign in</T>
+                          </span>
                         </Button>
                       )
                     ) : null}
                     <Button
                       size="icon-xs"
                       variant="ghost"
-                      title="Test connection"
+                      title={gt`Test connection`}
                       disabled={testingId === mcp.id}
                       onClick={() => void handleQuickTest(mcp)}
                     >
@@ -848,7 +897,7 @@ export function GlobalMcpsTab({
                       <Button
                         size="icon-xs"
                         variant="ghost"
-                        title="Edit MCP server"
+                        title={gt`Edit MCP server`}
                         onClick={() => {
                           setEditingMcp(mcp);
                           setDialogOpen(true);
@@ -861,10 +910,13 @@ export function GlobalMcpsTab({
                       <Button
                         size="icon-xs"
                         variant="ghost"
-                        title="Remove MCP server"
+                        title={gt`Remove MCP server`}
                         onClick={async () => {
                           await removeMcp(mcp.id);
-                          toastManager.add({ title: `Removed ${mcp.name}`, type: "success" });
+                          toastManager.add({
+                            title: gt`Removed ${{ name: mcp.name }}`,
+                            type: "success",
+                          });
                         }}
                       >
                         <Trash2Icon className="size-3.5 text-destructive" />
@@ -877,7 +929,11 @@ export function GlobalMcpsTab({
                       onCheckedChange={async (checked) => {
                         setBusyId(mcp.id);
                         try {
-                          if (matchedGateway && environmentId && settings?.mcpServers?.[matchedGateway.name]) {
+                          if (
+                            matchedGateway &&
+                            environmentId &&
+                            settings?.mcpServers?.[matchedGateway.name]
+                          ) {
                             await updateSettings({
                               environmentId,
                               input: {
@@ -895,24 +951,31 @@ export function GlobalMcpsTab({
                           } else {
                             await toggleMcp(mcp.id, checked);
                           }
-                        } finally {
-                          setBusyId(null);
+                        } catch (err) {
+                          toastManager.add({
+                            title: gt`Failed to update MCP server`,
+                            description: err instanceof Error ? err.message : String(err),
+                            type: "error",
+                          });
                         }
+                        setBusyId(null);
                       }}
                     />
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+                <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-2xs text-muted-foreground">
                   <div className="flex min-w-0 items-center gap-1.5">
                     {mcp.appLevel ? (
-                      <Badge variant="default" size="sm" className="gap-1">
+                      <Badge variant="default" size="sm">
                         <ArrowUpRightIcon className="size-2.5" />
-                        <span>All Providers</span>
+                        <span>
+                          <T>All Providers</T>
+                        </span>
                       </Badge>
                     ) : (
                       <Badge variant="secondary" size="sm">
-                        {mcpSourceLabel(mcp.source)}
+                        {mcpSourceLabel(mcp.source, m)}
                       </Badge>
                     )}
                     <span className="truncate">{mcp.ownerName}</span>
@@ -921,9 +984,12 @@ export function GlobalMcpsTab({
                     type="button"
                     onClick={() => {
                       void navigator.clipboard.writeText(`@mcp:${mcp.name}`);
-                      toastManager.add({ title: `Copied @mcp:${mcp.name}`, type: "success" });
+                      toastManager.add({
+                        title: gt`Copied ${{ mention: `@mcp:${mcp.name}` }}`,
+                        type: "success",
+                      });
                     }}
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-muted/70 px-1.5 py-0.5 font-mono text-3xs hover:bg-muted"
                   >
                     <CopyIcon className="size-2.5" />
                     <span>@mcp:{mcp.name}</span>

@@ -17752,6 +17752,233 @@
   "dfabc4c20ab78d41": "No licenses match that search.",
   "a6f0345697704afa": "Loading open-source notices…",
   "b52370a0dcac31a2": "Replay panel animation preview",
+  "c9a65887f6ab9967": "Codex Runtime",
+  "744f8082bb0953f1": "Codex Curated",
+  "ccf7722795ad7509": "Claude Official",
+  "91f870184ab8ed7b": "Store",
+  "9d05421baf6e6d4b": "Local",
+  "aaad0baf3fdc202c": "Failed to update plugin",
+  "fc15971118e51db7": "Migrated Plugins & MCPs to T3 App",
+  "7e55dfa2556673d0": [
+    "Now at T3 Code App level across all providers. Plugins: ",
+    ["plugins"],
+    ", MCP servers: ",
+    ["mcps"],
+    " (new plugins: +",
+    ["newPlugins"],
+    ", new MCP servers: +",
+    ["newMcps"],
+    ")."
+  ],
+  "f9bb39590f3c3d8e": "Migration failed",
+  "6349a0ebc48a9aa4": "Plugin installed",
+  "c6a986b0cd08af75": ["Installed \"", ["id"], "\" into T3 Code."],
+  "98c23df0e0b2d81c": "Install failed",
+  "f93da03652b8fe10": "Copied to clipboard",
+  "3a4588ebb3890bab": "Could not copy to clipboard",
+  "dd0a3bf1f736a93c": "Migrating...",
+  "548d779a1ec7cfb6": "Migrate All → T3 App",
+  "adc0f3375712abe5": "Installed",
+  "337107a646abd348": "Plugin Store",
+  "f3ec2ba97ff96a85": "All Skills",
+  "e9c893ca12399b00": "MCP Servers",
+  "6072a3c8d535332d": "Search installed plugins, skills, or categories...",
+  "22ebb4c6fef6d72d": "All Categories",
+  "a99fc482d1ce0615": ["Toggle ", ["name"]],
+  "61eb4b3061c7057d": ["Removed ", ["name"]],
+  "b240f316cb19f956": "Stored in ~/.t3/plugins",
+  "bddf7a5a31224c47": "Discovered on device",
+  "acfd35f6e75ca49e": "Importing...",
+  "502001a045af94de": "Import Plugin",
+  "e0640f7fca0a0b10": "Plugins, Store, Skills & MCPs",
+  "aac99d877d0d60fe": [
+    "Install from the full Codex & Claude Store, manage all skills & MCP servers, or build your own plugin. Invoke with",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": "@Plugin"
+    },
+    ",",
+    " ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "$skill"
+    },
+    ", or",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": "@mcp:name"
+    },
+    "."
+  ],
+  "16d336c00d3ebaa3": "Create Plugin",
+  "85e825c85ffbd85b": "Import Folder",
+  "2a1650ba87571c55": "No matching plugins",
+  "0f70b4ae11a5a0c5": "Browse the Plugin Store tab to install from 19,925 plugins or create a new one.",
+  "e6b917ec718bbbbb": [
+    "Try with @",
+    {
+      "i": 1,
+      "v": "v"
+    }
+  ],
+  "a377b7d96092b193": [
+    "Skills (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "5a6a692e58c84bb4": [
+    "MCP Servers (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "0416d0d060ec17f9": "Location: ",
+  "055ee895c54f1094": "Import Local Plugin Folder",
+  "4065c33e0e200de2": [
+    "Enter the path to a Codex or Agent Plugin folder containing",
+    " ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": ".codex-plugin/plugin.json"
+    },
+    ", ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "plugin.json"
+    },
+    ", or",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": "skills/"
+    },
+    "."
+  ],
+  "a30ee2b8047bd10a": "T3 Custom",
+  "31f6a2b1e73c31b6": "T3 Plugin",
+  "d8ff1121327da885": "Shared Agents",
+  "5716e54c5e65c604": "Headers Helper",
+  "84a1e5be55b266c0": "Bearer Token",
+  "0c0f79decbca46c5": "Env Bearer",
+  "023d3ac640ae4101": ["API Key (", ["header"], ")"],
+  "cf89c6df711fce6a": "API Key",
+  "187345785e592eb1": ["Headers (", ["count"], ")"],
+  "fa14a54d0c654cc2": ["Created $", ["name"]],
+  "7b90d1752e5e34dd": ["Saved to ", ["path"], " and enabled across all providers."],
+  "2a8a1d43df950b49": "Failed to create skill",
+  "49cc7d9839155db5": ["Search all ", ["count"], " skills ($name, owner, description)..."],
+  "722c96239451e838": ["Copy $", ["name"]],
+  "e0940e1019b5b969": ["Copied $", ["name"]],
+  "5a0794d80ea42018": ["Removed $", ["name"]],
+  "e5744796a1784474": "Failed to update skill",
+  "2820a239cdeceed1": "Skill name (e.g. code-review-ar)",
+  "594a5f5ae261d8dc": "Short description",
+  "cf7e5bb640a3e6c3": "Create Skill",
+  "e7bf405fae784b88": ["Couldn't sign out of ", ["serverName"]],
+  "41ace34f50febc6a": ["Signed out of ", ["serverName"]],
+  "5f6bf1371c5bf75d": "Migrated to T3 Code App level",
+  "e6e73701ebf57ef1": [
+    "Now managed at T3 App level across all providers. MCP servers: ",
+    ["mcps"],
+    ". Plugins: ",
+    ["plugins"],
+    "."
+  ],
+  "df9ed92108a8ab19": [["name"], " connected (", ["latency"], "ms)"],
+  "4050ba4a3f5ac681": [["name"], " reachable · Needs Auth"],
+  "26a089f4be95da1e": [["name"], " check failed"],
+  "446746b0e441a494": ["Could not test ", ["name"]],
+  "ff72d619d8916fbe": "Migrate from Providers",
+  "d696b2adaf09c4c5": ["Search all ", ["count"], " MCP servers (name, endpoint URL, command)..."],
+  "197cea22cd1da496": "Signing out…",
+  "505a2a9deaa8fa0e": "Sign out",
+  "044b2cc9f591b198": "Test connection",
+  "6795c889b25e640f": "Edit MCP server",
+  "9a7a060f8516545f": "Remove MCP server",
+  "abf47dc750fde7fb": "Failed to update MCP server",
+  "ce87ef61801e9c02": ["Copied ", ["mention"]],
+  "02faeb1a4245c274": "Create Skill",
+  "fe36778a8f4690cd": [
+    "All (",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    ")"
+  ],
+  "0031c5581a98ac09": [
+    "Showing first 150 of ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " matching skills. Use search to narrow down."
+  ],
+  "88a04e2794724262": [
+    "Creates a reusable ",
+    {
+      "t": "code",
+      "i": 1,
+      "c": "SKILL.md"
+    },
+    " under ",
+    {
+      "t": "code",
+      "i": 2,
+      "c": "~/.t3/skills"
+    },
+    " usable via",
+    " ",
+    {
+      "t": "code",
+      "i": 3,
+      "c": [
+        "$",
+        {
+          "i": 4,
+          "v": "v"
+        }
+      ]
+    },
+    " ",
+    "in any provider."
+  ],
+  "6cd6dd6c53c4c24b": [
+    {
+      "t": "strong",
+      "i": 1,
+      "c": [
+        {
+          "i": 2,
+          "v": "v"
+        },
+        " active T3 App MCP server(s)"
+      ]
+    },
+    " ",
+    "automatically injected into ",
+    {
+      "t": "strong",
+      "i": 3,
+      "c": "all providers"
+    },
+    " (Claude, Codex, Kimi, ZCode, OpenCode, Antigravity)."
+  ],
+  "e19730fe6a39caf9": "Add Custom MCP",
+  "8cadccc2ba950f0d": "All Providers",
   "1ecf552066a9867c": ["Send ", ["signal"]],
   "7048eb1a797cac72": [
     "Send ",
@@ -21974,7 +22201,7 @@
   "809a44f7d19a7a67": "Manage usage",
   "8926cd2b89fd6a50": "Check status",
   "9b0af7e7051bb974": "Sign in to this provider to check subscription limits.",
-  "e65e6605f4e212db": "Connected — this provider does not report live percentage quota windows.",
+  "f92a25241fc68a5b": "Connected. This provider does not report live percentage quota windows.",
   "a00e74aaa421c524": "left",
   "79dc57b3b1a40f91": [
     {
