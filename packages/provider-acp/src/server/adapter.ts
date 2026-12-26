@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-
 import { buildAcpAppMcpServers } from "@t3tools/shared/appMcpServers";
 import {
   type ChatAttachment,
@@ -1315,10 +1313,7 @@ export function acpMcpContext(
   }
   const sourceServers = session.tools?.servers ?? [];
   const appMcps = buildAcpAppMcpServers(undefined, {
-    names: [
-      ...sourceServers.map((s) => s.name),
-      ...(session.tools?.disabledAgentMcpServers ?? []),
-    ],
+    names: [...sourceServers.map((s) => s.name), ...(session.tools?.disabledAgentMcpServers ?? [])],
     urls: sourceServers.flatMap((s) => (s.transport.type === "http" ? [s.transport.url] : [])),
   });
   const exposure = mcpToolExposureMode(deferMcpTools);

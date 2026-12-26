@@ -1,7 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off
-// @effect-diagnostics globalFetch:off
-import * as NodeFs from "node:fs/promises";
-import * as NodeOs from "node:os";
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- Plain async quota probe: reads the Kimi CLI credential files under the user's home and calls Kimi's OAuth and usage endpoints.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import type { ServerProviderUsageLimits, ServerProviderUsageWindow } from "@t3tools/contracts";
@@ -53,18 +52,18 @@ async function readKimiCredentials(
   readonly refreshToken?: string;
   readonly expired: boolean;
 } | null> {
-  const home = environment.HOME?.trim() || NodeOs.homedir();
+  const home = environment.HOME?.trim() || NodeOS.homedir();
   const kimiHome = environment.KIMI_CODE_HOME?.trim() || NodePath.join(home, ".kimi-code");
   const credDir = NodePath.join(kimiHome, "credentials");
   let files: string[];
   try {
-    files = (await NodeFs.readdir(credDir)).filter((f) => f.endsWith(".json")).sort();
+    files = (await NodeFSP.readdir(credDir)).filter((f) => f.endsWith(".json")).sort();
   } catch {
     return null;
   }
   for (const file of files) {
     try {
-      const raw = await NodeFs.readFile(NodePath.join(credDir, file), "utf8");
+      const raw = await NodeFSP.readFile(NodePath.join(credDir, file), "utf8");
       const parsed = JSON.parse(raw) as KimiCredentialFile;
       const accessToken = parsed.access_token || parsed.accessToken;
       const refreshToken = parsed.refresh_token || parsed.refreshToken;
