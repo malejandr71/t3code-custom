@@ -112,6 +112,8 @@ def _model_arg(name: str | None) -> str | None:
 # ---------------- dialects ----------------
 
 def openai_chat(body: dict) -> dict:
+    if body.get("tools") or body.get("tool_choice") not in (None, "none"):
+        raise ApiError(400, "Vision Gateway does not support structured tool calls; use a tool-capable gateway.")
     media = Media()
     try:
         turns = []

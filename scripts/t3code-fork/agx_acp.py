@@ -5711,10 +5711,25 @@ class Agent:
             turn.stream_socket = conn.sock
             return conn.getresponse()
 
+        import os
+        import sys
+
+        trace_timing = os.environ.get("AGX_TRACE_GATEWAY_TIMING") == "1"
+        pacing_started = time.monotonic() if trace_timing else 0.0
         _wait_for_ip_pacing(turn, step=step, is_retry=is_retry)
         if turn.cancelled.is_set():
             return "cancelled", "", [], False
+        request_started = time.monotonic() if trace_timing else 0.0
         response = send_request(connection)
+        if trace_timing:
+            headers_received = time.monotonic()
+            print(
+                f"[agx timing] step={step} retry={is_retry} status={response.status} "
+                f"pacing_ms={(request_started - pacing_started) * 1000:.1f} "
+                f"gateway_headers_ms={(headers_received - request_started) * 1000:.1f}",
+                file=sys.stderr,
+                flush=True,
+            )
         if response.status in (401, 403):
             response.read(2048)
             response.close()
