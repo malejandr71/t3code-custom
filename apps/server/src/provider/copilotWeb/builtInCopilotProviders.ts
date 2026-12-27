@@ -392,7 +392,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 export MAX_MCP_OUTPUT_TOKENS="\${MAX_MCP_OUTPUT_TOKENS:-25000}"
 export BASH_MAX_OUTPUT_LENGTH="\${BASH_MAX_OUTPUT_LENGTH:-30000}"
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-180000}"
 # Opus 5.5 xhigh/max routinely think for 2-6.5 minutes before emitting output; raise Claude Code's
 # stream/API timeout above that window and cap retries so a refused/timed-out turn never loops 10x.
 export API_TIMEOUT_MS="\${API_TIMEOUT_MS:-900000}"
@@ -412,9 +412,9 @@ if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
       ln -s "$entry" "$link" || true
     fi
   done
-  if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
-    node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
-    if [ -x "$node_bin" ]; then
+  node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
+  if [ -x "$node_bin" ]; then
+    if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
       "$node_bin" -e '
         const fs = require("fs");
         try {
@@ -425,6 +425,48 @@ if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
           if (Object.keys(out).length > 0) fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\\n");
         } catch {}
       ' "$HOME/.claude/settings.json" "$CLAUDE_HOME/settings.json" 2>/dev/null || true
+    fi
+    if [ -f "$HOME/.claude.json" ]; then
+      "$node_bin" -e '
+        const fs = require("fs");
+        const crypto = require("crypto");
+        try {
+          const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const srcMcp = src && typeof src.mcpServers === "object" && !Array.isArray(src.mcpServers) && src.mcpServers ? src.mcpServers : null;
+          if (!srcMcp || Object.keys(srcMcp).length === 0) process.exit(0);
+          const dstPath = process.argv[2];
+          let dst;
+          try {
+            const raw = fs.readFileSync(dstPath, "utf8");
+            dst = JSON.parse(raw);
+            if (!dst || typeof dst !== "object" || Array.isArray(dst)) process.exit(0);
+          } catch (err) {
+            if (!err || err.code !== "ENOENT") process.exit(0);
+            dst = {};
+          }
+          if (dst.mcpServers !== undefined && (!dst.mcpServers || typeof dst.mcpServers !== "object" || Array.isArray(dst.mcpServers))) process.exit(0);
+          const dstMcp = Object.create(null);
+          if (dst.mcpServers) {
+            for (const [k, v] of Object.entries(dst.mcpServers)) {
+              Object.defineProperty(dstMcp, k, { value: v, enumerable: true, writable: true, configurable: true });
+            }
+          }
+          let changed = false;
+          for (const [k, v] of Object.entries(srcMcp)) {
+            if (!Object.prototype.hasOwnProperty.call(dstMcp, k)) {
+              Object.defineProperty(dstMcp, k, { value: v, enumerable: true, writable: true, configurable: true });
+              changed = true;
+            }
+          }
+          if (changed) {
+            dst.mcpServers = dstMcp;
+            const tmp = dstPath + ".tmp." + process.pid + "." + crypto.randomBytes(6).toString("hex");
+            fs.writeFileSync(tmp, JSON.stringify(dst, null, 2) + "\\n", { mode: 0o600, flag: "wx" });
+            fs.chmodSync(tmp, 0o600);
+            fs.renameSync(tmp, dstPath);
+          }
+        } catch {}
+      ' "$HOME/.claude.json" "$CLAUDE_HOME/.claude.json" 2>/dev/null || true
     fi
   fi
 fi
@@ -573,7 +615,7 @@ export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 export MAX_MCP_OUTPUT_TOKENS="\${MAX_MCP_OUTPUT_TOKENS:-25000}"
 export BASH_MAX_OUTPUT_LENGTH="\${BASH_MAX_OUTPUT_LENGTH:-30000}"
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-200000}"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="\${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-180000}"
 export API_TIMEOUT_MS="\${API_TIMEOUT_MS:-900000}"
 export CLAUDE_STREAM_IDLE_TIMEOUT_MS="\${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-900000}"
 export CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS="\${CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS:-900000}"
@@ -591,9 +633,9 @@ if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
       ln -s "$entry" "$link" || true
     fi
   done
-  if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
-    node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
-    if [ -x "$node_bin" ]; then
+  node_bin="$(command -v node 2>/dev/null || echo "$HOME/.local/bin/node")"
+  if [ -x "$node_bin" ]; then
+    if [ ! -f "$CLAUDE_HOME/settings.json" ] && [ -f "$HOME/.claude/settings.json" ]; then
       "$node_bin" -e '
         const fs = require("fs");
         try {
@@ -604,6 +646,48 @@ if [ -n "$CLAUDE_HOME" ] && [ "$CLAUDE_HOME" != "$HOME/.claude" ]; then
           if (Object.keys(out).length > 0) fs.writeFileSync(process.argv[2], JSON.stringify(out, null, 2) + "\\n");
         } catch {}
       ' "$HOME/.claude/settings.json" "$CLAUDE_HOME/settings.json" 2>/dev/null || true
+    fi
+    if [ -f "$HOME/.claude.json" ]; then
+      "$node_bin" -e '
+        const fs = require("fs");
+        const crypto = require("crypto");
+        try {
+          const src = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const srcMcp = src && typeof src.mcpServers === "object" && !Array.isArray(src.mcpServers) && src.mcpServers ? src.mcpServers : null;
+          if (!srcMcp || Object.keys(srcMcp).length === 0) process.exit(0);
+          const dstPath = process.argv[2];
+          let dst;
+          try {
+            const raw = fs.readFileSync(dstPath, "utf8");
+            dst = JSON.parse(raw);
+            if (!dst || typeof dst !== "object" || Array.isArray(dst)) process.exit(0);
+          } catch (err) {
+            if (!err || err.code !== "ENOENT") process.exit(0);
+            dst = {};
+          }
+          if (dst.mcpServers !== undefined && (!dst.mcpServers || typeof dst.mcpServers !== "object" || Array.isArray(dst.mcpServers))) process.exit(0);
+          const dstMcp = Object.create(null);
+          if (dst.mcpServers) {
+            for (const [k, v] of Object.entries(dst.mcpServers)) {
+              Object.defineProperty(dstMcp, k, { value: v, enumerable: true, writable: true, configurable: true });
+            }
+          }
+          let changed = false;
+          for (const [k, v] of Object.entries(srcMcp)) {
+            if (!Object.prototype.hasOwnProperty.call(dstMcp, k)) {
+              Object.defineProperty(dstMcp, k, { value: v, enumerable: true, writable: true, configurable: true });
+              changed = true;
+            }
+          }
+          if (changed) {
+            dst.mcpServers = dstMcp;
+            const tmp = dstPath + ".tmp." + process.pid + "." + crypto.randomBytes(6).toString("hex");
+            fs.writeFileSync(tmp, JSON.stringify(dst, null, 2) + "\\n", { mode: 0o600, flag: "wx" });
+            fs.chmodSync(tmp, 0o600);
+            fs.renameSync(tmp, dstPath);
+          }
+        } catch {}
+      ' "$HOME/.claude.json" "$CLAUDE_HOME/.claude.json" 2>/dev/null || true
     fi
   fi
 fi

@@ -16,30 +16,42 @@ import {
   CopilotTransientError,
   CopilotTurnCancelledError,
   POWERPOINT_HOME_URL,
-  POWERPOINT_ORIGIN,
   readCopilotSessionState,
+  sanitizeEffortToken,
+  sanitizeUpstreamErrorCode,
   writeCopilotSessionState,
+  type CopilotOfficeMutationInfo,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
   type CopilotTurnImage,
 } from "./browserEngine.ts";
 import { isAcceptableGpt63ServerModel, type CopilotWebModelSpec } from "./modelCatalog.ts";
+import {
+  acquireAugLoopTokenViaCookies,
+  AUGLOOP_SCOPE,
+  AUGLOOP_WAC_CLIENT_ID,
+  AUGLOOP_WAC_ORIGIN,
+  AUGLOOP_WAC_REDIRECT_URI,
+  DEFAULT_MSA_REFRESH_TOKEN_TTL_MS,
+  hasStorageStateCookies,
+} from "./oauthCookieAuth.ts";
 
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
   requirePlaywright("playwright-core") as typeof import("playwright-core");
 
 const MS_TOKEN_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
-const PPT_SPA_CLIENT_ID = "2821b473-fe24-4c86-ba16-62834d6e80c3";
-const PPT_SPA_REDIRECT_URI = "https://powerpoint.cloud.microsoft/auth.html";
-const AUGLOOP_SCOPE = "https://augloop.office.com/v2/.default openid profile offline_access";
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
+const PROACTIVE_ACCESS_REFRESH_LEAD_MS = 90 * 60_000;
+const PROACTIVE_REFRESH_TOKEN_LEAD_MS = 6 * 3_600_000;
 const ANON_TOKEN_REFRESH_LEAD_MS = 15 * 60_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
 const WS_KEEPALIVE_MS = 10_000;
+/** Recycle an idle shared WS if no server frame (`~` or JSON) arrived for 35s despite 10s pings. */
+const IDLE_SOCKET_STALE_MS = 35_000;
 const TURN_TIMEOUT_MS = 120_000;
 const SEED_DEADLINE_MS = 125_000;
 const MAX_HISTORY_MESSAGES = 20;
@@ -77,6 +89,7 @@ export interface DirectAugLoopPersistedState {
   readonly refreshTokenExpiresAt?: number;
   readonly augToken?: string;
   readonly augTokenExpiresAt?: number;
+  readonly augTokenClientId?: string;
   readonly lanes: Readonly<Record<string, DirectAugLoopLaneSeed>>;
   readonly updatedAt: string;
 }
@@ -130,6 +143,8 @@ export interface DirectAugLoopEngineOptions {
   ) => DirectAugLoopSocketLike;
   /** Test seam: override OAuth2 refresh-token exchange. */
   readonly refreshTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  /** Test seam: override pure-HTTP cookie PKCE token acquisition (zero Chromium). */
+  readonly acquireTokenViaCookiesFn?: () => Promise<DirectAugLoopTokenResponse>;
   /** Test seam: override ephemeral Playwright session seeding. */
   readonly seedLaneFn?: (lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>;
   /** Test seam: override direct AugLoop `/files` image upload. */
@@ -152,8 +167,88 @@ export class SeedExpiredError extends Error {
   }
 }
 
+interface PptAgentToolTelemetryItem {
+  readonly toolName?: string;
+  readonly success?: boolean;
+  readonly returnedRevisedDoc?: boolean;
+  readonly modifiesDocument?: boolean;
+  readonly crcNoChange?: boolean;
+}
+
+export interface PptAgentTelemetry {
+  readonly agentModelTypeUsed?: string;
+  readonly resolvedModelConfig?: { readonly effort?: string };
+  readonly toolsTelemetry?: ReadonlyArray<PptAgentToolTelemetryItem>;
+  readonly falseSuccessTelemetry?: {
+    readonly falseSuccess?: boolean;
+    readonly missingPush?: boolean;
+    readonly pushNotApplied?: boolean;
+    readonly containerDocumentMutated?: boolean;
+    readonly containerPushEmitted?: boolean;
+  };
+}
+
+const PPT_MUTATING_TOOL_NAME_RE =
+  /(?:^(?:add|create|insert|edit|update|modify|delete|remove|replace|generate|design|build|apply|push|save|revise|write|render|restyle|format|duplicate|reorder|move|merge|split|clear|set)(?:[_-]?)(?:slide|slides|presentation|deck|shape|shapes|text|layout|theme|chart|table|image|ooxml|xml|ppt|note|notes|section)(?:$|[A-Z0-9_-])|(?:^|[_-])(?:slide|slides|presentation|deck)(?:[_-]?)(?:add|create|insert|edit|update|modify|delete|remove|replace|generate|design|build|apply|push|save|revise|write)(?:$|[A-Z0-9_-]))/i;
+const PPT_READONLY_TOOL_NAME_RE =
+  /^(?:fetch|get|read|list|inspect|describe|search|find|check|query|count|preview)(?:_|(?=[A-Z]))/;
+const PPT_READONLY_DENY_RE =
+  /(?:edit|write|update|replace|delete|remove|insert|create|add|modify|mutate|apply|format|style|move|reorder|duplicate|clear|set|save|push)/i;
+
+/**
+ * Detects structurally from Microsoft PowerPoint AugLoop's own `agentTelemetry` whether the server
+ * executed slide/presentation mutation tools (`modifiesDocument`, `returnedRevisedDoc`,
+ * `containerDocumentMutated`, `containerPushEmitted`, or mutating slide tool names).
+ */
+export function detectPowerPointOfficeMutation(
+  ...telemetries: ReadonlyArray<PptAgentTelemetry | undefined>
+): CopilotOfficeMutationInfo | undefined {
+  const mutatingTools = new Set<string>();
+  const reasons: string[] = [];
+
+  for (const telemetry of telemetries) {
+    if (!telemetry) continue;
+    for (const tool of telemetry.toolsTelemetry ?? []) {
+      const name = typeof tool.toolName === "string" ? tool.toolName.trim() : "";
+      const isExplicitReadOnly =
+        Boolean(name) && PPT_READONLY_TOOL_NAME_RE.test(name) && !PPT_READONLY_DENY_RE.test(name);
+      const flagged =
+        tool.modifiesDocument === true ||
+        tool.returnedRevisedDoc === true ||
+        (Boolean(name) && !isExplicitReadOnly && PPT_MUTATING_TOOL_NAME_RE.test(name));
+      if (flagged) {
+        mutatingTools.add(name || "unknown_ppt_tool");
+        if (tool.modifiesDocument === true && !reasons.includes("modifiesDocument")) {
+          reasons.push("modifiesDocument");
+        }
+        if (tool.returnedRevisedDoc === true && !reasons.includes("returnedRevisedDoc")) {
+          reasons.push("returnedRevisedDoc");
+        }
+      }
+    }
+    const fst = telemetry.falseSuccessTelemetry;
+    if (fst?.containerDocumentMutated === true && !reasons.includes("containerDocumentMutated")) {
+      reasons.push("containerDocumentMutated");
+    }
+    if (fst?.containerPushEmitted === true && !reasons.includes("containerPushEmitted")) {
+      reasons.push("containerPushEmitted");
+    }
+  }
+
+  if (mutatingTools.size === 0 && reasons.length === 0) return undefined;
+  const tools = [...mutatingTools];
+  const reasonParts = [...reasons];
+  if (tools.length > 0) reasonParts.push(`tools=${tools.join(",")}`);
+  return {
+    detected: true,
+    tools,
+    reason: `ppt:${reasonParts.join(";")}`,
+  };
+}
+
 interface PendingQuery {
   accumulated: string;
+  finalText?: string;
   thoughts: string;
   startedAt: number;
   firstFrameAt?: number;
@@ -163,6 +258,7 @@ interface PendingQuery {
   modelUsed?: string;
   effort?: string;
   responseId?: string;
+  officeMutation?: CopilotOfficeMutationInfo;
   onDelta?: ((delta: string) => void) | undefined;
   onThought?: ((thought: string, hardcoded: boolean) => void) | undefined;
   /** First query-matched ack frame: refreshes pre-output liveness once. */
@@ -173,6 +269,7 @@ interface PendingQuery {
     modelUsed?: string;
     effort?: string;
     responseId?: string;
+    officeMutation?: CopilotOfficeMutationInfo;
   }) => void;
   reject: (err: Error) => void;
 }
@@ -180,6 +277,7 @@ interface PendingQuery {
 interface DirectSharedTransport {
   ws: DirectAugLoopSocketLike | undefined;
   wsReady: boolean;
+  lastServerActivityAt: number;
   keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   provisionedToken: string | undefined;
   cvBase: string;
@@ -792,14 +890,15 @@ export async function exchangeMicrosoftRefreshToken(
   userAgent = DEFAULT_USER_AGENT,
 ): Promise<DirectAugLoopTokenResponse> {
   const form = new URLSearchParams({
-    client_id: PPT_SPA_CLIENT_ID,
-    redirect_uri: PPT_SPA_REDIRECT_URI,
+    client_id: AUGLOOP_WAC_CLIENT_ID,
+    redirect_uri: AUGLOOP_WAC_REDIRECT_URI,
     scope: AUGLOOP_SCOPE,
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   });
   const res = await postFormIpv4(MS_TOKEN_URL, form, {
-    Origin: POWERPOINT_ORIGIN,
+    Origin: AUGLOOP_WAC_ORIGIN,
+    Referer: `${AUGLOOP_WAC_ORIGIN}/`,
     "User-Agent": userAgent,
   });
   let parsed: {
@@ -829,10 +928,11 @@ export async function exchangeMicrosoftRefreshToken(
   const now = Date.now();
   const accessTokenExpiresAt =
     decodeJwtExpiryMs(parsed.access_token) ?? now + Number(parsed.expires_in ?? 3600) * 1_000;
-  const refreshTokenExpiresAt =
-    typeof parsed.refresh_token_expires_in === "number"
+  const refreshTokenExpiresAt = parsed.refresh_token
+    ? typeof parsed.refresh_token_expires_in === "number"
       ? now + parsed.refresh_token_expires_in * 1_000
-      : undefined;
+      : now + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS
+    : undefined;
   return {
     accessToken: parsed.access_token,
     accessTokenExpiresAt,
@@ -885,6 +985,27 @@ function mapModelToAgentModelType(model: CopilotWebModelSpec): string | undefine
   const id = model.xavierModelId?.trim();
   if (!id || id.toLowerCase() === "auto") return undefined;
   return id;
+}
+
+/**
+ * Strips heavy deck media blobs (`ppt/media/*`) and speaker notes (`ppt/notesSlides/*`) from
+ * `partData` so every PowerPoint turn stays lean and avoids injecting sample slide images
+ * (e.g. "Cats up close" JPEGs) into upstream reasoning context.
+ */
+export function selectLeanPptPartData(
+  partData: ReadonlyArray<DirectAugLoopPart>,
+): ReadonlyArray<DirectAugLoopPart> {
+  if (partData.length <= 5) return partData;
+  const filtered = partData.filter((p) => {
+    const name = (p.name ?? "").toLowerCase();
+    if (!name) return true;
+    return (
+      !name.startsWith("ppt/media/") &&
+      !name.startsWith("ppt/notesslides/") &&
+      !name.startsWith("ppt/notesmasters/")
+    );
+  });
+  return filtered.length > 0 ? filtered : partData;
 }
 
 function normalizeEffort(raw: string | undefined): string | undefined {
@@ -944,6 +1065,9 @@ export class DirectAugLoopEngine {
     headers: Readonly<Record<string, string>>,
   ) => DirectAugLoopSocketLike;
   private readonly refreshTokenFn: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  private readonly acquireTokenViaCookiesFn:
+    | (() => Promise<DirectAugLoopTokenResponse>)
+    | undefined;
   private readonly seedLaneFn:
     | ((lane: number, signal?: AbortSignal) => Promise<DirectAugLoopSeedResult>)
     | undefined;
@@ -956,6 +1080,7 @@ export class DirectAugLoopEngine {
   private readonly shared: DirectSharedTransport = {
     ws: undefined,
     wsReady: false,
+    lastServerActivityAt: 0,
     keepaliveTimer: undefined,
     provisionedToken: undefined,
     cvBase: NodeCrypto.randomBytes(16).toString("base64").replace(/=+$/, ""),
@@ -998,6 +1123,7 @@ export class DirectAugLoopEngine {
     this.refreshTokenFn =
       options.refreshTokenFn ??
       ((rt) => exchangeMicrosoftRefreshToken(rt, this.resolveUserAgent()));
+    this.acquireTokenViaCookiesFn = options.acquireTokenViaCookiesFn;
     this.seedLaneFn = options.seedLaneFn;
     this.uploadImageFn = options.uploadImageFn ?? uploadAugLoopImageDirect;
     this.state = readDirectSessionState(this.profileDir) ?? {
@@ -1097,6 +1223,7 @@ export class DirectAugLoopEngine {
     readonly refreshTokenExpiresAt?: number | undefined;
     readonly augToken?: string | undefined;
     readonly augTokenExpiresAt?: number | undefined;
+    readonly augTokenClientId?: string | undefined;
     readonly lanes?: Readonly<Record<string, DirectAugLoopLaneSeed>>;
   }): void {
     const refreshToken = "refreshToken" in patch ? patch.refreshToken : this.state.refreshToken;
@@ -1107,12 +1234,15 @@ export class DirectAugLoopEngine {
     const augToken = "augToken" in patch ? patch.augToken : this.state.augToken;
     const augTokenExpiresAt =
       "augTokenExpiresAt" in patch ? patch.augTokenExpiresAt : this.state.augTokenExpiresAt;
+    const augTokenClientId =
+      "augTokenClientId" in patch ? patch.augTokenClientId : this.state.augTokenClientId;
     this.state = {
       version: 1,
       ...(refreshToken !== undefined ? { refreshToken } : {}),
       ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
       ...(augToken !== undefined ? { augToken } : {}),
       ...(augTokenExpiresAt !== undefined ? { augTokenExpiresAt } : {}),
+      ...(augTokenClientId !== undefined ? { augTokenClientId } : {}),
       lanes: patch.lanes ?? this.state.lanes,
       updatedAt: new Date().toISOString(),
     };
@@ -1128,6 +1258,7 @@ export class DirectAugLoopEngine {
     const ws = sh.ws;
     sh.ws = undefined;
     sh.wsReady = false;
+    sh.lastServerActivityAt = 0;
     sh.provisionedToken = undefined;
     if (ws) {
       try {
@@ -1230,8 +1361,65 @@ export class DirectAugLoopEngine {
     await this.undiciDispatcher.close().catch(() => {});
   }
 
-  /** Returns a valid AugLoop access token, refreshing via serialized OAuth2 flow if near expiry. */
+  private syncNewerTokensFromDisk(): void {
+    const disk = readDirectSessionState(this.profileDir);
+    if (!disk) return;
+    const diskAugExp = disk.augTokenExpiresAt ?? 0;
+    const memAugExp = this.state.augTokenExpiresAt ?? 0;
+    const diskRtExp = disk.refreshTokenExpiresAt ?? 0;
+    const memRtExp = this.state.refreshTokenExpiresAt ?? 0;
+    const diskUpgradesClient =
+      disk.augTokenClientId === AUGLOOP_WAC_CLIENT_ID &&
+      this.state.augTokenClientId !== AUGLOOP_WAC_CLIENT_ID;
+    const takeAug = Boolean(disk.augToken && (diskUpgradesClient || diskAugExp > memAugExp));
+    const takeRt = Boolean(
+      disk.refreshToken && (diskUpgradesClient || !this.state.refreshToken || diskRtExp > memRtExp),
+    );
+    if (takeAug || takeRt) {
+      this.state = {
+        ...this.state,
+        ...(takeAug
+          ? {
+              augToken: disk.augToken!,
+              augTokenExpiresAt: diskAugExp,
+              ...(disk.augTokenClientId ? { augTokenClientId: disk.augTokenClientId } : {}),
+            }
+          : {}),
+        ...(takeRt
+          ? {
+              refreshToken: disk.refreshToken!,
+              ...(diskRtExp > 0 ? { refreshTokenExpiresAt: diskRtExp } : {}),
+            }
+          : {}),
+      };
+    }
+  }
+
+  /** Proactively refreshes AugLoop access/refresh tokens before expiry (zero Chromium). */
+  async ensureFreshTokens(): Promise<boolean> {
+    this.syncNewerTokensFromDisk();
+    const hasCookies = hasStorageStateCookies(this.storageStatePath);
+    const hasSource = Boolean(
+      this.state.refreshToken || this.acquireTokenViaCookiesFn || hasCookies,
+    );
+    if (!hasSource) return false;
+    const now = Date.now();
+    const accessExp = this.state.augTokenExpiresAt ?? 0;
+    const rtExp = this.state.refreshTokenExpiresAt ?? 0;
+    const legacyClientToken = hasCookies && this.state.augTokenClientId !== AUGLOOP_WAC_CLIENT_ID;
+    const needsRefresh =
+      legacyClientToken ||
+      !this.state.refreshToken ||
+      accessExp <= now + PROACTIVE_ACCESS_REFRESH_LEAD_MS ||
+      (rtExp > 0 && rtExp <= now + PROACTIVE_REFRESH_TOKEN_LEAD_MS);
+    if (!needsRefresh) return false;
+    await this.ensureAugToken(true);
+    return true;
+  }
+
+  /** Returns a valid AugLoop access token, refreshing via serialized OAuth2 flow or silent HTTP PKCE. */
   async ensureAugToken(forceRefresh = false): Promise<string> {
+    this.syncNewerTokensFromDisk();
     const now = Date.now();
     if (
       !forceRefresh &&
@@ -1245,36 +1433,70 @@ export class DirectAugLoopEngine {
     if (this.refreshInFlight) return this.refreshInFlight;
 
     const rt = this.state.refreshToken;
-    if (!rt) {
+    const canTryCookiePkce = Boolean(
+      this.acquireTokenViaCookiesFn || hasStorageStateCookies(this.storageStatePath),
+    );
+    if (!rt && !canTryCookiePkce) {
       throw new SeedExpiredError("No cached Microsoft refresh token; session seed required.");
     }
 
     this.refreshInFlight = (async () => {
       try {
-        const res = await this.refreshTokenFn(rt);
-        this.persistState({
-          augToken: res.accessToken,
-          augTokenExpiresAt: res.accessTokenExpiresAt,
-          ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
-          ...(res.refreshTokenExpiresAt
-            ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt }
-            : {}),
-        });
-        const minsLeft = Math.round((res.accessTokenExpiresAt - Date.now()) / 60_000);
-        this.log(
-          `[copilot-web:direct] Refreshed AugLoop OAuth2 access token directly (valid ~${minsLeft}m, zero Chromium).`,
-        );
-        return res.accessToken;
-      } catch (err) {
-        if (err instanceof SeedExpiredError) {
-          this.persistState({
-            refreshToken: undefined,
-            refreshTokenExpiresAt: undefined,
-            augToken: undefined,
-            augTokenExpiresAt: undefined,
-          });
+        if (rt) {
+          try {
+            const res = await this.refreshTokenFn(rt);
+            const rtExp = res.refreshToken
+              ? (res.refreshTokenExpiresAt ?? Date.now() + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS)
+              : undefined;
+            this.persistState({
+              augToken: res.accessToken,
+              augTokenExpiresAt: res.accessTokenExpiresAt,
+              augTokenClientId: AUGLOOP_WAC_CLIENT_ID,
+              ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+              ...(rtExp !== undefined ? { refreshTokenExpiresAt: rtExp } : {}),
+            });
+            const minsLeft = Math.round((res.accessTokenExpiresAt - Date.now()) / 60_000);
+            this.log(
+              `[copilot-web:direct] Refreshed AugLoop OAuth2 access token directly (valid ~${minsLeft}m, zero Chromium).`,
+            );
+            return res.accessToken;
+          } catch (err) {
+            if (!(err instanceof SeedExpiredError) || !canTryCookiePkce) {
+              if (err instanceof SeedExpiredError) {
+                this.persistState({
+                  refreshToken: undefined,
+                  refreshTokenExpiresAt: undefined,
+                  augToken: undefined,
+                  augTokenExpiresAt: undefined,
+                });
+              }
+              throw err;
+            }
+            this.log(
+              `[copilot-web:direct] Cached refresh token expired (${err.message}); re-acquiring via silent HTTP cookie PKCE...`,
+            );
+          }
         }
-        throw err;
+
+        // Pure-HTTP silent PKCE token acquisition from storage-state.json cookies (~1.5s, zero Chromium).
+        const cookieRes = await (this.acquireTokenViaCookiesFn
+          ? this.acquireTokenViaCookiesFn()
+          : acquireAugLoopTokenViaCookies(this.storageStatePath, this.resolveUserAgent()));
+        const rtExp = cookieRes.refreshToken
+          ? (cookieRes.refreshTokenExpiresAt ?? Date.now() + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS)
+          : undefined;
+        this.persistState({
+          augToken: cookieRes.accessToken,
+          augTokenExpiresAt: cookieRes.accessTokenExpiresAt,
+          augTokenClientId: AUGLOOP_WAC_CLIENT_ID,
+          ...(cookieRes.refreshToken ? { refreshToken: cookieRes.refreshToken } : {}),
+          ...(rtExp !== undefined ? { refreshTokenExpiresAt: rtExp } : {}),
+        });
+        const minsLeft = Math.round((cookieRes.accessTokenExpiresAt - Date.now()) / 60_000);
+        this.log(
+          `[copilot-web:direct] Re-acquired fresh AugLoop OAuth2 token + refresh token via silent HTTP PKCE (valid ~${minsLeft}m, zero Chromium).`,
+        );
+        return cookieRes.accessToken;
       } finally {
         this.refreshInFlight = undefined;
       }
@@ -1320,7 +1542,9 @@ export class DirectAugLoopEngine {
         }
         this.persistState({
           lanes: { "0": res.laneSeed },
-          ...(res.augToken ? { augToken: res.augToken } : {}),
+          ...(res.augToken
+            ? { augToken: res.augToken, augTokenClientId: AUGLOOP_WAC_CLIENT_ID }
+            : {}),
           ...(res.augTokenExpiresAt ? { augTokenExpiresAt: res.augTokenExpiresAt } : {}),
           ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
           ...(res.refreshTokenExpiresAt
@@ -1464,13 +1688,17 @@ export class DirectAugLoopEngine {
             };
             const post = res.request().postData() ?? "";
             const cid = new URLSearchParams(post).get("client_id");
-            if (json.refresh_token && cid === PPT_SPA_CLIENT_ID) {
+            if (json.refresh_token && cid === AUGLOOP_WAC_CLIENT_ID) {
               refreshToken = json.refresh_token;
               if (typeof json.refresh_token_expires_in === "number") {
                 refreshTokenExpiresAt = Date.now() + json.refresh_token_expires_in * 1_000;
               }
             }
-            if (json.access_token && (json.scope ?? "").toLowerCase().includes("augloop")) {
+            if (
+              json.access_token &&
+              cid === AUGLOOP_WAC_CLIENT_ID &&
+              (json.scope ?? "").toLowerCase().includes("augloop")
+            ) {
               augToken = json.access_token;
               augTokenExpiresAt =
                 decodeJwtExpiryMs(json.access_token) ??
@@ -1781,7 +2009,7 @@ export class DirectAugLoopEngine {
                 if (
                   entry.credentialType === "RefreshToken" &&
                   entry.secret &&
-                  (!entry.clientId || entry.clientId === targetClientId)
+                  entry.clientId === targetClientId
                 ) {
                   out.push({ secret: entry.secret, expiresOn: Number(entry.expiresOn ?? 0) });
                 }
@@ -1790,7 +2018,7 @@ export class DirectAugLoopEngine {
               }
             }
             return out.sort((a, b) => b.expiresOn - a.expiresOn)[0];
-          }, PPT_SPA_CLIENT_ID)
+          }, AUGLOOP_WAC_CLIENT_ID)
           .catch(() => undefined);
         if (found?.secret) {
           refreshToken = found.secret;
@@ -1854,6 +2082,25 @@ export class DirectAugLoopEngine {
         ...(clientMetadata ? { clientMetadata } : {}),
         seededAt: new Date().toISOString(),
       };
+
+      // If PowerPoint reused its cached access token without emitting a refresh_token on the wire,
+      // top up via pure-HTTP silent PKCE so direct-session.json always holds a fresh 24h refreshToken.
+      if (!refreshToken && hasStorageStateCookies(this.storageStatePath)) {
+        try {
+          const pkceTok = await acquireAugLoopTokenViaCookies(this.storageStatePath, userAgent);
+          if (pkceTok.refreshToken) {
+            refreshToken = pkceTok.refreshToken;
+            refreshTokenExpiresAt =
+              pkceTok.refreshTokenExpiresAt ?? Date.now() + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS;
+          }
+          if (!augToken && pkceTok.accessToken) {
+            augToken = pkceTok.accessToken;
+            augTokenExpiresAt = pkceTok.accessTokenExpiresAt;
+          }
+        } catch {
+          // Non-fatal; existing refreshToken in state (if any) will remain preserved.
+        }
+      }
 
       const sliceHost = (() => {
         try {
@@ -1926,21 +2173,33 @@ export class DirectAugLoopEngine {
     if (signal?.aborted) throw new CopilotTurnCancelledError();
     const sh = this.shared;
     if (sh.ws && sh.ws.readyState === 1 && sh.wsReady) {
-      // Re-provision refreshed AugLoop token on existing open socket if it rotated.
-      if (sh.provisionedToken !== augToken) {
-        this.sendFrame({
-          authToken: augToken,
-          version: 1,
-          H_: {
-            T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
-            B_: ["AugLoop_Session_Protocol_Message"],
-          },
-          cv: this.nextCv(),
-          messageId: this.nextMsgId(),
-        });
-        sh.provisionedToken = augToken;
+      // Recycle half-open idle socket if server heartbeats (`~`) stopped arriving for >35s.
+      if (
+        sh.pendingQueries.size === 0 &&
+        sh.lastServerActivityAt > 0 &&
+        Date.now() - sh.lastServerActivityAt > IDLE_SOCKET_STALE_MS
+      ) {
+        this.log(
+          `[copilot-web:direct] Recycling stale idle PowerPoint AugLoop WS (no server frame for ${Math.round((Date.now() - sh.lastServerActivityAt) / 1_000)}s).`,
+        );
+        this.closeSharedSocket();
+      } else {
+        // Re-provision refreshed AugLoop token on existing open socket if it rotated.
+        if (sh.provisionedToken !== augToken) {
+          this.sendFrame({
+            authToken: augToken,
+            version: 1,
+            H_: {
+              T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
+              B_: ["AugLoop_Session_Protocol_Message"],
+            },
+            cv: this.nextCv(),
+            messageId: this.nextMsgId(),
+          });
+          sh.provisionedToken = augToken;
+        }
+        return;
       }
-      return;
     }
 
     if (!sh.connectInFlight) {
@@ -2094,6 +2353,7 @@ export class DirectAugLoopEngine {
 
     ws.addEventListener("message", (ev) => {
       if (sh.ws !== ws) return;
+      sh.lastServerActivityAt = Date.now();
       const raw =
         typeof ev.data === "string"
           ? ev.data
@@ -2121,16 +2381,13 @@ export class DirectAugLoopEngine {
               responseStatus?: string;
               errorMessage?: string;
               error?: { message?: string };
-              agentTelemetry?: { agentModelTypeUsed?: string };
+              agentTelemetry?: PptAgentTelemetry;
               modelDecision?: { resolvedModel?: string; resolvedEffort?: string };
               finalResponse?: {
                 assistantResponse?: string;
                 thoughts?: string;
                 responseId?: string;
-                agentTelemetry?: {
-                  agentModelTypeUsed?: string;
-                  resolvedModelConfig?: { effort?: string };
-                };
+                agentTelemetry?: PptAgentTelemetry;
               };
             };
           }>;
@@ -2168,7 +2425,11 @@ export class DirectAugLoopEngine {
         return;
       }
       if (typeName === "AugLoop_Session_Protocol_ErrorResponse") {
-        const errText = `AugLoop protocol error (code=${msg.code ?? "?"}): ${msg.error ?? "unknown"}`;
+        const safeCode = typeof msg.code === "number" ? String(msg.code) : "?";
+        const safeErr = sanitizeUpstreamErrorCode(
+          typeof msg.error === "string" ? msg.error : undefined,
+        );
+        const errText = `AugLoop protocol error (code=${safeCode})${safeErr ? `: ${safeErr}` : ""}.`;
         const err =
           msg.code === 401 || msg.code === 403 || msg.code === 2101
             ? new SeedExpiredError(errText)
@@ -2184,109 +2445,185 @@ export class DirectAugLoopEngine {
         return;
       }
 
-      const body = msg.ops?.[0]?.items?.[0]?.body;
-      if (!body?.queryId) return;
-      const pending = sh.pendingQueries.get(body.queryId);
-      if (!pending) return;
-
-      const usedModel =
-        body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
-        body.modelDecision?.resolvedModel ??
-        body.agentTelemetry?.agentModelTypeUsed;
-      if (usedModel) pending.modelUsed = usedModel;
-      pending.frameCount += 1;
-      if (pending.firstFrameAt === undefined) {
-        pending.firstFrameAt = Date.now();
-        // Refresh liveness once when the server first acknowledges this queryId; repeated empty
-        // partial frames or canned spinner ticks must not reset the stall timer indefinitely.
-        pending.onProgress?.();
+      const itemsToProcess: Array<{
+        queryId?: string;
+        responseStatus?: string;
+        chunkType?: string;
+        chunkContent?: string;
+        errorMessage?: string;
+        error?: { message?: string };
+        agentTelemetry?: PptAgentTelemetry;
+        modelDecision?: { resolvedModel?: string; resolvedEffort?: string };
+        finalResponse?: {
+          assistantResponse?: string;
+          thoughts?: string;
+          responseId?: string;
+          agentTelemetry?: PptAgentTelemetry;
+        };
+      }> = [];
+      for (const op of msg.ops ?? []) {
+        for (const item of op?.items ?? []) {
+          if (item?.body?.queryId) itemsToProcess.push(item.body);
+        }
       }
-      const effort =
-        body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort ??
-        body.modelDecision?.resolvedEffort;
-      if (typeof effort === "string" && effort) pending.effort = effort;
-      if (typeof body.finalResponse?.responseId === "string" && body.finalResponse.responseId) {
-        pending.responseId = body.finalResponse.responseId;
+      if (itemsToProcess.length === 0) return;
+
+      // Pass 0: aggregate telemetry, mutation evidence, and detect ANY failure/canceled item
+      // across EVERY batched op/item BEFORE emitting any chunk deltas or finalText so a failed
+      // batch NEVER leaks partial deltas or arbitrary upstream error prose.
+      const terminalDecisions = new Map<
+        string,
+        { kind: "resolve" } | { kind: "reject"; error: Error }
+      >();
+
+      for (const body of itemsToProcess) {
+        const queryId = body.queryId;
+        if (!queryId) continue;
+        const pending = sh.pendingQueries.get(queryId);
+        if (!pending) continue;
+
+        const usedModel =
+          body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
+          body.modelDecision?.resolvedModel ??
+          body.agentTelemetry?.agentModelTypeUsed;
+        if (usedModel) pending.modelUsed = usedModel;
+        pending.frameCount += 1;
+        if (pending.firstFrameAt === undefined) {
+          pending.firstFrameAt = Date.now();
+          // Refresh liveness once when the server first acknowledges this queryId; repeated empty
+          // partial frames or canned spinner ticks must not reset the stall timer indefinitely.
+          pending.onProgress?.();
+        }
+        const effort =
+          body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort ??
+          body.modelDecision?.resolvedEffort;
+        if (typeof effort === "string" && effort) pending.effort = effort;
+        if (typeof body.finalResponse?.responseId === "string" && body.finalResponse.responseId) {
+          pending.responseId = body.finalResponse.responseId;
+        }
+        const mutation = detectPowerPointOfficeMutation(
+          body.agentTelemetry,
+          body.finalResponse?.agentTelemetry,
+        );
+        if (mutation) {
+          const mergedTools = [
+            ...new Set([...(pending.officeMutation?.tools ?? []), ...mutation.tools]),
+          ];
+          pending.officeMutation = {
+            detected: true,
+            tools: mergedTools,
+            reason: mutation.reason,
+          };
+        }
+
+        const itemStatus = typeof body.responseStatus === "string" ? body.responseStatus : "";
+        const itemStatusLower = itemStatus.trim().toLowerCase();
+        const isFailureFrame =
+          itemStatusLower === "failed" ||
+          itemStatusLower === "canceled" ||
+          itemStatusLower === "cancelled" ||
+          itemStatusLower === "aborted" ||
+          itemStatusLower.startsWith("error") ||
+          Boolean(body.errorMessage) ||
+          Boolean(body.error?.message);
+
+        if (isFailureFrame) {
+          const safeStatus =
+            sanitizeUpstreamErrorCode(itemStatus) ??
+            sanitizeUpstreamErrorCode(body.errorMessage) ??
+            sanitizeUpstreamErrorCode(body.error?.message) ??
+            "failed";
+          const err =
+            itemStatusLower === "error_missing_part_datas" ||
+            itemStatusLower === "error_missing_presentation_version"
+              ? new SeedExpiredError(`AugLoop session parts expired (${safeStatus}).`)
+              : itemStatusLower === "error_query_canceled" ||
+                  itemStatusLower === "canceled" ||
+                  itemStatusLower === "cancelled" ||
+                  itemStatusLower === "aborted"
+                ? new CopilotTransientError("AugLoop query was canceled by server.")
+                : itemStatusLower.startsWith("error")
+                  ? new CopilotRefusedError(
+                      `Microsoft Copilot refused this turn for ${
+                        sanitizeUpstreamErrorCode(pending.modelUsed) ?? "the selected model"
+                      } (${safeStatus}). The model is listed but not usable on this account; pick another model.`,
+                    )
+                  : new CopilotTransientError(
+                      `Copilot Web direct API returned failed status (${safeStatus}).`,
+                    );
+          terminalDecisions.set(queryId, { kind: "reject", error: err });
+        }
       }
 
-      if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
-        if (body.chunkType === "response") {
-          pending.accumulated += body.chunkContent;
-          pending.onDelta?.(body.chunkContent);
-        } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
-          const isHardcoded = body.chunkType === "thoughts_hardcoded";
-          pending.thoughtChunks += 1;
-          if (!isHardcoded) pending.realThoughtChunks += 1;
-          const cleaned = cleanThoughtChunk(body.chunkContent);
-          if (cleaned) {
-            pending.thoughts = pending.thoughts ? `${pending.thoughts}\n${cleaned}` : cleaned;
-            pending.onThought?.(pending.thoughts, isHardcoded);
+      // Pass 1: emit chunks and record completions ONLY for queries without a failure in this batch.
+      for (const body of itemsToProcess) {
+        const queryId = body.queryId;
+        if (!queryId || terminalDecisions.get(queryId)?.kind === "reject") continue;
+        const pending = sh.pendingQueries.get(queryId);
+        if (!pending) continue;
+        const itemStatus = typeof body.responseStatus === "string" ? body.responseStatus : "";
+        const itemStatusLower = itemStatus.trim().toLowerCase();
+
+        if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
+          if (body.chunkType === "response") {
+            pending.accumulated += body.chunkContent;
+            pending.onDelta?.(body.chunkContent);
+          } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
+            const isHardcoded = body.chunkType === "thoughts_hardcoded";
+            pending.thoughtChunks += 1;
+            if (!isHardcoded) pending.realThoughtChunks += 1;
+            const cleaned = cleanThoughtChunk(body.chunkContent);
+            if (cleaned) {
+              pending.thoughts = pending.thoughts ? `${pending.thoughts}\n${cleaned}` : cleaned;
+              pending.onThought?.(pending.thoughts, isHardcoded);
+            }
+          }
+        }
+
+        if (body.finalResponse) {
+          const assistantResp =
+            typeof body.finalResponse.assistantResponse === "string"
+              ? body.finalResponse.assistantResponse
+              : "";
+          if (assistantResp.length > 0) {
+            if (
+              assistantResp.startsWith(pending.accumulated) &&
+              assistantResp.length > pending.accumulated.length
+            ) {
+              const tail = assistantResp.slice(pending.accumulated.length);
+              pending.accumulated = assistantResp;
+              pending.onDelta?.(tail);
+            }
+            pending.finalText = assistantResp;
+          }
+          if (typeof body.finalResponse.thoughts === "string") {
+            const cleaned = cleanThoughtChunk(body.finalResponse.thoughts);
+            if (cleaned) pending.thoughts = cleaned;
+          }
+          if (itemStatusLower !== "partial") {
+            // Never resolve prematurely on `partial` / `Partial` frames.
+            terminalDecisions.set(queryId, { kind: "resolve" });
           }
         }
       }
 
-      if (body.finalResponse) {
-        const assistantResp =
-          typeof body.finalResponse.assistantResponse === "string"
-            ? body.finalResponse.assistantResponse
-            : "";
-        if (assistantResp.length > 0) {
-          if (
-            assistantResp.startsWith(pending.accumulated) &&
-            assistantResp.length > pending.accumulated.length
-          ) {
-            const tail = assistantResp.slice(pending.accumulated.length);
-            pending.accumulated = assistantResp;
-            pending.onDelta?.(tail);
-          }
-        }
-        if (typeof body.finalResponse.thoughts === "string") {
-          const cleaned = cleanThoughtChunk(body.finalResponse.thoughts);
-          if (cleaned) pending.thoughts = cleaned;
-        }
-        const status = typeof body.responseStatus === "string" ? body.responseStatus : "";
-        if (!assistantResp && status.startsWith("error")) {
-          sh.pendingQueries.delete(body.queryId);
-          if (
-            status === "error_missing_part_datas" ||
-            status === "error_missing_presentation_version"
-          ) {
-            pending.reject(new SeedExpiredError(`AugLoop session parts expired (${status}).`));
-          } else if (status === "error_query_canceled") {
-            pending.reject(new CopilotTransientError("AugLoop query was canceled by server."));
-          } else {
-            pending.reject(
-              new CopilotRefusedError(
-                `Microsoft Copilot refused this turn for ${
-                  pending.modelUsed ?? "the selected model"
-                } (${status}). The model is listed but not usable on this account; pick another model.`,
-              ),
-            );
-          }
-          return;
-        }
-        if (assistantResp.length > 0 || status !== "partial") {
-          sh.pendingQueries.delete(body.queryId);
+      // Pass 2: settle completed/failed queries after all batched items have contributed telemetry.
+      for (const [queryId, decision] of terminalDecisions) {
+        const pending = sh.pendingQueries.get(queryId);
+        if (!pending) continue;
+        sh.pendingQueries.delete(queryId);
+        if (decision.kind === "reject") {
+          pending.reject(decision.error);
+        } else {
           pending.resolve({
-            text: assistantResp || pending.accumulated,
+            text: pending.finalText || pending.accumulated,
             thought: pending.thoughts,
             ...(pending.modelUsed ? { modelUsed: pending.modelUsed } : {}),
             ...(pending.effort ? { effort: pending.effort } : {}),
             ...(pending.responseId ? { responseId: pending.responseId } : {}),
+            ...(pending.officeMutation ? { officeMutation: pending.officeMutation } : {}),
           });
         }
-        return;
-      }
-
-      if (body.responseStatus === "failed" || body.errorMessage || body.error?.message) {
-        sh.pendingQueries.delete(body.queryId);
-        pending.reject(
-          new CopilotTransientError(
-            body.errorMessage ??
-              body.error?.message ??
-              "Copilot Web direct API returned a failed turn status.",
-          ),
-        );
       }
     });
 
@@ -2395,6 +2732,7 @@ export class DirectAugLoopEngine {
       });
 
       sh.wsReady = true;
+      sh.lastServerActivityAt = Date.now();
       sh.provisionedToken = augToken;
       sh.keepaliveTimer = setInterval(() => {
         if (sh.ws === ws && ws.readyState === 1) {
@@ -2423,11 +2761,14 @@ export class DirectAugLoopEngine {
   }
 
   private rememberModelEffort(modelId: string, effort: string): void {
+    const safeEffort = sanitizeEffortToken(effort);
+    const safeModelId = sanitizeUpstreamErrorCode(modelId);
+    if (!safeEffort || !safeModelId) return;
     const prev = readCopilotSessionState(this.profileDir);
-    if (!prev || prev.modelEfforts?.[modelId] === effort) return;
+    if (!prev || prev.modelEfforts?.[safeModelId] === safeEffort) return;
     writeCopilotSessionState(this.profileDir, {
       ...prev,
-      modelEfforts: { ...prev.modelEfforts, [modelId]: effort },
+      modelEfforts: { ...prev.modelEfforts, [safeModelId]: safeEffort },
     });
   }
 
@@ -2493,26 +2834,40 @@ export class DirectAugLoopEngine {
         const isChatMode = turn.allowEditing === false;
 
         const turnImages = (turn.images ?? []).slice(-MAX_AUGLOOP_TURN_IMAGES);
-        const uploadedImages =
-          turnImages.length > 0
-            ? await Promise.all(
-                turnImages.map((image, idx) => {
-                  const ext = extForAugLoopImageMime(image.mimeType);
-                  const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
-                  const fileName = `attached-image-${idx + 1}.${ext}`;
-                  return this.uploadImageFn({
-                    sliceUrl: seed.sliceUrl,
-                    sessionKey: seed.sessionKey,
-                    origin: seed.origin,
-                    augToken,
-                    image,
-                    fileKey,
-                    fileName,
-                    ...(turn.signal ? { signal: turn.signal } : {}),
-                  });
-                }),
-              )
-            : [];
+        const uploadBatch = (token: string) =>
+          Promise.all(
+            turnImages.map((image, idx) => {
+              const ext = extForAugLoopImageMime(image.mimeType);
+              const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
+              const fileName = `attached-image-${idx + 1}.${ext}`;
+              return this.uploadImageFn({
+                sliceUrl: seed.sliceUrl,
+                sessionKey: seed.sessionKey,
+                origin: seed.origin,
+                augToken: token,
+                image,
+                fileKey,
+                fileName,
+                ...(turn.signal ? { signal: turn.signal } : {}),
+              });
+            }),
+          );
+        let uploadedImages: DirectAugLoopUploadedImage[] = [];
+        if (turnImages.length > 0) {
+          try {
+            uploadedImages = await uploadBatch(augToken);
+          } catch (uploadErr) {
+            if (!(uploadErr instanceof SeedExpiredError) || turn.signal?.aborted) {
+              throw uploadErr;
+            }
+            this.log(
+              `[copilot-web:direct] Image upload auth rejected on lane ${rt.lane} (${uploadErr.message}); refreshing AugLoop WacOAuth token before re-seed...`,
+            );
+            augToken = await this.ensureAugToken(true);
+            await this.ensureSharedConnected(seed, augToken, turn.signal);
+            uploadedImages = await uploadBatch(augToken);
+          }
+        }
         const promptEntities = uploadedImages.map((img) => {
           const idx = turn.prompt.indexOf(img.fileName);
           return {
@@ -2668,6 +3023,7 @@ export class DirectAugLoopEngine {
           modelUsed?: string;
           effort?: string;
           responseId?: string;
+          officeMutation?: CopilotOfficeMutationInfo;
         }>((resolve, reject) => {
           this.shared.pendingQueries.set(queryId, {
             accumulated: "",
@@ -2728,10 +3084,12 @@ export class DirectAugLoopEngine {
             this.shared.pendingQueries.delete(queryId);
             pending.reject(new CopilotTurnCancelledError());
           }
-          // Reset only this lane's conversation after an aborted turn; other lanes keep running.
+          // Reset only this lane's conversation after an aborted turn and bump epoch so
+          // the next turn never sends a bare delta into a wiped conversation.
           rt.conversationId = undefined;
           rt.previousResponseId = undefined;
           rt.history = [];
+          rt.epoch = this.epochCounter += 1;
         };
         if (turn.signal?.aborted) {
           onAbort();
@@ -2764,7 +3122,7 @@ export class DirectAugLoopEngine {
                           : {}),
                       },
                       featureOverrides: { SingleLineCOTEnabled: true },
-                      partData: seed.partData,
+                      partData: selectLeanPptPartData(seed.partData),
                       documentState: {
                         isDocDirty: false,
                         isCreateNewFromBlank: false,
@@ -2778,7 +3136,9 @@ export class DirectAugLoopEngine {
                         documentName: "",
                         documentType: "",
                         documentUrl: seed.fileUrl,
-                        isReadOnly: false,
+                        isReadOnly: Boolean(
+                          turn.readOnlyOfficeDocument || turn.blockOfficeMutation,
+                        ),
                       },
                       connections: [],
                       capabilities: { skills: [], plugins: [] },
@@ -2855,7 +3215,7 @@ export class DirectAugLoopEngine {
           }
 
           this.log(
-            `[copilot-web:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${result.effort ?? "?"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
+            `[copilot-web:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${result.effort ?? "?"} chatMode=${isChatMode} readOnly=${Boolean(turn.readOnlyOfficeDocument)} images=${uploadedImages.length} chars=${finalText.length}${result.officeMutation?.detected ? ` officeMutation=${result.officeMutation.reason}` : ""}`,
           );
 
           return {
@@ -2864,6 +3224,7 @@ export class DirectAugLoopEngine {
             deckUrl: seed.fileUrl,
             modelUsed: resolvedModelUsed,
             ...(resolvedEffort ? { effortUsed: resolvedEffort } : {}),
+            ...(result.officeMutation ? { officeMutation: result.officeMutation } : {}),
           };
         } finally {
           turn.signal?.removeEventListener("abort", onAbort);

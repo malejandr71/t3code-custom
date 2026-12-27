@@ -9,11 +9,19 @@ import type { BrowserContext, Frame, Page, WebSocket as PwWebSocket } from "play
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
 import {
   clearDirectSessionState,
+  detectPowerPointOfficeMutation,
   DirectAugLoopEngine,
   navigatePageWithRetries,
+  readDirectSessionState,
+  type PptAgentTelemetry,
 } from "./directAugLoopEngine.ts";
-import { clearDirectM365State, DirectM365ChatEngine } from "./directM365ChatEngine.ts";
+import {
+  clearDirectM365State,
+  DirectM365ChatEngine,
+  readDirectM365State,
+} from "./directM365ChatEngine.ts";
 import { DirectWordAugLoopEngine } from "./directWordAugLoopEngine.ts";
+import { hasStorageStateCookies } from "./oauthCookieAuth.ts";
 import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import {
   COPILOT_WEB_MODELS,
@@ -80,11 +88,46 @@ export class CopilotRefusedError extends Error {
 
 export class CopilotModelMismatchError extends CopilotRefusedError {
   constructor(modelUsed: string | undefined) {
+    const safeModel = sanitizeUpstreamErrorCode(modelUsed) ?? "an unexpected model";
     super(
-      `Microsoft PowerPoint Copilot reported ${modelUsed || "no model identity"} for a GPT-6.3 Astra (Gpt63) request.`,
+      `Microsoft PowerPoint Copilot reported ${safeModel} for a GPT-6.3 Astra (Gpt63) request.`,
     );
     this.name = "CopilotModelMismatchError";
   }
+}
+
+/**
+ * Extracts a safe machine-readable status/error token from an upstream error field while NEVER
+ * echoing arbitrary upstream prose, URLs, or Office/sandbox output into thrown errors.
+ */
+export function sanitizeUpstreamErrorCode(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return undefined;
+  if (/sandbox/i.test(trimmed)) return undefined;
+  return /^[A-Za-z0-9_.-]+$/.test(trimmed) ? trimmed : undefined;
+}
+
+const VALID_EFFORT_TOKENS = new Set([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "auto",
+  "default",
+  "minimal",
+  "none",
+]);
+
+/**
+ * Shared allowlist sanitizer for reasoning effort values across persisted session catalogs,
+ * upstream telemetry, and HTTP/SSE headers. Never passes arbitrary upstream text or newlines.
+ */
+export function sanitizeEffortToken(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const token = sanitizeUpstreamErrorCode(raw)?.toLowerCase();
+  return token && VALID_EFFORT_TOKENS.has(token) ? token : undefined;
 }
 
 export interface CopilotSessionState {
@@ -121,6 +164,12 @@ export interface CopilotTurnImage {
   readonly data: Buffer;
 }
 
+export interface CopilotOfficeMutationInfo {
+  readonly detected: boolean;
+  readonly tools: ReadonlyArray<string>;
+  readonly reason: string;
+}
+
 export interface CopilotSendTurnOptions {
   readonly prompt: string;
   readonly model: CopilotWebModelSpec;
@@ -128,6 +177,22 @@ export interface CopilotSendTurnOptions {
   readonly images?: ReadonlyArray<CopilotTurnImage> | undefined;
   readonly newConversation?: boolean;
   readonly allowEditing?: boolean;
+  /**
+   * When true (default for coding turns that did not ask to edit Office files), engines block
+   * native Office document/slide mutation invokes (e.g. Word `begin_edit_session` / `run_js_code`)
+   * and report any upstream slide/document mutation structurally on `officeMutation`.
+   */
+  readonly blockOfficeMutation?: boolean;
+  /** When true on PowerPoint AugLoop, sends `documentConfig.isReadOnly: true` for this turn. */
+  readonly readOnlyOfficeDocument?: boolean;
+  /** Independent M365 permission: true ONLY when the user explicitly authorized `/mnt/data/` sandbox output. */
+  readonly allowM365Sandbox?: boolean;
+  /** Independent M365 permission: true ONLY when the user explicitly authorized Loop/Copilot Page creation/editing. */
+  readonly allowLoopPageMutation?: boolean;
+  /** Independent M365 permission: true ONLY when the user explicitly authorized PowerPoint slide creation/editing. */
+  readonly allowPowerPointMutation?: boolean;
+  /** Independent M365 permission: true ONLY when the user explicitly authorized Word document creation/editing. */
+  readonly allowWordMutation?: boolean;
   /** Optional reasoning effort override ("low" | "medium" | "high" | "max") for direct AugLoop API. */
   readonly effort?: string;
   /**
@@ -147,6 +212,11 @@ export interface CopilotSendTurnResult {
   readonly modelUsed: string;
   /** Server-reported reasoning effort when the backend echoes it (e.g. PowerPoint AugLoop). */
   readonly effortUsed?: string | undefined;
+  /**
+   * Wire-level structural proof that Microsoft's backend actually executed or attempted a native
+   * Office slide/document mutation (or M365 cloud-container sandbox artifact) on this turn.
+   */
+  readonly officeMutation?: CopilotOfficeMutationInfo | undefined;
 }
 
 interface ActiveWsTurn {
@@ -155,6 +225,7 @@ interface ActiveWsTurn {
   thoughts: string;
   modelUsed?: string;
   effort?: string;
+  officeMutation?: CopilotOfficeMutationInfo;
   done: boolean;
   finalText?: string;
   error?: string;
@@ -382,7 +453,7 @@ export class CopilotWebBrowserEngine {
       ["0", "false"].includes((process.env.WORD_COPILOT_DIRECT_API ?? "").trim().toLowerCase());
     const directMaxLanes = Math.max(
       1,
-      options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_DIRECT_MAX_LANES", 4),
+      options.maxPptTabs ?? envPositiveInt("COPILOT_WEB_DIRECT_MAX_LANES", 16),
     );
     this.directEngine = directDisabled
       ? undefined
@@ -399,14 +470,14 @@ export class CopilotWebBrowserEngine {
       : new DirectM365ChatEngine({
           profileDir: this.options.profileDir,
           ...(options.browserPath ? { browserPath: options.browserPath } : {}),
-          maxLanes: envPositiveInt("M365_COPILOT_MAX_LANES", 4),
+          maxLanes: envPositiveInt("M365_COPILOT_MAX_LANES", 16),
           log: this.log,
         });
     this.directWordEngine = directWordDisabled
       ? undefined
       : new DirectWordAugLoopEngine({
           profileDir: this.options.profileDir,
-          maxLanes: envPositiveInt("WORD_COPILOT_MAX_LANES", 4),
+          maxLanes: envPositiveInt("WORD_COPILOT_MAX_LANES", 16),
           ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
           log: this.log,
         });
@@ -435,6 +506,76 @@ export class CopilotWebBrowserEngine {
       return Boolean(this.directM365Engine || NodeFS.existsSync(this.storageStatePath));
     }
     return Boolean(this.directEngine?.hasValidSeed() || NodeFS.existsSync(this.storageStatePath));
+  }
+
+  /**
+   * Proactively rotates AugLoop (PowerPoint + Word) and M365 Sydney OAuth2 tokens before expiry
+   * (zero Chromium), keeping all three backends authenticated 24/7.
+   */
+  async ensureFreshTokens(): Promise<{
+    readonly augLoopRefreshed: boolean;
+    readonly m365Refreshed: boolean;
+  }> {
+    let augLoopRefreshed = false;
+    let m365Refreshed = false;
+    const augKeeper = this.directWordEngine ?? this.directEngine;
+    if (augKeeper) {
+      try {
+        augLoopRefreshed = await augKeeper.ensureFreshTokens();
+      } catch (err) {
+        this.log(
+          `[copilot-tokens] Proactive AugLoop token refresh skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    if (this.directM365Engine) {
+      try {
+        m365Refreshed = await this.directM365Engine.ensureFreshTokens();
+      } catch (err) {
+        this.log(
+          `[copilot-tokens] Proactive M365 Sydney token refresh skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    return { augLoopRefreshed, m365Refreshed };
+  }
+
+  /** Live token TTL telemetry for `/health` and diagnostics (never exposes raw token strings). */
+  getTokenHealth(): {
+    readonly hasStorageCookies: boolean;
+    readonly augLoop: {
+      readonly accessMinsLeft: number | null;
+      readonly refreshMinsLeft: number | null;
+      readonly pptSeedMinsLeft: number | null;
+    };
+    readonly m365: {
+      readonly ready: boolean;
+      readonly accessMinsLeft: number | null;
+      readonly refreshMinsLeft: number | null;
+    };
+  } {
+    const now = Date.now();
+    const minsLeft = (exp: number | undefined): number | null =>
+      typeof exp === "number" && Number.isFinite(exp) ? Math.round((exp - now) / 60_000) : null;
+    const direct = readDirectSessionState(this.options.profileDir);
+    const m365 = readDirectM365State(this.options.profileDir);
+    const seedExps = Object.values(direct?.lanes ?? {})
+      .map((l) => l.anonymousTokenExpiresAt)
+      .filter((n) => typeof n === "number" && Number.isFinite(n));
+    const maxSeedExp = seedExps.length > 0 ? Math.max(...seedExps) : undefined;
+    return {
+      hasStorageCookies: hasStorageStateCookies(this.storageStatePath),
+      augLoop: {
+        accessMinsLeft: minsLeft(direct?.augTokenExpiresAt),
+        refreshMinsLeft: minsLeft(direct?.refreshTokenExpiresAt),
+        pptSeedMinsLeft: minsLeft(maxSeedExp),
+      },
+      m365: {
+        ready: Boolean(m365?.chathubBasePath),
+        accessMinsLeft: minsLeft(m365?.sydneyTokenExpiresAt),
+        refreshMinsLeft: minsLeft(m365?.refreshTokenExpiresAt),
+      },
+    };
   }
 
   /**
@@ -660,14 +801,11 @@ export class CopilotWebBrowserEngine {
                   responseStatus?: string;
                   error?: { message?: string };
                   errorMessage?: string;
-                  agentTelemetry?: { agentModelTypeUsed?: string };
+                  agentTelemetry?: PptAgentTelemetry;
                   finalResponse?: {
                     assistantResponse?: string;
                     thoughts?: string;
-                    agentTelemetry?: {
-                      agentModelTypeUsed?: string;
-                      resolvedModelConfig?: { effort?: string };
-                    };
+                    agentTelemetry?: PptAgentTelemetry;
                   };
                 };
               }>;
@@ -711,75 +849,131 @@ export class CopilotWebBrowserEngine {
           const turn = slot.activeWsTurn;
           if (!turn || turn.done) return;
 
-          const body = msg.ops?.[0]?.items?.[0]?.body;
-          if (!body) return;
-          if (turn.queryId && body.queryId && body.queryId !== turn.queryId) return;
+          const bodies = (msg.ops ?? []).flatMap((op) =>
+            (op?.items ?? [])
+              .map((item) => item?.body)
+              .filter((b): b is NonNullable<typeof b> => Boolean(b)),
+          );
+          if (bodies.length === 0) return;
 
-          const usedModel =
-            body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
-            body.agentTelemetry?.agentModelTypeUsed;
-          if (usedModel) turn.modelUsed = usedModel;
-          const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
-          if (typeof effort === "string" && effort) turn.effort = effort;
+          const matchingBodies = bodies.filter(
+            (body) => !(turn.queryId && body.queryId && body.queryId !== turn.queryId),
+          );
+          if (matchingBodies.length === 0) return;
 
-          if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
-            if (body.chunkType === "response") {
-              turn.accumulated += body.chunkContent;
-              turn.onDelta?.(body.chunkContent);
-            } else if (body.chunkType === "thoughts" || body.chunkType === "thoughts_hardcoded") {
-              const cleaned = cleanThoughtChunk(body.chunkContent);
-              if (cleaned) {
-                turn.thoughts = turn.thoughts ? `${turn.thoughts}\n${cleaned}` : cleaned;
-                turn.onThought?.(turn.thoughts);
-              }
+          // Pass 0: aggregate telemetry and detect ANY failure/canceled item across the entire
+          // batch BEFORE emitting any chunk deltas or finalText so failed batches NEVER leak text.
+          let shouldComplete = false;
+          let batchFailed = false;
+          for (const body of matchingBodies) {
+            const usedModel =
+              body.finalResponse?.agentTelemetry?.agentModelTypeUsed ??
+              body.agentTelemetry?.agentModelTypeUsed;
+            if (usedModel) turn.modelUsed = usedModel;
+            const effort = body.finalResponse?.agentTelemetry?.resolvedModelConfig?.effort;
+            if (typeof effort === "string" && effort) turn.effort = effort;
+
+            const mutation = detectPowerPointOfficeMutation(
+              body.agentTelemetry,
+              body.finalResponse?.agentTelemetry,
+            );
+            if (mutation) {
+              const mergedTools = [
+                ...new Set([...(turn.officeMutation?.tools ?? []), ...mutation.tools]),
+              ];
+              turn.officeMutation = {
+                detected: true,
+                tools: mergedTools,
+                reason: mutation.reason,
+              };
             }
-          }
 
-          if (body.finalResponse) {
-            if (process.env.COPILOT_WEB_DEBUG_MENU === "1") {
-              NodeFS.writeFileSync(
-                NodePath.join(this.options.profileDir, "last-final.json"),
-                JSON.stringify(body, null, 1).slice(0, 20_000),
-              );
-            }
-            const assistantResp =
-              typeof body.finalResponse.assistantResponse === "string"
-                ? body.finalResponse.assistantResponse
-                : "";
-            if (assistantResp.length > 0) {
+            const itemStatus = typeof body.responseStatus === "string" ? body.responseStatus : "";
+            const itemStatusLower = itemStatus.trim().toLowerCase();
+            if (
+              itemStatusLower === "failed" ||
+              itemStatusLower === "canceled" ||
+              itemStatusLower === "cancelled" ||
+              itemStatusLower === "aborted" ||
+              itemStatusLower.startsWith("error") ||
+              body.errorMessage ||
+              body.error?.message
+            ) {
+              batchFailed = true;
+              const safeStatus =
+                sanitizeUpstreamErrorCode(itemStatus) ??
+                sanitizeUpstreamErrorCode(body.errorMessage) ??
+                sanitizeUpstreamErrorCode(body.error?.message) ??
+                "failed";
               if (
-                assistantResp.startsWith(turn.accumulated) &&
-                assistantResp.length > turn.accumulated.length
+                itemStatusLower.startsWith("error") &&
+                itemStatusLower !== "error_query_canceled"
               ) {
-                const tail = assistantResp.slice(turn.accumulated.length);
-                turn.accumulated = assistantResp;
-                turn.onDelta?.(tail);
+                const safeModel = sanitizeUpstreamErrorCode(turn.modelUsed) ?? "the selected model";
+                turn.error = `Microsoft Copilot refused this turn for ${safeModel} (${safeStatus}). The model is listed but not usable on this account; pick another model.`;
+                turn.refused = true;
+              } else {
+                turn.error = `Copilot Web returned a failed turn status (${safeStatus}).`;
               }
-              turn.finalText = assistantResp;
+              shouldComplete = true;
             }
-            if (typeof body.finalResponse.thoughts === "string") {
-              const cleaned = cleanThoughtChunk(body.finalResponse.thoughts);
-              if (cleaned) turn.thoughts = cleaned;
-            }
-            const status = typeof body.responseStatus === "string" ? body.responseStatus : "";
-            if (!assistantResp && status.startsWith("error")) {
-              turn.error = `Microsoft Copilot refused this turn for ${
-                body.finalResponse.agentTelemetry?.agentModelTypeUsed ?? "the selected model"
-              } (${status}). The model is listed but not usable on this account; pick another model.`;
-              turn.refused = true;
-            }
-            if (assistantResp.length > 0 || body.responseStatus !== "partial") {
-              turn.done = true;
-              turn.resolveWait?.();
-            }
-            return;
           }
 
-          if (body.responseStatus === "failed" || body.errorMessage || body.error?.message) {
-            turn.error =
-              body.errorMessage ??
-              body.error?.message ??
-              "Copilot Web returned a failed turn status.";
+          if (!batchFailed) {
+            for (const body of matchingBodies) {
+              const itemStatus = typeof body.responseStatus === "string" ? body.responseStatus : "";
+              const itemStatusLower = itemStatus.trim().toLowerCase();
+
+              if (typeof body.chunkContent === "string" && body.chunkContent.length > 0) {
+                if (body.chunkType === "response") {
+                  turn.accumulated += body.chunkContent;
+                  turn.onDelta?.(body.chunkContent);
+                } else if (
+                  body.chunkType === "thoughts" ||
+                  body.chunkType === "thoughts_hardcoded"
+                ) {
+                  const cleaned = cleanThoughtChunk(body.chunkContent);
+                  if (cleaned) {
+                    turn.thoughts = turn.thoughts ? `${turn.thoughts}\n${cleaned}` : cleaned;
+                    turn.onThought?.(turn.thoughts);
+                  }
+                }
+              }
+
+              if (body.finalResponse) {
+                if (process.env.COPILOT_WEB_DEBUG_MENU === "1") {
+                  NodeFS.writeFileSync(
+                    NodePath.join(this.options.profileDir, "last-final.json"),
+                    JSON.stringify(body, null, 1).slice(0, 20_000),
+                  );
+                }
+                const assistantResp =
+                  typeof body.finalResponse.assistantResponse === "string"
+                    ? body.finalResponse.assistantResponse
+                    : "";
+                if (assistantResp.length > 0) {
+                  if (
+                    assistantResp.startsWith(turn.accumulated) &&
+                    assistantResp.length > turn.accumulated.length
+                  ) {
+                    const tail = assistantResp.slice(turn.accumulated.length);
+                    turn.accumulated = assistantResp;
+                    turn.onDelta?.(tail);
+                  }
+                  turn.finalText = assistantResp;
+                }
+                if (typeof body.finalResponse.thoughts === "string") {
+                  const cleaned = cleanThoughtChunk(body.finalResponse.thoughts);
+                  if (cleaned) turn.thoughts = cleaned;
+                }
+                if (itemStatusLower !== "partial") {
+                  shouldComplete = true;
+                }
+              }
+            }
+          }
+
+          if (shouldComplete) {
             turn.done = true;
             turn.resolveWait?.();
           }
@@ -1183,17 +1377,35 @@ export class CopilotWebBrowserEngine {
     frame: Frame,
     allowEditing: boolean,
     signal?: AbortSignal,
+    requireVerified = false,
   ): Promise<void> {
-    if (slot.activeAllowEditing === allowEditing) return;
+    if (!requireVerified && slot.activeAllowEditing === allowEditing) return;
 
     const modeBtn = frame.locator(MODE_BUTTON_SELECTOR).first();
-    if (!(await modeBtn.isVisible().catch(() => false))) return;
+    if (!(await modeBtn.isVisible().catch(() => false))) {
+      if (requireVerified && !allowEditing) {
+        throw new CopilotTransientError(
+          "PowerPoint Playwright fallback could not verify Chat only mode (mode toggle unavailable).",
+        );
+      }
+      return;
+    }
 
-    const currentText = normalizeUiText(
-      (await modeBtn.textContent().catch(() => "")) ?? "",
-    ).toLowerCase();
-    const currentlyEditing = currentText.includes("allow editing");
-    if (currentlyEditing === allowEditing) {
+    const readIsEditing = async (): Promise<{
+      readonly known: boolean;
+      readonly editing: boolean;
+      readonly raw: string;
+    }> => {
+      const text = normalizeUiText(
+        (await modeBtn.textContent().catch(() => "")) ?? "",
+      ).toLowerCase();
+      if (text.includes("allow editing")) return { known: true, editing: true, raw: text };
+      if (text.includes("chat only")) return { known: true, editing: false, raw: text };
+      return { known: false, editing: true, raw: text };
+    };
+
+    const before = await readIsEditing();
+    if (before.known && before.editing === allowEditing) {
       slot.activeAllowEditing = allowEditing;
       return;
     }
@@ -1208,6 +1420,13 @@ export class CopilotWebBrowserEngine {
     if (await targetOption.isVisible().catch(() => false)) {
       await targetOption.click({ timeout: 4_000 }).catch(() => {});
       await sleep(400, signal);
+      const after = await readIsEditing();
+      if (requireVerified && !allowEditing && (!after.known || after.editing)) {
+        slot.activeAllowEditing = undefined;
+        throw new CopilotTransientError(
+          `PowerPoint Playwright fallback failed to verify Chat only mode (toggle reads "${after.raw || "unknown"}").`,
+        );
+      }
       slot.activeAllowEditing = allowEditing;
       this.log(`[copilot-web] Mode set to: ${allowEditing ? "Allow editing" : "Chat only"}`);
     } else {
@@ -1215,6 +1434,12 @@ export class CopilotWebBrowserEngine {
         .page()
         .keyboard.press("Escape")
         .catch(() => {});
+      if (requireVerified && !allowEditing) {
+        slot.activeAllowEditing = undefined;
+        throw new CopilotTransientError(
+          "PowerPoint Playwright fallback could not switch to Chat only mode (option missing).",
+        );
+      }
     }
   }
 
@@ -1347,11 +1572,14 @@ export class CopilotWebBrowserEngine {
   }
 
   private rememberModelEffort(modelId: string, effort: string): void {
+    const safeEffort = sanitizeEffortToken(effort);
+    const safeModelId = sanitizeUpstreamErrorCode(modelId);
+    if (!safeEffort || !safeModelId) return;
     const prev = readCopilotSessionState(this.options.profileDir);
-    if (!prev || prev.modelEfforts?.[modelId] === effort) return;
+    if (!prev || prev.modelEfforts?.[safeModelId] === safeEffort) return;
     writeCopilotSessionState(this.options.profileDir, {
       ...prev,
-      modelEfforts: { ...prev.modelEfforts, [modelId]: effort },
+      modelEfforts: { ...prev.modelEfforts, [safeModelId]: safeEffort },
     });
   }
 
@@ -1495,12 +1723,14 @@ export class CopilotWebBrowserEngine {
     if (turn.signal?.aborted) throw new CopilotTurnCancelledError();
     let page: Page;
     let frame: Frame;
+    const protectedTurn = Boolean(turn.blockOfficeMutation || turn.readOnlyOfficeDocument);
+    const effectiveAllowEditing = Boolean(turn.allowEditing) && !protectedTurn;
     try {
       page = await this.ensurePage(slot, turn.signal);
       frame = await this.ensureCopilotFrameOpen(slot, page, turn.signal);
 
       await this.startNewChatIfRequested(slot, frame, Boolean(turn.newConversation), turn.signal);
-      await this.ensureEditingMode(slot, frame, Boolean(turn.allowEditing), turn.signal);
+      await this.ensureEditingMode(slot, frame, effectiveAllowEditing, turn.signal, protectedTurn);
       await this.ensureModelSelected(slot, frame, turn.model, turn.signal);
     } catch (err) {
       if (isPlaywrightUiError(err)) {
@@ -1583,6 +1813,14 @@ export class CopilotWebBrowserEngine {
         throw new CopilotTransientError(wsTurn.error);
       }
 
+      // Never return an unverified partial reply after deadline timeout without a terminal
+      // completion frame (whose telemetry carries mutation evidence).
+      if (!wsTurn.done) {
+        throw new CopilotTransientError(
+          "Copilot Web Playwright fallback timed out before receiving a terminal completion frame.",
+        );
+      }
+
       let finalText = (wsTurn.finalText ?? wsTurn.accumulated).trim();
       if (!finalText) {
         const snap = await this.readLatestDomAssistantText(frame);
@@ -1616,13 +1854,15 @@ export class CopilotWebBrowserEngine {
         this.rememberModelEffort(wsTurn.modelUsed, wsTurn.effort);
       }
       this.log(
-        `[copilot-web] Turn complete: requested=${turn.model.id} serverModel=${resolvedModelUsed} effort=${wsTurn.effort ?? "?"} chars=${finalText.length}`,
+        `[copilot-web] Turn complete: requested=${turn.model.id} serverModel=${resolvedModelUsed} effort=${wsTurn.effort ?? "?"} chars=${finalText.length}${wsTurn.officeMutation ? ` officeMutation=${wsTurn.officeMutation.reason}` : ""}`,
       );
       return {
         text: finalText,
         ...(wsTurn.thoughts ? { thought: wsTurn.thoughts } : {}),
         deckUrl: page.url(),
         modelUsed: resolvedModelUsed,
+        ...(wsTurn.effort ? { effortUsed: wsTurn.effort } : {}),
+        ...(wsTurn.officeMutation ? { officeMutation: wsTurn.officeMutation } : {}),
       };
     } catch (err) {
       if (isPlaywrightUiError(err)) {
@@ -1640,7 +1880,8 @@ export class CopilotWebBrowserEngine {
 export function resolveCopilotModelCatalog(profileDir: string): ReadonlyArray<CopilotWebModelSpec> {
   const saved = readCopilotSessionState(profileDir);
   const withEffort = (spec: CopilotWebModelSpec): CopilotWebModelSpec => {
-    const effort = spec.xavierModelId ? saved?.modelEfforts?.[spec.xavierModelId] : undefined;
+    const rawEffort = spec.xavierModelId ? saved?.modelEfforts?.[spec.xavierModelId] : undefined;
+    const effort = sanitizeEffortToken(rawEffort);
     return effort ? { ...spec, effort } : spec;
   };
   const merged = [...M365_COPILOT_CHAT_MODELS, ...COPILOT_WEB_MODELS.map(withEffort)];

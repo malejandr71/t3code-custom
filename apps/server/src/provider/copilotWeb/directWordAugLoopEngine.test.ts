@@ -4,9 +4,16 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { DirectAugLoopSocketLike } from "./directAugLoopEngine.ts";
+import { CopilotTurnCancelledError } from "./browserEngine.ts";
+import {
+  readDirectSessionState,
+  SeedExpiredError,
+  type DirectAugLoopSocketLike,
+} from "./directAugLoopEngine.ts";
 import {
   DirectWordAugLoopEngine,
+  isWordDocumentMutationFunction,
+  isWordReadOnlyFunction,
   mapWordSelectedModel,
   pickPreservedWordFinalText,
   repairWordFootnoteTailCorruption,
@@ -1065,6 +1072,1011 @@ describe("DirectWordAugLoopEngine", () => {
     } finally {
       if (prevFirstFrameEnv === undefined) delete process.env.COPILOT_WORD_FIRST_FRAME_MS;
       else process.env.COPILOT_WORD_FIRST_FRAME_MS = prevFirstFrameEnv;
+      for (const t of timers) clearTimeout(t);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("self-heals missing or expired refreshToken via pure-HTTP cookie PKCE, persists both tokens, and preserves exact indentation when completed adds a trailing token", async () => {
+    // 1) pickPreservedWordFinalText keeps intact spaces + ellipsis when completed appends a tail.
+    const working = "function f(...args) {\n    const   x = 1;\n    return ";
+    const completed = "function f(...args) {\n const x = 1;\n return args;\n}";
+    expect(pickPreservedWordFinalText(working, completed).text).toBe(
+      "function f(...args) {\n    const   x = 1;\n    return args;\n}",
+    );
+
+    // 2) Empty profile (no direct-session.json at all, e.g. fresh start or wiped refreshToken)
+    //    self-heals via acquireTokenViaCookiesFn and writes augToken + refreshToken to disk.
+    const emptyProfile = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-word-pkce-"));
+    let cookieCalls = 0;
+    let refreshCalls = 0;
+    const mock = makeStandardMockSocket((body, s) => {
+      setTimeout(
+        () =>
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: body.requestId,
+                      conversationId: "srv-pkce",
+                      content: { messageType: "Chat", status: "completed", text: "PKCE_OK" },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        5,
+      );
+    });
+    const engine = new DirectWordAugLoopEngine({
+      profileDir: emptyProfile,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => {
+        refreshCalls += 1;
+        throw new SeedExpiredError("Microsoft OAuth refresh token expired (invalid_grant).");
+      },
+      acquireTokenViaCookiesFn: async () => {
+        cookieCalls += 1;
+        return {
+          accessToken: `pkce-aug-${cookieCalls}`,
+          accessTokenExpiresAt: Date.now() + 8 * 3_600_000,
+          refreshToken: `pkce-rt-${cookieCalls}`,
+          refreshTokenExpiresAt: Date.now() + 23 * 3_600_000,
+        };
+      },
+      log: () => {},
+    });
+    try {
+      expect(engine.hasCredentials()).toBe(true);
+      const res = await engine.sendTurn({
+        prompt: "hi",
+        model: resolveWordCopilotModel("claude-opus-5.5"),
+        newConversation: true,
+      });
+      expect(res.text).toBe("PKCE_OK");
+      expect(cookieCalls).toBe(1);
+      expect(refreshCalls).toBe(0);
+      const saved = readDirectSessionState(emptyProfile);
+      expect(saved?.augToken).toBe("pkce-aug-1");
+      expect(saved?.refreshToken).toBe("pkce-rt-1");
+      expect((saved?.refreshTokenExpiresAt ?? 0) > Date.now()).toBe(true);
+
+      // 3) When refreshToken later expires (SeedExpiredError), proactive ensureFreshTokens()
+      //    falls back seamlessly to cookie PKCE instead of failing with 401.
+      NodeFS.writeFileSync(
+        NodePath.join(emptyProfile, "direct-session.json"),
+        JSON.stringify({
+          version: 1,
+          refreshToken: "expired-rt",
+          refreshTokenExpiresAt: Date.now() - 10_000,
+          augToken: "expired-aug",
+          augTokenExpiresAt: Date.now() - 10_000,
+          lanes: {},
+          updatedAt: new Date().toISOString(),
+        }),
+      );
+      const engine2 = new DirectWordAugLoopEngine({
+        profileDir: emptyProfile,
+        createWebSocket: mock.createWebSocket,
+        refreshTokenFn: async () => {
+          refreshCalls += 1;
+          throw new SeedExpiredError("expired");
+        },
+        acquireTokenViaCookiesFn: async () => {
+          cookieCalls += 1;
+          return {
+            accessToken: "pkce-aug-2",
+            accessTokenExpiresAt: Date.now() + 8 * 3_600_000,
+            refreshToken: "pkce-rt-2",
+          };
+        },
+        log: () => {},
+      });
+      try {
+        expect(await engine2.ensureFreshTokens()).toBe(true);
+        expect(refreshCalls).toBe(1);
+        expect(cookieCalls).toBe(2);
+        expect(readDirectSessionState(emptyProfile)?.augToken).toBe("pkce-aug-2");
+        expect(readDirectSessionState(emptyProfile)?.refreshToken).toBe("pkce-rt-2");
+      } finally {
+        await engine2.close();
+      }
+    } finally {
+      await engine.close();
+      NodeFS.rmSync(emptyProfile, { recursive: true, force: true });
+    }
+  });
+
+  it("bumps laneEpoch and clears lane conversation state when an in-flight turn is aborted", async () => {
+    const profileDir = makeTempProfile();
+    const seen: Array<{
+      laneQuery: string;
+      requestId: string;
+      clientConversationId: string;
+      isNewConversation?: boolean;
+    }> = [];
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const mock = makeStandardMockSocket((body, s) => {
+      const entry = {
+        laneQuery: body.content.query,
+        requestId: body.requestId,
+        clientConversationId: body.clientConversationId,
+        ...(body.isNewConversation !== undefined
+          ? { isNewConversation: body.isNewConversation }
+          : {}),
+      };
+      seen.push(entry);
+      if (body.content.query.includes("abort-me")) {
+        // Hold this request open until the client aborts it.
+        return;
+      }
+      const reply = body.content.query.includes("turn-1") ? "REPLY_1" : "REPLY_3";
+      timers.push(
+        setTimeout(
+          () =>
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: body.requestId,
+                        conversationId: `srv-${seen.length}`,
+                        content: { messageType: "Chat", status: "completed", text: reply },
+                      },
+                    },
+                  ],
+                },
+              ],
+            }),
+          5,
+        ),
+      );
+    });
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "mock-aug",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const opus = resolveWordCopilotModel("claude-opus-5.5");
+      const r1 = await engine.sendTurn({
+        lane: 0,
+        prompt: "turn-1",
+        model: opus,
+        effort: "max",
+        newConversation: true,
+      });
+      expect(r1.text).toBe("REPLY_1");
+
+      const epochBefore = engine.laneEpoch(0);
+      const ac = new AbortController();
+      timers.push(setTimeout(() => ac.abort(), 30));
+      let abortErr: unknown;
+      try {
+        await engine.sendTurn({
+          lane: 0,
+          prompt: "abort-me",
+          model: opus,
+          effort: "max",
+          newConversation: false,
+          signal: ac.signal,
+        });
+      } catch (err) {
+        abortErr = err;
+      }
+      expect(abortErr).toBeInstanceOf(CopilotTurnCancelledError);
+      expect(engine.laneEpoch(0)).toBeGreaterThan(epochBefore);
+
+      // Even if a caller passes newConversation=false after abort cleared rt.conversationId,
+      // the engine resets to a fresh clientConversationId + isNewConversation=true.
+      const r3 = await engine.sendTurn({
+        lane: 0,
+        prompt: "turn-3",
+        model: opus,
+        effort: "max",
+        newConversation: false,
+      });
+      expect(r3.text).toBe("REPLY_3");
+      expect(seen).toHaveLength(3);
+      expect(seen[0]?.isNewConversation).toBe(true);
+      expect(seen[1]?.isNewConversation).toBe(false);
+      expect(seen[1]?.clientConversationId).toBe(seen[0]?.clientConversationId);
+      expect(seen[2]?.isNewConversation).toBe(true);
+      expect(seen[2]?.clientConversationId).not.toBe(seen[0]?.clientConversationId);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("intercepts mutating Word invoke functions with DOCUMENT_READ_ONLY when blockOfficeMutation is enabled while allowing passive document reads", async () => {
+    expect(isWordDocumentMutationFunction("get_active_document_html")).toBe(false);
+    expect(isWordDocumentMutationFunction("read_document_metadata")).toBe(false);
+    expect(isWordDocumentMutationFunction("begin_edit_session")).toBe(true);
+    expect(isWordDocumentMutationFunction("run_js_code")).toBe(true);
+    expect(isWordDocumentMutationFunction("end_edit_session")).toBe(true);
+    expect(isWordDocumentMutationFunction("insert_paragraph")).toBe(true);
+
+    const profileDir = makeTempProfile();
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const clientInvokeResponses: string[] = [];
+    const mock = makeStandardMockSocket((body, s) => {
+      const reqId = String(body.requestId);
+      const q = String(body.content.query ?? "");
+      if (q.includes("readonly-probe")) {
+        // Passive read only -> no mutation reported.
+        timers.push(
+          setTimeout(() => {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        functionName: "get_active_document_html",
+                        invokeMetadata: { requestId: reqId },
+                        workflowExecutionCorrelation: { id: "corr-read" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: { messageType: "Chat", status: "completed", text: "READ_OK" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }, 5),
+        );
+        return;
+      }
+      // Mutating invoke sequence: get_active_document_html -> begin_edit_session -> run_js_code
+      timers.push(
+        setTimeout(() => {
+          for (const fn of ["get_active_document_html", "begin_edit_session", "run_js_code"]) {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        functionName: fn,
+                        invokeMetadata: { requestId: reqId },
+                        workflowExecutionCorrelation: { id: `corr-${fn}` },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+          s.serverSend({
+            annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+            ops: [
+              {
+                items: [
+                  {
+                    body: {
+                      requestId: reqId,
+                      content: {
+                        messageType: "Chat",
+                        status: "completed",
+                        text: "أضفت القسم للمستند.",
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        }, 5),
+      );
+    });
+    const baseCreate = mock.createWebSocket;
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: () => {
+        const sock = baseCreate() as MockWordSocket;
+        const origSend = sock.send.bind(sock);
+        sock.send = (data: string) => {
+          origSend(data);
+          if (data !== "~") {
+            const parsed = JSON.parse(data) as {
+              H_?: { T_?: string };
+              content?: { items?: Array<{ content?: string }> };
+            };
+            if (parsed.H_?.T_ === "AugLoop_Session_Protocol_ExecutionCorrelatedClientResponse") {
+              clientInvokeResponses.push(String(parsed.content?.items?.[0]?.content ?? ""));
+            }
+          }
+        };
+        return sock;
+      },
+      refreshTokenFn: async () => ({
+        accessToken: "mock-aug",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const gpt = resolveWordCopilotModel("word-gpt-6.2-sol");
+      const rRead = await engine.sendTurn({
+        lane: 0,
+        prompt: "readonly-probe",
+        model: gpt,
+        blockOfficeMutation: true,
+      });
+      expect(rRead.text).toBe("READ_OK");
+      expect(rRead.officeMutation).toBeUndefined();
+      expect(clientInvokeResponses[0]).toContain("<html>");
+
+      clientInvokeResponses.length = 0;
+      const rMut = await engine.sendTurn({
+        lane: 0,
+        prompt: "design-404-page",
+        model: gpt,
+        blockOfficeMutation: true,
+      });
+      expect(rMut.officeMutation?.detected).toBe(true);
+      expect(rMut.officeMutation?.tools).toEqual(["begin_edit_session", "run_js_code"]);
+      expect(clientInvokeResponses[0]).toContain("<html>");
+      expect(clientInvokeResponses[1]).toContain("DOCUMENT_READ_ONLY");
+      expect(clientInvokeResponses[2]).toContain("DOCUMENT_READ_ONLY");
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed on batched Word invokes, unknown requestId, ambiguous multi-lane invokes, and camelCase/namespaced/bare mutation names", async () => {
+    expect(isWordReadOnlyFunction("get_active_document_html")).toBe(true);
+    expect(isWordReadOnlyFunction("word.get_document_text")).toBe(true);
+    expect(isWordReadOnlyFunction("find_and_replace")).toBe(false);
+    expect(isWordReadOnlyFunction("find_and_move")).toBe(false);
+    expect(isWordReadOnlyFunction("unknown_custom_op")).toBe(false);
+
+    for (const mut of [
+      "runJsCode",
+      "beginEditSession",
+      "word.run_js_code",
+      "undo",
+      "redo",
+      "replace",
+      "find_and_replace",
+      "find_and_move",
+    ]) {
+      expect(isWordDocumentMutationFunction(mut)).toBe(true);
+    }
+
+    const profileDir = makeTempProfile();
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const clientResponses: Array<{ corrId: string; content: string }> = [];
+    const seenReqIds: string[] = [];
+    let scenario:
+      | "batch"
+      | "unknown_req"
+      | "ambiguous_two_lanes"
+      | "conflicting_ids"
+      | "cross_lane_conv_conflict" = "batch";
+
+    const mock = makeStandardMockSocket((body, s) => {
+      const reqId = String(body.requestId);
+      seenReqIds.push(reqId);
+      if (scenario === "batch") {
+        timers.push(
+          setTimeout(() => {
+            // Single frame containing BOTH get_active_document_html and run_js_code in items[].
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        functionName: "get_active_document_html",
+                        invokeMetadata: { requestId: reqId },
+                        workflowExecutionCorrelation: { id: "corr-batch-read" },
+                      },
+                    },
+                    {
+                      body: {
+                        functionName: "run_js_code",
+                        invokeMetadata: { requestId: reqId },
+                        workflowExecutionCorrelation: { id: "corr-batch-mut" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: { messageType: "Chat", status: "completed", text: "BATCH_DONE" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }, 5),
+        );
+        return;
+      }
+      if (scenario === "unknown_req") {
+        timers.push(
+          setTimeout(() => {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        functionName: "word.run_js_code",
+                        invokeMetadata: { requestId: "totally-unknown-req-id" },
+                        workflowExecutionCorrelation: { id: "corr-unknown" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: { messageType: "Chat", status: "completed", text: "UNK_DONE" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }, 5),
+        );
+        return;
+      }
+      if (scenario === "cross_lane_conv_conflict") {
+        // Protected lane A has conversationId="conv-prot-A" and editable lane B has requestId=rB;
+        // invoke carries invokeMetadata.conversationId="conv-prot-A" + requestId=rB!
+        if (seenReqIds.length === 2) {
+          const [rA, rB] = seenReqIds;
+          timers.push(
+            setTimeout(() => {
+              // First bind lane A's conversationId via a Progress frame.
+              s.serverSend({
+                annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+                ops: [
+                  {
+                    items: [
+                      {
+                        body: {
+                          requestId: rA,
+                          conversationId: "conv-prot-A",
+                          content: { messageType: "Progress", text: "Working..." },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              });
+              // Now send cross-lane conflicting invoke (conv A + reqId B).
+              s.serverSend({
+                annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+                ops: [
+                  {
+                    items: [
+                      {
+                        body: {
+                          functionName: "runJsCode",
+                          requestId: rB,
+                          invokeMetadata: { conversationId: "conv-prot-A" },
+                          workflowExecutionCorrelation: { id: "corr-cross-conv" },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              });
+              for (const id of [rA!, rB!]) {
+                s.serverSend({
+                  annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            requestId: id,
+                            content: { messageType: "Chat", status: "completed", text: `OK_${id}` },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            }, 10),
+          );
+        }
+        return;
+      }
+      if (scenario === "conflicting_ids") {
+        // Concurrent protected lane A and editable lane B; invoke carries requestId=A and invokeMetadata.requestId=B.
+        if (seenReqIds.length === 2) {
+          const [rA, rB] = seenReqIds;
+          timers.push(
+            setTimeout(() => {
+              s.serverSend({
+                annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+                ops: [
+                  {
+                    items: [
+                      {
+                        body: {
+                          functionName: "runJsCode",
+                          requestId: rA,
+                          invokeMetadata: { requestId: rB },
+                          workflowExecutionCorrelation: { id: "corr-conflict" },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              });
+              for (const id of [rA!, rB!]) {
+                s.serverSend({
+                  annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            requestId: id,
+                            content: { messageType: "Chat", status: "completed", text: `OK_${id}` },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            }, 10),
+          );
+        }
+        return;
+      }
+      // ambiguous_two_lanes: wait until both lanes are in flight, then send an invoke with NO requestId!
+      if (seenReqIds.length === 2) {
+        const [rA, rB] = seenReqIds;
+        timers.push(
+          setTimeout(() => {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        functionName: "runJsCode",
+                        workflowExecutionCorrelation: { id: "corr-ambig" },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+            for (const id of [rA!, rB!]) {
+              s.serverSend({
+                annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+                ops: [
+                  {
+                    items: [
+                      {
+                        body: {
+                          requestId: id,
+                          content: { messageType: "Chat", status: "completed", text: `OK_${id}` },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              });
+            }
+          }, 10),
+        );
+      }
+    });
+
+    const baseCreate = mock.createWebSocket;
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: () => {
+        const sock = baseCreate() as MockWordSocket;
+        const origSend = sock.send.bind(sock);
+        sock.send = (data: string) => {
+          origSend(data);
+          if (data !== "~") {
+            const parsed = JSON.parse(data) as {
+              H_?: { T_?: string };
+              workflowExecutionCorrelation?: { id?: string };
+              content?: { items?: Array<{ content?: string }> };
+            };
+            if (parsed.H_?.T_ === "AugLoop_Session_Protocol_ExecutionCorrelatedClientResponse") {
+              clientResponses.push({
+                corrId: String(parsed.workflowExecutionCorrelation?.id ?? ""),
+                content: String(parsed.content?.items?.[0]?.content ?? ""),
+              });
+            }
+          }
+        };
+        return sock;
+      },
+      refreshTokenFn: async () => ({
+        accessToken: "mock-aug",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    try {
+      const gpt = resolveWordCopilotModel("word-gpt-6.2-sol");
+
+      // 1) Batched invoke processes BOTH items.
+      scenario = "batch";
+      clientResponses.length = 0;
+      const rBatch = await engine.sendTurn({
+        lane: 0,
+        prompt: "batch",
+        model: gpt,
+        blockOfficeMutation: true,
+      });
+      expect(rBatch.officeMutation?.detected).toBe(true);
+      expect(rBatch.officeMutation?.tools).toContain("run_js_code");
+      expect(clientResponses.find((c) => c.corrId === "corr-batch-read")?.content).toContain(
+        "<html>",
+      );
+      expect(clientResponses.find((c) => c.corrId === "corr-batch-mut")?.content).toContain(
+        "DOCUMENT_READ_ONLY",
+      );
+
+      // 2) Unknown requestId fails closed with DOCUMENT_READ_ONLY and marks protected pending turn.
+      scenario = "unknown_req";
+      clientResponses.length = 0;
+      const rUnk = await engine.sendTurn({
+        lane: 0,
+        prompt: "unknown-req",
+        model: gpt,
+        blockOfficeMutation: true,
+      });
+      expect(rUnk.officeMutation?.detected).toBe(true);
+      expect(clientResponses.find((c) => c.corrId === "corr-unknown")?.content).toContain(
+        "DOCUMENT_READ_ONLY",
+      );
+
+      // 3) Missing requestId with two concurrent protected lanes fails closed and flags BOTH lanes.
+      scenario = "ambiguous_two_lanes";
+      seenReqIds.length = 0;
+      clientResponses.length = 0;
+      const [rLane0, rLane1] = await Promise.all([
+        engine.sendTurn({ lane: 0, prompt: "lane0", model: gpt, blockOfficeMutation: true }),
+        engine.sendTurn({ lane: 1, prompt: "lane1", model: gpt, blockOfficeMutation: true }),
+      ]);
+      expect(clientResponses.find((c) => c.corrId === "corr-ambig")?.content).toContain(
+        "DOCUMENT_READ_ONLY",
+      );
+      expect(rLane0.officeMutation?.detected).toBe(true);
+      expect(rLane1.officeMutation?.detected).toBe(true);
+
+      // 4) Conflicting requestId=A (protected) and invokeMetadata.requestId=B (editable) fails closed and flags lane A.
+      scenario = "conflicting_ids";
+      seenReqIds.length = 0;
+      clientResponses.length = 0;
+      const [rProt, rEdit] = await Promise.all([
+        engine.sendTurn({ lane: 0, prompt: "prot", model: gpt, blockOfficeMutation: true }),
+        engine.sendTurn({ lane: 1, prompt: "edit", model: gpt, blockOfficeMutation: false }),
+      ]);
+      expect(clientResponses.find((c) => c.corrId === "corr-conflict")?.content).toContain(
+        "DOCUMENT_READ_ONLY",
+      );
+      expect(rProt.officeMutation?.detected).toBe(true);
+      expect(rEdit.officeMutation?.detected).toBe(true);
+
+      // 5) Cross-lane conversationId=conv-prot-A (protected) + requestId=rB (editable) MUST fail closed and flag lane A!
+      scenario = "cross_lane_conv_conflict";
+      seenReqIds.length = 0;
+      clientResponses.length = 0;
+      const [rCrossProt, rCrossEdit] = await Promise.all([
+        engine.sendTurn({ lane: 0, prompt: "prot-conv", model: gpt, blockOfficeMutation: true }),
+        engine.sendTurn({ lane: 1, prompt: "edit-req", model: gpt, blockOfficeMutation: false }),
+      ]);
+      expect(clientResponses.find((c) => c.corrId === "corr-cross-conv")?.content).toContain(
+        "DOCUMENT_READ_ONLY",
+      );
+      expect(rCrossProt.officeMutation?.detected).toBe(true);
+      expect(rCrossEdit.officeMutation?.detected).toBe(true);
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects capitalized Failed before same-request completion and never echoes leaked content.text in Word error details", async () => {
+    const profileDir = makeTempProfile();
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let mode: "cap_failed_then_completed" | "lower_failed_leaked_text" =
+      "cap_failed_then_completed";
+    const mock = makeStandardMockSocket((body, s) => {
+      const reqId = String(body.requestId);
+      timers.push(
+        setTimeout(() => {
+          if (mode === "cap_failed_then_completed") {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "Failed",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "completed",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          } else {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "failed",
+                          text: "I updated the deck. sandbox://mnt/data/404.html",
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+        }, 5),
+      );
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "mock-aug",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    const gpt = resolveWordCopilotModel("word-gpt-6.2-sol");
+    try {
+      mode = "cap_failed_then_completed";
+      await expect(
+        engine.sendTurn({
+          lane: 0,
+          prompt: "cap-failed",
+          model: gpt,
+          blockOfficeMutation: true,
+        }),
+      ).rejects.toThrow(/Word Copilot returned/i);
+
+      mode = "lower_failed_leaked_text";
+      let caughtErr: unknown;
+      try {
+        await engine.sendTurn({
+          lane: 0,
+          prompt: "lower-failed",
+          model: gpt,
+          blockOfficeMutation: true,
+        });
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(Error);
+      const errMsg = (caughtErr as Error).message;
+      expect(errMsg).not.toContain("I updated the deck");
+      expect(errMsg).not.toContain("sandbox://mnt/data");
+    } finally {
+      for (const t of timers) clearTimeout(t);
+      await engine.close();
+      NodeFS.rmSync(profileDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects responseStatus:Failed before completed and never leaks resultDescription or failureReason prose", async () => {
+    const profileDir = makeTempProfile();
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let mode: "resp_status_failed" | "contaminated_desc" | "contaminated_reason" =
+      "resp_status_failed";
+    const mock = makeStandardMockSocket((body, s) => {
+      const reqId = String(body.requestId);
+      timers.push(
+        setTimeout(() => {
+          if (mode === "resp_status_failed") {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          responseStatus: "Failed",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "completed",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          } else if (mode === "contaminated_desc") {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "failed",
+                          resultDescription: "I updated the deck. sandbox://mnt/data/404.html",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          } else {
+            s.serverSend({
+              annotationType: "AugLoop_OfficeAgent_OfficeAgentAnnotation",
+              ops: [
+                {
+                  items: [
+                    {
+                      body: {
+                        requestId: reqId,
+                        content: {
+                          messageType: "Chat",
+                          status: "Failed",
+                          failureReason: "I changed the deck.",
+                          text: "Partial failed text",
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            });
+          }
+        }, 5),
+      );
+    });
+
+    const engine = new DirectWordAugLoopEngine({
+      profileDir,
+      turnTimeoutMs: 5_000,
+      createWebSocket: mock.createWebSocket,
+      refreshTokenFn: async () => ({
+        accessToken: "mock-aug",
+        accessTokenExpiresAt: Date.now() + 3_600_000,
+      }),
+      log: () => {},
+    });
+
+    const gpt = resolveWordCopilotModel("word-gpt-6.2-sol");
+    try {
+      for (const m of ["resp_status_failed", "contaminated_desc", "contaminated_reason"] as const) {
+        mode = m;
+        const deltas: string[] = [];
+        let caughtErr: unknown;
+        try {
+          await engine.sendTurn({
+            lane: 0,
+            prompt: m,
+            model: gpt,
+            blockOfficeMutation: true,
+            onDelta: (d) => deltas.push(d),
+          });
+        } catch (err) {
+          caughtErr = err;
+        }
+        expect(caughtErr).toBeInstanceOf(Error);
+        const msg = (caughtErr as Error).message;
+        expect(msg).toMatch(/Word Copilot returned failed status/i);
+        expect(msg).not.toContain("I updated the deck");
+        expect(msg).not.toContain("I changed the deck");
+        expect(msg).not.toContain("sandbox://mnt/data");
+        expect(msg).not.toContain("Partial failed text");
+        expect(deltas).toEqual([]);
+      }
+    } finally {
       for (const t of timers) clearTimeout(t);
       await engine.close();
       NodeFS.rmSync(profileDir, { recursive: true, force: true });

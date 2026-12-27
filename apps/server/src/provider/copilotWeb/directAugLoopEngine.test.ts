@@ -9,13 +9,17 @@ import {
   CopilotRefusedError,
   CopilotTransientError,
   CopilotTurnCancelledError,
+  CopilotWebBrowserEngine,
   readCopilotSessionState,
 } from "./browserEngine.ts";
 import {
   DirectAugLoopEngine,
+  detectPowerPointOfficeMutation,
   isPlaywrightTransientNavError,
   navigatePageWithRetries,
   readDirectSessionState,
+  SeedExpiredError,
+  selectLeanPptPartData,
   trimHistory,
   writeDirectSessionState,
   type DirectAugLoopLaneSeed,
@@ -558,12 +562,17 @@ NodeTest.describe("DirectAugLoopEngine", () => {
         },
       });
       try {
+        const epochBefore = engine.laneEpoch(0);
         const p = engine.sendTurn({
           prompt: "wait forever",
           model: resolveCopilotWebModel("claude-opus-5.5"),
           signal: ac.signal,
         });
         await NodeAssert.rejects(p, CopilotTurnCancelledError);
+        NodeAssert.ok(
+          engine.laneEpoch(0) > epochBefore,
+          "abort must bump laneEpoch so LaneManager never sends a delta into a wiped conversation",
+        );
       } finally {
         await engine.close();
       }
@@ -1620,6 +1629,723 @@ NodeTest.describe("DirectAugLoopEngine", () => {
         else process.env.COPILOT_WEB_SPINNER_STALL_MS = prevSpinnerEnv;
         if (prevFirstFrameEnv === undefined) delete process.env.COPILOT_WEB_FIRST_FRAME_MS;
         else process.env.COPILOT_WEB_FIRST_FRAME_MS = prevFirstFrameEnv;
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "recovers expired refreshToken via pure-HTTP cookie PKCE without launching Chromium seed, and filters media/notes out of partData",
+    async () => {
+      // 1) selectLeanPptPartData strips ppt/media/* and ppt/notesSlides/* while preserving XML structure.
+      const fullParts = [
+        { key: "1", name: "docMetadata/docMark.xml" },
+        { key: "2", name: "ppt/presentation.xml" },
+        { key: "3", name: "ppt/slides/slide_100.xml" },
+        { key: "4", name: "ppt/media/image_14DDB395.jpeg" },
+        { key: "5", name: "ppt/notesSlides/notesSlide_100.xml" },
+        { key: "6", name: "[Content_Types].xml" },
+      ];
+      const lean = selectLeanPptPartData(fullParts);
+      NodeAssert.deepEqual(
+        lean.map((p) => p.name),
+        [
+          "docMetadata/docMark.xml",
+          "ppt/presentation.xml",
+          "ppt/slides/slide_100.xml",
+          "[Content_Types].xml",
+        ],
+      );
+
+      // 2) Expired refreshToken falls back to pure-HTTP cookie PKCE with zero Chromium seed.
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-ppt-pkce-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "expired-rt",
+          refreshTokenExpiresAt: PAST_MS,
+          augToken: "expired-aug",
+          augTokenExpiresAt: PAST_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        let seedCalls = 0;
+        let pkceCalls = 0;
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          refreshTokenFn: async () => {
+            throw new SeedExpiredError("invalid_grant");
+          },
+          acquireTokenViaCookiesFn: async () => {
+            pkceCalls += 1;
+            return {
+              accessToken: "fresh-pkce-aug",
+              accessTokenExpiresAt: FAR_FUTURE_MS,
+              refreshToken: "fresh-pkce-rt",
+              refreshTokenExpiresAt: FAR_FUTURE_MS,
+            };
+          },
+          seedLaneFn: async () => {
+            seedCalls += 1;
+            throw new Error("Should not launch Chromium seed when cookie PKCE succeeds!");
+          },
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                NodeAssert.equal(frame.authToken, "fresh-pkce-aug");
+                s.pushServerJson({ H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" } });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: String(body.queryId),
+                            responseStatus: "complete",
+                            finalResponse: { assistantResponse: "PPT_PKCE_OK" },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          const res = await engine.sendTurn({
+            model: resolveCopilotWebModel("claude-opus-5.5"),
+            lane: 0,
+            prompt: "hi",
+          });
+          NodeAssert.equal(res.text, "PPT_PKCE_OK");
+          NodeAssert.equal(pkceCalls, 1);
+          NodeAssert.equal(seedCalls, 0);
+          NodeAssert.equal(readDirectSessionState(tmpDir)?.refreshToken, "fresh-pkce-rt");
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "detects PowerPoint slide/document mutations from AugLoop agentTelemetry and forwards documentConfig.isReadOnly",
+    async () => {
+      NodeAssert.equal(
+        detectPowerPointOfficeMutation({
+          toolsTelemetry: [
+            {
+              toolName: "fetch_presentation",
+              success: true,
+              returnedRevisedDoc: false,
+              modifiesDocument: false,
+            },
+          ],
+          falseSuccessTelemetry: {
+            containerDocumentMutated: false,
+            containerPushEmitted: false,
+          },
+        }),
+        undefined,
+      );
+      const fromToolFlag = detectPowerPointOfficeMutation({
+        toolsTelemetry: [
+          { toolName: "fetch_presentation", modifiesDocument: false },
+          { toolName: "python_slide_builder", modifiesDocument: true, returnedRevisedDoc: true },
+        ],
+      });
+      NodeAssert.equal(fromToolFlag?.detected, true);
+      NodeAssert.deepEqual(fromToolFlag?.tools, ["python_slide_builder"]);
+      NodeAssert.ok(fromToolFlag?.reason.includes("modifiesDocument"));
+
+      const fromContainerPush = detectPowerPointOfficeMutation({
+        falseSuccessTelemetry: { containerDocumentMutated: true, containerPushEmitted: true },
+      });
+      NodeAssert.equal(fromContainerPush?.detected, true);
+      NodeAssert.ok(fromContainerPush?.reason.includes("containerDocumentMutated"));
+
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-ppt-mut-test-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-mut",
+          augToken: "aug-mut",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        const seenDocConfigs: Array<Record<string, unknown>> = [];
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" },
+                });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                seenDocConfigs.push(body.documentConfig as Record<string, unknown>);
+                s.pushServerJson({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: String(body.queryId),
+                            responseStatus: "complete",
+                            finalResponse: {
+                              assistantResponse: "جهّزتلك النسختين الفاتح والداكن بنجاح.",
+                              agentTelemetry: {
+                                agentModelTypeUsed: "Gpt62",
+                                toolsTelemetry: [
+                                  {
+                                    toolName: "add_slides",
+                                    success: true,
+                                    modifiesDocument: true,
+                                    returnedRevisedDoc: true,
+                                  },
+                                ],
+                                falseSuccessTelemetry: {
+                                  containerDocumentMutated: true,
+                                  containerPushEmitted: true,
+                                },
+                              },
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          const res = await engine.sendTurn({
+            model: resolveCopilotWebModel("gpt-6.2-astra"),
+            lane: 0,
+            prompt: "صمم صفحة 404",
+            readOnlyOfficeDocument: true,
+          });
+          NodeAssert.equal(seenDocConfigs[0]?.isReadOnly, true);
+          NodeAssert.equal(res.officeMutation?.detected, true);
+          NodeAssert.deepEqual(res.officeMutation?.tools, ["add_slides"]);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "captures PowerPoint mutation telemetry from batched ops/items, waits past partial finalResponse frames, and maps blockOfficeMutation alone to documentConfig.isReadOnly",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-ppt-batch-"));
+      try {
+        writeDirectSessionState(tmpDir, {
+          version: 1,
+          refreshToken: "rt-batch",
+          augToken: "aug-batch",
+          augTokenExpiresAt: FAR_FUTURE_MS,
+          lanes: { "0": makeSeed() },
+          updatedAt: FIXED_ISO,
+        });
+        let mode: "batch" | "late_partial" | "failed_with_text" | "error_canceled_no_final" =
+          "batch";
+        const seenIsReadOnly: boolean[] = [];
+        const engine = new DirectAugLoopEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          createWebSocket: () => {
+            const sock = new MockAugLoopSocket(true);
+            sock.onClientFrame = (frame, s) => {
+              const t = (frame.H_ as { T_?: string } | undefined)?.T_;
+              if (t === "AugLoop_Powerpoint_Session_Protocol_PowerPointSessionInitMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_SessionInitResponse" },
+                  sessionKey: frame.sessionKey,
+                });
+              } else if (t === "AugLoop_Session_Protocol_TokenProvisionMessage") {
+                s.pushServerJson({
+                  H_: { T_: "AugLoop_Session_Protocol_TokenProvisionResponse" },
+                });
+              } else if (t === "AugLoop_Session_Protocol_SyncMessage") {
+                const body = (
+                  frame.ops as Array<{ items: Array<{ body: Record<string, unknown> }> }>
+                )[0]!.items[0]!.body;
+                seenIsReadOnly.push(
+                  Boolean((body.documentConfig as { isReadOnly?: boolean })?.isReadOnly),
+                );
+                const qid = String(body.queryId);
+                if (mode === "batch") {
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "complete",
+                              finalResponse: { assistantResponse: "Done cleanly." },
+                            },
+                          },
+                          {
+                            body: {
+                              queryId: qid,
+                              agentTelemetry: {
+                                toolsTelemetry: [{ toolName: "add_slide", modifiesDocument: true }],
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else if (mode === "failed_with_text") {
+                  // Failed item followed by a same-query telemetry-only finalResponse item in the SAME batch!
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "Failed",
+                              finalResponse: { assistantResponse: "Partial failed text" },
+                            },
+                          },
+                          {
+                            body: {
+                              queryId: qid,
+                              finalResponse: {
+                                agentTelemetry: { agentModelTypeUsed: "Gpt62" },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else if (mode === "error_canceled_no_final") {
+                  // Round 5 P1: `error_query_canceled` WITHOUT `finalResponse` (with partial chunk)
+                  // followed by telemetry-only `finalResponse` in the SAME batch MUST reject!
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "error_query_canceled",
+                              chunkType: "response",
+                              chunkContent: "Partial canceled text",
+                            },
+                          },
+                          {
+                            body: {
+                              queryId: qid,
+                              finalResponse: {
+                                agentTelemetry: { agentModelTypeUsed: "Gpt62" },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else {
+                  s.pushServerJson({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: qid,
+                              responseStatus: "partial",
+                              finalResponse: { assistantResponse: "Early partial text" },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                  setTimeout(() => {
+                    s.pushServerJson({
+                      annotationType:
+                        "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                      ops: [
+                        {
+                          items: [
+                            {
+                              body: {
+                                queryId: qid,
+                                responseStatus: "complete",
+                                finalResponse: {
+                                  assistantResponse: "Early partial text",
+                                  agentTelemetry: {
+                                    toolsTelemetry: [
+                                      { toolName: "edit_slide", modifiesDocument: true },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      ],
+                    });
+                  }, 15);
+                }
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          mode = "batch";
+          const rBatch = await engine.sendTurn({
+            model: resolveCopilotWebModel("gpt-6.2-astra"),
+            lane: 0,
+            prompt: "batch test",
+            blockOfficeMutation: true,
+          });
+          NodeAssert.equal(seenIsReadOnly[0], true);
+          NodeAssert.equal(rBatch.officeMutation?.detected, true);
+          NodeAssert.deepEqual(rBatch.officeMutation?.tools, ["add_slide"]);
+
+          mode = "late_partial";
+          const rLate = await engine.sendTurn({
+            model: resolveCopilotWebModel("gpt-6.2-astra"),
+            lane: 0,
+            prompt: "late partial test",
+            blockOfficeMutation: true,
+          });
+          NodeAssert.equal(rLate.officeMutation?.detected, true);
+          NodeAssert.deepEqual(rLate.officeMutation?.tools, ["edit_slide"]);
+
+          mode = "failed_with_text";
+          await NodeAssert.rejects(
+            () =>
+              engine.sendTurn({
+                model: resolveCopilotWebModel("gpt-6.2-astra"),
+                lane: 0,
+                prompt: "failed with text test",
+                blockOfficeMutation: true,
+              }),
+            /failed/i,
+          );
+
+          mode = "error_canceled_no_final";
+          await NodeAssert.rejects(
+            () =>
+              engine.sendTurn({
+                model: resolveCopilotWebModel("gpt-6.2-astra"),
+                lane: 0,
+                prompt: "error_query_canceled without finalResponse test",
+                blockOfficeMutation: true,
+              }),
+            /canceled/i,
+          );
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "Playwright fallback forces Chat only mode on protected turns, fails closed if unverifiable, and captures WS mutation telemetry",
+    async () => {
+      const prevDirect = process.env.COPILOT_WEB_DIRECT_API;
+      process.env.COPILOT_WEB_DIRECT_API = "0";
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "copilot-pw-guard-"));
+      try {
+        const engine = new CopilotWebBrowserEngine({ profileDir: tmpDir, log: () => {} });
+        const observedEditingCalls: Array<{ allowEditing: boolean; requireVerified: boolean }> = [];
+        const wsListeners: Array<(ev: { payload: string }) => void> = [];
+        let pageWsHandler: ((ws: unknown) => void) | undefined;
+
+        const mockPage = {
+          url: () => "https://powerpoint.cloud.microsoft/open/onedrive?docId=mock",
+          isClosed: () => false,
+          on: (event: string, fn: (ws: unknown) => void) => {
+            if (event === "websocket") pageWsHandler = fn;
+          },
+          keyboard: {
+            press: async (key: string) => {
+              if (key === "Enter") {
+                setTimeout(() => {
+                  const frameJson = JSON.stringify({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: "q-pw-1",
+                              responseStatus: "partial",
+                              finalResponse: { assistantResponse: "Partial text" },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                  for (const fn of wsListeners) fn({ payload: frameJson });
+                  const finalJson = JSON.stringify({
+                    annotationType:
+                      "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                    ops: [
+                      {
+                        items: [
+                          {
+                            body: {
+                              queryId: "q-pw-1",
+                              responseStatus: "complete",
+                              finalResponse: {
+                                assistantResponse: "Final text",
+                                agentTelemetry: {
+                                  agentModelTypeUsed: "Gpt62",
+                                  toolsTelemetry: [
+                                    { toolName: "create_slides", modifiesDocument: true },
+                                  ],
+                                },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                  for (const fn of wsListeners) fn({ payload: finalJson });
+                }, 10);
+              }
+            },
+            insertText: async () => {},
+          },
+        };
+        const mockFrame = {
+          locator: () => ({
+            first: () => ({
+              click: async () => {},
+              isVisible: async () => false,
+              textContent: async () => "",
+            }),
+          }),
+          evaluate: async () => ({ count: 0, text: "", hasStop: false }),
+          page: () => mockPage,
+        };
+
+        const internals = engine as unknown as {
+          slot: (lane: number) => {
+            page?: unknown;
+            activeWsTurn?: unknown;
+            augLoopSockets: Set<unknown>;
+          };
+          attachAugLoopWebSocketTap: (slot: unknown, page: unknown) => void;
+          ensurePage: () => Promise<unknown>;
+          ensureCopilotFrameOpen: () => Promise<unknown>;
+          startNewChatIfRequested: () => Promise<void>;
+          ensureModelSelected: () => Promise<void>;
+          ensureEditingMode: (
+            slot: unknown,
+            frame: unknown,
+            allowEditing: boolean,
+            signal?: AbortSignal,
+            requireVerified?: boolean,
+          ) => Promise<void>;
+        };
+        const slot = internals.slot(0);
+        slot.page = mockPage;
+        internals.ensurePage = async () => mockPage;
+        internals.ensureCopilotFrameOpen = async () => mockFrame;
+        internals.startNewChatIfRequested = async () => {};
+        internals.ensureModelSelected = async () => {};
+
+        await NodeAssert.rejects(
+          () =>
+            engine.sendTurn({
+              model: resolveCopilotWebModel("gpt-6.2-astra"),
+              lane: 0,
+              prompt: "Fix 404",
+              allowEditing: true,
+              blockOfficeMutation: true,
+              readOnlyOfficeDocument: true,
+            }),
+          /Chat only mode/i,
+        );
+
+        internals.ensureEditingMode = async (
+          _s,
+          _f,
+          allowEditing: boolean,
+          _sig,
+          requireVerified = false,
+        ) => {
+          observedEditingCalls.push({ allowEditing, requireVerified });
+        };
+        internals.attachAugLoopWebSocketTap(slot, mockPage);
+        pageWsHandler?.({
+          url: () => "wss://augloop.office.com/ws",
+          on: (event: string, fn: (ev: { payload: string }) => void) => {
+            if (event === "framereceived") wsListeners.push(fn);
+          },
+        });
+        const res = await engine.sendTurn({
+          model: resolveCopilotWebModel("gpt-6.2-astra"),
+          lane: 0,
+          prompt: "Fix 404",
+          allowEditing: true,
+          blockOfficeMutation: true,
+          readOnlyOfficeDocument: true,
+        });
+        NodeAssert.deepEqual(observedEditingCalls, [
+          { allowEditing: false, requireVerified: true },
+        ]);
+        NodeAssert.equal(res.text, "Final text");
+        NodeAssert.equal(res.officeMutation?.detected, true);
+        NodeAssert.deepEqual(res.officeMutation?.tools, ["create_slides"]);
+
+        // Test 3 (Round 2 P1): camelCase addSlide telemetry & case-insensitive "Partial" frame status.
+        const camelRes = detectPowerPointOfficeMutation({
+          toolsTelemetry: [{ toolName: "addSlide" }],
+        });
+        NodeAssert.equal(camelRes?.detected, true);
+        NodeAssert.deepEqual(camelRes?.tools, ["addSlide"]);
+
+        // Test 4 (Round 2 P1): Playwright fallback throws when deadline expires on partial without terminal frame.
+        const origNow = Date.now;
+        let fakeNow = 1_000_000;
+        Date.now = () => fakeNow;
+        try {
+          mockPage.keyboard.press = async (key: string) => {
+            if (key === "Enter") {
+              setTimeout(() => {
+                const partialUpper = JSON.stringify({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: "q-pw-timeout",
+                            responseStatus: "Partial",
+                            finalResponse: { assistantResponse: "Partial text" },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+                for (const fn of wsListeners) fn({ payload: partialUpper });
+                fakeNow += 300_000;
+              }, 10);
+            }
+          };
+          await NodeAssert.rejects(
+            () =>
+              engine.sendTurn({
+                model: resolveCopilotWebModel("gpt-6.2-astra"),
+                lane: 0,
+                prompt: "Timeout test",
+                allowEditing: true,
+                blockOfficeMutation: true,
+                readOnlyOfficeDocument: true,
+              }),
+            /terminal completion frame/i,
+          );
+
+          // Test 5 (Round 3 P1): responseStatus:"Failed" with non-empty finalResponse MUST reject (never resolve partial text).
+          mockPage.keyboard.press = async (key: string) => {
+            if (key === "Enter") {
+              setTimeout(() => {
+                const failedFrame = JSON.stringify({
+                  annotationType:
+                    "AugLoop_PptAgentExperimental_PptAgentExperimentalOutputAnnotation",
+                  ops: [
+                    {
+                      items: [
+                        {
+                          body: {
+                            queryId: "q-pw-failed",
+                            responseStatus: "Failed",
+                            finalResponse: { assistantResponse: "Partial failed text" },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                });
+                for (const fn of wsListeners) fn({ payload: failedFrame });
+              }, 10);
+            }
+          };
+          await NodeAssert.rejects(
+            () =>
+              engine.sendTurn({
+                model: resolveCopilotWebModel("gpt-6.2-astra"),
+                lane: 0,
+                prompt: "Failed status test",
+                allowEditing: true,
+                blockOfficeMutation: true,
+                readOnlyOfficeDocument: true,
+              }),
+            /failed/i,
+          );
+        } finally {
+          Date.now = origNow;
+        }
+      } finally {
+        if (prevDirect === undefined) delete process.env.COPILOT_WEB_DIRECT_API;
+        else process.env.COPILOT_WEB_DIRECT_API = prevDirect;
         NodeFS.rmSync(tmpDir, { recursive: true, force: true });
       }
     },

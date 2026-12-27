@@ -6,7 +6,7 @@ import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
 import type { BrowserContext } from "playwright-core";
-import { Agent as UndiciAgent, WebSocket as UndiciWebSocket } from "undici";
+import { Agent as UndiciAgent, WebSocket as UndiciWebSocket, ping as undiciPing } from "undici";
 
 import { expandHome, resolveBrowserExecutable } from "../chatgptWeb/browserEngine.ts";
 import {
@@ -15,6 +15,8 @@ import {
   CopilotTransientError,
   CopilotTurnCancelledError,
   readCopilotSessionState,
+  sanitizeUpstreamErrorCode,
+  type CopilotOfficeMutationInfo,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
   type CopilotTurnImage,
@@ -27,6 +29,11 @@ import {
 } from "./directAugLoopEngine.ts";
 import { M365_COPILOT_CHAT_URL } from "./m365ChatEngine.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
+import {
+  acquireM365SydneyTokenViaCookies,
+  DEFAULT_MSA_REFRESH_TOKEN_TTL_MS,
+  hasStorageStateCookies,
+} from "./oauthCookieAuth.ts";
 
 const requirePlaywright = NodeModule.createRequire(import.meta.url);
 const loadPlaywright = () =>
@@ -45,6 +52,9 @@ const DEFAULT_USER_AGENT =
 
 const SIGNALR_SEP = "\u001e";
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
+const PROACTIVE_ACCESS_REFRESH_LEAD_MS = 90 * 60_000;
+const PROACTIVE_REFRESH_TOKEN_LEAD_MS = 6 * 3_600_000;
+const M365_WS_KEEPALIVE_MS = 15_000;
 const M365_TURN_IDLE_TIMEOUT_MS = 240_000;
 const M365_TURN_MAX_MS = 20 * 60_000;
 
@@ -83,6 +93,11 @@ const CLEAN_M365_OPTIONS_SETS: ReadonlyArray<string> = [
   "enable_gg_gpt",
   "rich_responses",
 ];
+
+/** Read-only optionsSets omitting rich interactive canvas/page cards when Office/sandbox mutation is blocked. */
+const READ_ONLY_M365_OPTIONS_SETS: ReadonlyArray<string> = CLEAN_M365_OPTIONS_SETS.filter(
+  (opt) => opt !== "rich_responses",
+);
 
 const ALLOWED_M365_MESSAGE_TYPES: ReadonlyArray<string> = [
   "Chat",
@@ -154,6 +169,11 @@ export interface DirectM365ChatEngineOptions {
     readonly tenantId: string;
     readonly oidAnchorMailbox?: string;
   }) => Promise<DirectM365TokenResponse>;
+  /** Test seam: override pure-HTTP cookie PKCE Sydney token acquisition (zero Chromium). */
+  readonly acquireTokenViaCookiesFn?: (params: {
+    readonly tenantId?: string;
+    readonly oidAnchorMailbox?: string;
+  }) => Promise<DirectM365TokenResponse>;
   /** Test seam: override direct multipart UploadFile. */
   readonly uploadImageFn?: (params: {
     readonly image: CopilotTurnImage;
@@ -186,6 +206,133 @@ interface SignalRMessageItem {
   contentType?: string | null;
   addToChainOfThought?: boolean;
   text?: string | null;
+  adaptiveCards?: ReadonlyArray<unknown>;
+}
+
+const M365_OFFICE_ARTIFACT_CARD_RE =
+  /\b(?:powerpoint|pptx|word\s+document|docx|copilot\s+pages?|loop\s+(?:pages?|components?)|createPresentation|createSlide|createDocument|createLoopPage|updateLoopPage|createPage)\b/i;
+const M365_PPT_ARTIFACT_RE = /\b(?:powerpoint|pptx|createPresentation|createSlide)\b/i;
+const M365_WORD_ARTIFACT_RE = /\b(?:word\s+document|docx|createDocument)\b/i;
+const M365_LOOP_ARTIFACT_RE =
+  /\b(?:copilot\s+pages?|loop\s+(?:pages?|components?)|createLoopPage|updateLoopPage|createPage)\b/i;
+
+const M365_SANDBOX_URL_RE = /(?:sandbox:\/{1,3}mnt\/data(?:\/|\b)|file:\/\/\/mnt\/data(?:\/|\b))/i;
+const M365_BARE_MNT_DATA_PATH_RE = /(?:^|[\s(`"'«»[(:])\/mnt\/data(?:\/[^\s)"'»\]]*|\b)/i;
+
+/**
+ * True when M365 response text references a cloud Code Interpreter `/mnt/data` sandbox artifact
+ * (canonical `sandbox://mnt/data/...`, 3-slash `sandbox:///mnt/data/...`, `file:///mnt/data/...`,
+ * or bare `/mnt/data/<file>` markdown/plain paths).
+ */
+export function detectM365SandboxTextArtifact(text: string, hasCloudCodeSandbox = false): boolean {
+  if (!text) return false;
+  if (M365_SANDBOX_URL_RE.test(text)) return true;
+  if (M365_BARE_MNT_DATA_PATH_RE.test(text)) return true;
+  if (hasCloudCodeSandbox && /\/mnt\/data\//i.test(text)) return true;
+  return false;
+}
+
+/**
+ * Inspects M365 ChatHub SignalR messages for cloud Code Interpreter sandbox execution
+ * (`Progress:Code` writing isolated `/mnt/data` files) or native Office/Loop artifact cards,
+ * tagging each host domain (`m365_powerpoint_artifact`, `m365_word_artifact`, `m365_loop_page`,
+ * `m365_sandbox_mnt_data`) independently so permissions never cross-contaminate.
+ */
+export function inspectM365MessageForOfficeMutation(
+  msg: SignalRMessageItem,
+  detectedTools: Set<string>,
+): void {
+  if (msg.author !== "bot") return;
+  const msgType = msg.messageType ?? "";
+  const contentType = msg.contentType ?? "";
+  const msgText = typeof msg.text === "string" ? msg.text : "";
+  const cardJson =
+    Array.isArray(msg.adaptiveCards) && msg.adaptiveCards.length > 0
+      ? JSON.stringify(msg.adaptiveCards)
+      : "";
+  const tagHostArtifacts = (payload: string): void => {
+    if (!payload) return;
+    if (M365_PPT_ARTIFACT_RE.test(payload)) detectedTools.add("m365_powerpoint_artifact");
+    if (M365_WORD_ARTIFACT_RE.test(payload)) detectedTools.add("m365_word_artifact");
+    if (M365_LOOP_ARTIFACT_RE.test(payload)) detectedTools.add("m365_loop_page");
+  };
+  if (msgType === "Progress" && contentType === "Code") {
+    detectedTools.add("m365_cloud_code_sandbox");
+    if (/\/mnt\/data(?:\/|\b)/i.test(msgText) || M365_SANDBOX_URL_RE.test(msgText)) {
+      detectedTools.add("m365_sandbox_mnt_data");
+    }
+  }
+  if (
+    M365_SANDBOX_URL_RE.test(msgText) ||
+    M365_BARE_MNT_DATA_PATH_RE.test(msgText) ||
+    (cardJson && (M365_SANDBOX_URL_RE.test(cardJson) || /\/mnt\/data(?:\/|\b)/i.test(cardJson)))
+  ) {
+    detectedTools.add("m365_sandbox_mnt_data");
+  }
+  if (
+    (msgType === "ActionRequest" || msgType === "RenderCardRequest") &&
+    ((msgText && M365_OFFICE_ARTIFACT_CARD_RE.test(msgText)) ||
+      (cardJson && M365_OFFICE_ARTIFACT_CARD_RE.test(cardJson)))
+  ) {
+    detectedTools.add(`m365_${msgType.toLowerCase()}`);
+    tagHostArtifacts(msgText);
+    tagHostArtifacts(cardJson);
+  }
+  if (cardJson && M365_OFFICE_ARTIFACT_CARD_RE.test(cardJson)) {
+    detectedTools.add("m365_office_adaptive_card");
+    tagHostArtifacts(cardJson);
+  }
+}
+
+export function isDisallowedM365Mutation(
+  detectedTools: ReadonlySet<string>,
+  opts: {
+    readonly blockMutation: boolean;
+    readonly allowM365Sandbox?: boolean;
+    readonly allowLoopPageMutation?: boolean;
+    readonly allowPowerPointMutation?: boolean;
+    readonly allowWordMutation?: boolean;
+  },
+): boolean {
+  if (!opts.blockMutation || detectedTools.size === 0) return false;
+  const genericCardTags = new Set([
+    "m365_actionrequest",
+    "m365_rendercardrequest",
+    "m365_office_adaptive_card",
+  ]);
+  let sawSpecificHostTag = false;
+  let sawGenericCardTag = false;
+  for (const tool of detectedTools) {
+    if (tool === "m365_cloud_code_sandbox" || tool === "m365_sandbox_mnt_data") {
+      sawSpecificHostTag = true;
+      if (!opts.allowM365Sandbox) return true;
+      continue;
+    }
+    if (tool === "m365_loop_page") {
+      sawSpecificHostTag = true;
+      if (!opts.allowLoopPageMutation) return true;
+      continue;
+    }
+    if (tool === "m365_powerpoint_artifact") {
+      sawSpecificHostTag = true;
+      if (!opts.allowPowerPointMutation) return true;
+      continue;
+    }
+    if (tool === "m365_word_artifact") {
+      sawSpecificHostTag = true;
+      if (!opts.allowWordMutation) return true;
+      continue;
+    }
+    if (genericCardTags.has(tool)) {
+      sawGenericCardTag = true;
+      continue;
+    }
+    return true;
+  }
+  // A generic ActionRequest/AdaptiveCard tag is permitted ONLY when a specific host tag was parsed
+  // alongside it and every parsed host tag is explicitly authorized; untagged generic cards fail closed.
+  if (sawGenericCardTag && !sawSpecificHostTag) return true;
+  return false;
 }
 
 interface SignalRFrame {
@@ -404,10 +551,11 @@ export async function exchangeM365SydneyRefreshToken(params: {
   const now = Date.now();
   const accessTokenExpiresAt =
     decodeJwtExpiryMs(parsed.access_token) ?? now + Number(parsed.expires_in ?? 28_800) * 1_000;
-  const refreshTokenExpiresAt =
-    typeof parsed.refresh_token_expires_in === "number"
+  const refreshTokenExpiresAt = parsed.refresh_token
+    ? typeof parsed.refresh_token_expires_in === "number"
       ? now + parsed.refresh_token_expires_in * 1_000
-      : undefined;
+      : now + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS
+    : undefined;
   return {
     accessToken: parsed.access_token,
     accessTokenExpiresAt,
@@ -528,6 +676,12 @@ export class DirectM365ChatEngine {
     readonly tenantId: string;
     readonly oidAnchorMailbox?: string;
   }) => Promise<DirectM365TokenResponse>;
+  private readonly acquireTokenViaCookiesFn:
+    | ((params: {
+        readonly tenantId?: string;
+        readonly oidAnchorMailbox?: string;
+      }) => Promise<DirectM365TokenResponse>)
+    | undefined;
   private readonly uploadImageFn: (params: {
     readonly image: CopilotTurnImage;
     readonly conversationId: string;
@@ -552,7 +706,14 @@ export class DirectM365ChatEngine {
     this.maxLaneCount = Math.max(1, options.maxLanes ?? 4);
     this.idleTimeoutMs = options.idleTimeoutMs ?? M365_TURN_IDLE_TIMEOUT_MS;
     this.log = options.log ?? ((line) => process.stderr.write(`${line}\n`));
-    this.undiciDispatcher = new UndiciAgent({ connect: { family: 4, timeout: 30_000 } });
+    this.undiciDispatcher = new UndiciAgent({
+      connect: {
+        family: 4,
+        timeout: 30_000,
+        keepAlive: true,
+        keepAliveInitialDelay: 15_000,
+      },
+    });
     this.createWebSocket =
       options.createWebSocket ??
       ((url, headers) =>
@@ -567,6 +728,7 @@ export class DirectM365ChatEngine {
           ...params,
           userAgent: this.resolveUserAgent(),
         }));
+    this.acquireTokenViaCookiesFn = options.acquireTokenViaCookiesFn;
     this.uploadImageFn =
       options.uploadImageFn ??
       ((params) =>
@@ -712,6 +874,27 @@ export class DirectM365ChatEngine {
     await this.undiciDispatcher.close().catch(() => {});
   }
 
+  /** Proactively refreshes M365 Sydney access + refresh tokens before expiry (zero Chromium). */
+  async ensureFreshTokens(): Promise<boolean> {
+    if (!this.state.chathubBasePath) return false;
+    const hasSource = Boolean(
+      this.state.refreshToken ||
+      this.acquireTokenViaCookiesFn ||
+      hasStorageStateCookies(this.storageStatePath),
+    );
+    if (!hasSource) return false;
+    const now = Date.now();
+    const accessExp = this.state.sydneyTokenExpiresAt ?? 0;
+    const rtExp = this.state.refreshTokenExpiresAt ?? 0;
+    const needsRefresh =
+      !this.state.refreshToken ||
+      accessExp <= now + PROACTIVE_ACCESS_REFRESH_LEAD_MS ||
+      (rtExp > 0 && rtExp <= now + PROACTIVE_REFRESH_TOKEN_LEAD_MS);
+    if (!needsRefresh) return false;
+    await this.ensureSydneyToken(true);
+    return true;
+  }
+
   async ensureSydneyToken(forceRefresh = false, signal?: AbortSignal): Promise<string> {
     const now = Date.now();
     if (
@@ -737,13 +920,14 @@ export class DirectM365ChatEngine {
             tenantId,
             ...(oidAnchorMailbox ? { oidAnchorMailbox } : {}),
           });
+          const rtExp = res.refreshToken
+            ? (res.refreshTokenExpiresAt ?? Date.now() + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS)
+            : undefined;
           this.persistState({
             sydneyToken: res.accessToken,
             sydneyTokenExpiresAt: res.accessTokenExpiresAt,
             ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
-            ...(res.refreshTokenExpiresAt
-              ? { refreshTokenExpiresAt: res.refreshTokenExpiresAt }
-              : {}),
+            ...(rtExp !== undefined ? { refreshTokenExpiresAt: rtExp } : {}),
           });
           const minsLeft = Math.round((res.accessTokenExpiresAt - Date.now()) / 60_000);
           this.log(
@@ -768,8 +952,51 @@ export class DirectM365ChatEngine {
         return await this.refreshInFlight;
       } catch (err) {
         if (!(err instanceof M365AuthExpiredError)) throw err;
-        // Fall through to one-time ephemeral bootstrap using long-lived cookies.
+        // Fall through to zero-Chromium silent HTTP PKCE (or ephemeral bootstrap if needed).
       }
+    }
+
+    // Pure-HTTP silent PKCE token acquisition when ChatHub routing metadata is already cached
+    // (zero Chromium, ~1.5s roundtrip).
+    const canTryCookiePkce = Boolean(
+      this.state.chathubBasePath &&
+      (this.acquireTokenViaCookiesFn || hasStorageStateCookies(this.storageStatePath)),
+    );
+    if (canTryCookiePkce) {
+      const tenantId = this.state.tenantId;
+      const oidAnchorMailbox = this.state.oidAnchorMailbox;
+      this.refreshInFlight = (async () => {
+        try {
+          const res = await (this.acquireTokenViaCookiesFn
+            ? this.acquireTokenViaCookiesFn({
+                ...(tenantId ? { tenantId } : {}),
+                ...(oidAnchorMailbox ? { oidAnchorMailbox } : {}),
+              })
+            : acquireM365SydneyTokenViaCookies({
+                storageStatePath: this.storageStatePath,
+                ...(tenantId ? { tenantId } : {}),
+                ...(oidAnchorMailbox ? { oidAnchorMailbox } : {}),
+                userAgent: this.resolveUserAgent(),
+              }));
+          const rtExp = res.refreshToken
+            ? (res.refreshTokenExpiresAt ?? Date.now() + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS)
+            : undefined;
+          this.persistState({
+            sydneyToken: res.accessToken,
+            sydneyTokenExpiresAt: res.accessTokenExpiresAt,
+            ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+            ...(rtExp !== undefined ? { refreshTokenExpiresAt: rtExp } : {}),
+          });
+          const minsLeft = Math.round((res.accessTokenExpiresAt - Date.now()) / 60_000);
+          this.log(
+            `[m365-copilot:direct] Re-acquired fresh Sydney OAuth2 token + refresh token via silent HTTP PKCE (valid ~${minsLeft}m, zero Chromium).`,
+          );
+          return res.accessToken;
+        } finally {
+          this.refreshInFlight = undefined;
+        }
+      })();
+      return await this.refreshInFlight;
     }
 
     await this.bootstrapSerialized(signal);
@@ -1176,6 +1403,42 @@ export class DirectM365ChatEngine {
 
         let accumulated = "";
         let thoughts = "";
+        const m365MutationTools = new Set<string>();
+        const blockMutation = Boolean(
+          turn.blockOfficeMutation || turn.readOnlyOfficeDocument || turn.allowEditing === false,
+        );
+        const allowM365Sandbox = Boolean(turn.allowM365Sandbox && turn.allowEditing !== false);
+        const allowLoopPageMutation = Boolean(
+          turn.allowLoopPageMutation && turn.allowEditing !== false,
+        );
+        const allowPowerPointMutation = Boolean(
+          turn.allowPowerPointMutation && turn.allowEditing !== false,
+        );
+        const allowWordMutation = Boolean(turn.allowWordMutation && turn.allowEditing !== false);
+        let blockedMutationDetected = false;
+        let sentMutationCancel = false;
+        const latchBlockedMutation = () => {
+          if (
+            !isDisallowedM365Mutation(m365MutationTools, {
+              blockMutation,
+              allowM365Sandbox,
+              allowLoopPageMutation,
+              allowPowerPointMutation,
+              allowWordMutation,
+            })
+          ) {
+            return;
+          }
+          blockedMutationDetected = true;
+          if (!sentMutationCancel) {
+            sentMutationCancel = true;
+            try {
+              ws.send(JSON.stringify({ type: 5, invocationId: "0" }) + SIGNALR_SEP);
+            } catch {
+              // Ignore best-effort cancel error.
+            }
+          }
+        };
         let lastActivityAt = Date.now();
         let settled = false;
         let pendingType2Result: { text: string; thought: string; convId?: string } | undefined;
@@ -1267,13 +1530,20 @@ export class DirectM365ChatEngine {
                 : ev.data instanceof ArrayBuffer
                   ? Buffer.from(ev.data).toString("utf8")
                   : String(ev.data ?? "");
+          const frames: SignalRFrame[] = [];
           for (const rawPart of raw.split(SIGNALR_SEP).filter(Boolean)) {
-            let frame: SignalRFrame;
             try {
-              frame = JSON.parse(rawPart) as SignalRFrame;
+              frames.push(JSON.parse(rawPart) as SignalRFrame);
             } catch {
               continue;
             }
+          }
+          if (frames.length === 0) return;
+
+          // Pass 0: scan the entire SignalR batch for handshake/close/error/disengaged frames
+          // BEFORE emitting any `onDelta` so a failed batch never leaks partial text.
+          let batchRejection: Error | undefined;
+          for (const frame of frames) {
             if (!handshakeDone && frame.type === undefined && !frame.error) {
               handshakeDone = true;
               resolveHandshake();
@@ -1281,11 +1551,113 @@ export class DirectM365ChatEngine {
             }
             if (!handshakeDone && frame.error) {
               handshakeDone = true;
+              const safeErr = sanitizeUpstreamErrorCode(frame.error);
               rejectHandshake(
-                new CopilotTransientError(`M365 SignalR handshake error: ${frame.error}`),
+                new CopilotTransientError(
+                  `M365 SignalR handshake error${safeErr ? `: ${safeErr}` : "."}`,
+                ),
               );
               continue;
             }
+            if (frame.type === 7) {
+              const safeErr = sanitizeUpstreamErrorCode(frame.error);
+              batchRejection =
+                batchRejection ??
+                new CopilotTransientError(
+                  `M365 ChatHub closed by server${safeErr ? `: ${safeErr}` : "."}`,
+                );
+              continue;
+            }
+            if (frame.type === 1 && frame.target === "update") {
+              for (const arg of frame.arguments ?? []) {
+                for (const msg of arg?.messages ?? []) {
+                  inspectM365MessageForOfficeMutation(msg, m365MutationTools);
+                  latchBlockedMutation();
+                  const mt = (msg.messageType ?? "").trim().toLowerCase();
+                  if (mt === "disengaged") {
+                    batchRejection =
+                      batchRejection ?? new CopilotRefusedError("M365 Copilot Chat disengaged.");
+                  } else if (mt === "autherror") {
+                    batchRejection =
+                      batchRejection ?? new M365AuthExpiredError("M365 Copilot Chat auth error.");
+                  }
+                }
+              }
+              continue;
+            }
+            if (frame.type === 2) {
+              const messages = Array.isArray(frame.item?.messages) ? frame.item!.messages : [];
+              for (const m of messages) {
+                inspectM365MessageForOfficeMutation(m, m365MutationTools);
+                if (
+                  m.author === "bot" &&
+                  typeof m.text === "string" &&
+                  detectM365SandboxTextArtifact(
+                    m.text,
+                    m365MutationTools.has("m365_cloud_code_sandbox"),
+                  )
+                ) {
+                  m365MutationTools.add("m365_sandbox_mnt_data");
+                }
+                latchBlockedMutation();
+                const mt = (m.messageType ?? "").trim().toLowerCase();
+                if (mt === "disengaged") {
+                  batchRejection =
+                    batchRejection ?? new CopilotRefusedError("M365 Copilot Chat disengaged.");
+                } else if (mt === "autherror") {
+                  batchRejection =
+                    batchRejection ?? new M365AuthExpiredError("M365 Copilot Chat auth error.");
+                }
+              }
+              const resultVal = frame.item?.result?.value ?? "";
+              const resultValLower = resultVal.trim().toLowerCase();
+              const resultMsg = frame.item?.result?.message ?? "";
+              const safeVal = sanitizeUpstreamErrorCode(resultVal) ?? "error";
+              const safeMsg = sanitizeUpstreamErrorCode(resultMsg);
+              if (resultValLower && resultValLower !== "success" && !blockedMutationDetected) {
+                batchRejection =
+                  batchRejection ??
+                  (/unauthorized|authentication/i.test(resultVal)
+                    ? new M365AuthExpiredError(
+                        `M365 Copilot Chat auth error (${safeVal}${safeMsg ? `: ${safeMsg}` : ""}).`,
+                      )
+                    : /throttled|ratelimit|quota|contentfiltered|disengaged|offense/i.test(
+                          resultVal,
+                        )
+                      ? new CopilotRefusedError(
+                          `M365 Copilot Chat returned ${safeVal}${safeMsg ? `: ${safeMsg}` : ""}.`,
+                        )
+                      : new CopilotTransientError(
+                          `M365 Copilot Chat returned ${safeVal}${safeMsg ? `: ${safeMsg}` : ""}.`,
+                        ));
+              }
+              continue;
+            }
+            if (frame.type === 3 && frame.error) {
+              if (blockedMutationDetected) {
+                continue;
+              }
+              const safeErr = sanitizeUpstreamErrorCode(frame.error);
+              batchRejection =
+                batchRejection ??
+                new CopilotTransientError(
+                  `M365 ChatHub stream error${safeErr ? `: ${safeErr}` : "."}`,
+                );
+            }
+          }
+
+          if (batchRejection) {
+            if (blockedMutationDetected) {
+              resolveTurn({ text: "", thought: "" });
+              return;
+            }
+            pendingType2Result = undefined;
+            rejectTurn(batchRejection);
+            return;
+          }
+
+          for (const frame of frames) {
+            if (frame.type === undefined) continue;
             if (frame.type === 6) {
               try {
                 ws.send(JSON.stringify({ type: 6 }) + SIGNALR_SEP);
@@ -1299,48 +1671,64 @@ export class DirectM365ChatEngine {
             }
 
             if (frame.type === 1 && frame.target === "update") {
-              const arg = frame.arguments?.[0];
-              if (!Array.isArray(arg?.messages)) continue;
-              for (const msg of arg.messages) {
-                if (msg.author !== "bot" || typeof msg.text !== "string") continue;
-                const msgType = msg.messageType ?? "";
-                if (
-                  msgType === "Reasoning" ||
-                  msgType === "InternalThinking" ||
-                  msg.contentType === "ChainOfThought" ||
-                  msg.addToChainOfThought === true
-                ) {
-                  const cleaned = msg.text.trim();
-                  if (cleaned && cleaned !== thoughts) {
-                    thoughts = cleaned;
-                    turn.onThought?.(cleaned);
+              if (blockedMutationDetected) continue;
+              for (const arg of frame.arguments ?? []) {
+                if (!Array.isArray(arg?.messages)) continue;
+                for (const msg of arg.messages) {
+                  if (msg.author !== "bot" || typeof msg.text !== "string") continue;
+                  const msgType = msg.messageType ?? "";
+                  if (
+                    msgType === "Reasoning" ||
+                    msgType === "InternalThinking" ||
+                    msg.contentType === "ChainOfThought" ||
+                    msg.addToChainOfThought === true
+                  ) {
+                    const cleaned = msg.text.trim();
+                    if (cleaned && cleaned !== thoughts) {
+                      thoughts = cleaned;
+                      turn.onThought?.(cleaned);
+                    }
+                    continue;
                   }
-                  continue;
-                }
-                if (msgType && IGNORED_MESSAGE_TYPES.has(msgType)) continue;
-                if (msg.contentType === "EarlyProgress") continue;
-                if (msgType && msgType !== "Chat") continue;
+                  if (msgType && IGNORED_MESSAGE_TYPES.has(msgType)) continue;
+                  if (msg.contentType === "EarlyProgress") continue;
+                  if (msgType && msgType !== "Chat") continue;
 
-                if (arg.cursor) {
-                  accumulated += msg.text;
-                  emittedDelta = true;
-                  turn.onDelta?.(msg.text);
-                } else if (
-                  msg.text.startsWith(accumulated) &&
-                  msg.text.length > accumulated.length
-                ) {
-                  const delta = msg.text.slice(accumulated.length);
-                  accumulated = msg.text;
-                  emittedDelta = true;
-                  turn.onDelta?.(delta);
-                } else if (msg.text.length > accumulated.length) {
-                  accumulated = msg.text;
+                  if (arg.cursor) {
+                    accumulated += msg.text;
+                    emittedDelta = true;
+                    turn.onDelta?.(msg.text);
+                  } else if (
+                    msg.text.startsWith(accumulated) &&
+                    msg.text.length > accumulated.length
+                  ) {
+                    const delta = msg.text.slice(accumulated.length);
+                    accumulated = msg.text;
+                    emittedDelta = true;
+                    turn.onDelta?.(delta);
+                  } else if (msg.text.length > accumulated.length) {
+                    accumulated = msg.text;
+                  }
                 }
               }
               continue;
             }
 
             if (frame.type === 2) {
+              if (blockedMutationDetected) {
+                pendingType2Result = {
+                  text: "",
+                  thought: "",
+                  ...(frame.item?.conversationId ? { convId: frame.item.conversationId } : {}),
+                };
+                if (!type3FallbackTimer) {
+                  type3FallbackTimer = setTimeout(() => {
+                    if (pendingType2Result) resolveTurn(pendingType2Result);
+                  }, 1_500);
+                  type3FallbackTimer.unref();
+                }
+                continue;
+              }
               const messages = Array.isArray(frame.item?.messages) ? frame.item!.messages : [];
               const botMsgs = messages.filter(
                 (m) =>
@@ -1351,9 +1739,11 @@ export class DirectM365ChatEngine {
                   m.text.trim().length > 0,
               );
               const resultVal = frame.item?.result?.value ?? "";
+              const resultValLower = resultVal.trim().toLowerCase();
               const resultMsg = frame.item?.result?.message ?? "";
+
               const finalCandidate =
-                botMsgs.at(-1)?.text ?? (resultVal === "Success" ? resultMsg : "");
+                botMsgs.at(-1)?.text ?? (resultValLower === "success" ? resultMsg : "");
 
               if (finalCandidate) {
                 if (
@@ -1390,22 +1780,10 @@ export class DirectM365ChatEngine {
                   }, 1_500);
                   type3FallbackTimer.unref();
                 }
-              } else if (/Unauthorized|Authentication/i.test(resultVal)) {
-                rejectTurn(
-                  new M365AuthExpiredError(
-                    `M365 Copilot Chat auth error (${resultVal}: ${resultMsg}).`,
-                  ),
-                );
-              } else if (/Throttled|RateLimit|Quota/i.test(resultVal)) {
-                rejectTurn(
-                  new CopilotRefusedError(
-                    `M365 Copilot Chat returned ${resultVal}${resultMsg ? `: ${resultMsg}` : ""}`,
-                  ),
-                );
               } else {
                 rejectTurn(
                   new CopilotTransientError(
-                    `M365 Copilot Chat returned ${resultVal || "empty"}${resultMsg ? `: ${resultMsg}` : ""}`,
+                    `M365 Copilot Chat returned ${sanitizeUpstreamErrorCode(resultVal) ?? "empty"}.`,
                   ),
                 );
               }
@@ -1413,8 +1791,8 @@ export class DirectM365ChatEngine {
             }
 
             if (frame.type === 3) {
-              if (frame.error) {
-                rejectTurn(new CopilotTransientError(`M365 ChatHub stream error: ${frame.error}`));
+              if (blockedMutationDetected) {
+                resolveTurn({ text: "", thought: "" });
               } else if (pendingType2Result) {
                 resolveTurn(pendingType2Result);
               } else if (!settled && accumulated.trim()) {
@@ -1435,10 +1813,10 @@ export class DirectM365ChatEngine {
             );
           }
           if (!settled) {
-            if (pendingType2Result) {
+            if (blockedMutationDetected) {
+              resolveTurn({ text: "", thought: "" });
+            } else if (pendingType2Result) {
               resolveTurn(pendingType2Result);
-            } else if (accumulated.trim()) {
-              resolveTurn({ text: accumulated, thought: thoughts });
             } else {
               rejectTurn(
                 new CopilotTransientError(
@@ -1450,6 +1828,8 @@ export class DirectM365ChatEngine {
         });
 
         const onAbort = () => {
+          rt.conversationId = undefined;
+          rt.epoch = this.epochCounter += 1;
           rejectTurn(new CopilotTurnCancelledError());
           try {
             ws.close();
@@ -1480,6 +1860,7 @@ export class DirectM365ChatEngine {
         }, 1_000);
         watchdog.unref();
 
+        let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
         try {
           await withTimeout(
             openPromise,
@@ -1496,6 +1877,22 @@ export class DirectM365ChatEngine {
             turn.signal,
           );
 
+          keepaliveTimer = setInterval(() => {
+            if (ws.readyState !== 1) return;
+            try {
+              ws.send(JSON.stringify({ type: 6 }) + SIGNALR_SEP);
+              if (ws instanceof UndiciWebSocket) {
+                undiciPing(ws);
+              } else {
+                const pingable = ws as unknown as { ping?: () => void };
+                if (typeof pingable.ping === "function") pingable.ping();
+              }
+            } catch {
+              // Ignore.
+            }
+          }, M365_WS_KEEPALIVE_MS);
+          keepaliveTimer.unref();
+
           const tone = mapM365ModelToTone(turn.model);
           const chatFrame = {
             arguments: [
@@ -1503,7 +1900,10 @@ export class DirectM365ChatEngine {
                 source: "officeweb",
                 clientCorrelationId: requestHex,
                 sessionId,
-                optionsSets: CLEAN_M365_OPTIONS_SETS,
+                optionsSets:
+                  blockMutation && !allowLoopPageMutation
+                    ? READ_ONLY_M365_OPTIONS_SETS
+                    : CLEAN_M365_OPTIONS_SETS,
                 streamingMode: "ConciseWithPadding",
                 options: {},
                 extraExtensionParameters: {},
@@ -1566,20 +1966,57 @@ export class DirectM365ChatEngine {
 
           const finalText = result.text.trim();
           if (!finalText) {
+            if (blockedMutationDetected && m365MutationTools.size > 0) {
+              const officeMutation: CopilotOfficeMutationInfo = {
+                detected: true,
+                tools: [...m365MutationTools],
+                reason: `m365:${[...m365MutationTools].join(",")}`,
+              };
+              this.log(
+                `[m365-copilot:direct] Turn cancelled mid-flight on blocked mutation (lane ${rt.lane}, ${Date.now() - t0}ms): model=${turn.model.id} officeMutation=${officeMutation.reason}`,
+              );
+              return {
+                text: "",
+                deckUrl: M365_COPILOT_CHAT_URL,
+                modelUsed: turn.model.id,
+                officeMutation,
+              };
+            }
             throw new CopilotTransientError("M365 direct ChatHub returned an empty response.");
           }
+          if (
+            detectM365SandboxTextArtifact(
+              finalText,
+              m365MutationTools.has("m365_cloud_code_sandbox"),
+            )
+          ) {
+            m365MutationTools.add("m365_sandbox_mnt_data");
+          }
+          const officeMutation: CopilotOfficeMutationInfo | undefined =
+            m365MutationTools.size > 0
+              ? {
+                  detected: true,
+                  tools: [...m365MutationTools],
+                  reason: `m365:${[...m365MutationTools].join(",")}`,
+                }
+              : undefined;
 
           this.log(
-            `[m365-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): model=${turn.model.id} tone=${tone} images=${uploadedImages.length} chars=${finalText.length}`,
+            `[m365-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): model=${turn.model.id} tone=${tone} images=${uploadedImages.length} chars=${finalText.length}${officeMutation ? ` officeMutation=${officeMutation.reason}` : ""}`,
           );
           return {
             text: finalText,
             ...(result.thought ? { thought: result.thought } : {}),
             deckUrl: M365_COPILOT_CHAT_URL,
             modelUsed: turn.model.id,
+            ...(officeMutation ? { officeMutation } : {}),
           };
         } finally {
           clearInterval(watchdog);
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = undefined;
+          }
           if (type3FallbackTimer) {
             clearTimeout(type3FallbackTimer);
             type3FallbackTimer = undefined;

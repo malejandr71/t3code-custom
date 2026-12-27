@@ -1,4 +1,4 @@
-// oxlint-disable effecttsgo/node-builtin-import -- Unit tests for DirectM365ChatEngine (SignalR WS, model tones, UploadFile annotations, OAuth2 rotation, conversation continuation).
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- Unit tests for DirectM365ChatEngine (SignalR WS, model tones, UploadFile annotations, OAuth2 rotation, conversation continuation).
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -12,11 +12,14 @@ import {
 } from "./browserEngine.ts";
 import type { DirectAugLoopSocketLike } from "./directAugLoopEngine.ts";
 import {
+  detectM365SandboxTextArtifact,
   DirectM365ChatEngine,
+  inspectM365MessageForOfficeMutation,
   mapM365ModelToTone,
   readDirectM365State,
   writeDirectM365State,
 } from "./directM365ChatEngine.ts";
+import { M365CopilotChatSession } from "./m365ChatEngine.ts";
 import { resolveCopilotWebModel } from "./modelCatalog.ts";
 
 const FAR_FUTURE_MS = 4_102_444_800_000;
@@ -410,6 +413,7 @@ NodeTest.describe("DirectM365ChatEngine", () => {
         },
       });
       try {
+        const epochBefore = engine.laneEpoch(0);
         await NodeAssert.rejects(
           engine.sendTurn({
             prompt: "hang",
@@ -418,6 +422,10 @@ NodeTest.describe("DirectM365ChatEngine", () => {
           }),
           CopilotTurnCancelledError,
         );
+        NodeAssert.ok(
+          engine.laneEpoch(0) > epochBefore,
+          "abort must bump laneEpoch so LaneManager never sends a delta into a wiped conversation",
+        );
       } finally {
         await engine.close();
       }
@@ -425,4 +433,616 @@ NodeTest.describe("DirectM365ChatEngine", () => {
       NodeFS.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  NodeTest.it(
+    "recovers missing/expired refreshToken via pure-HTTP cookie PKCE without launching Chromium bootstrap, and supports proactive ensureFreshTokens",
+    async () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "m365-pkce-test-"));
+      try {
+        writeDirectM365State(tmpDir, {
+          version: 1,
+          userId: "u1",
+          tenantId: "consumers",
+          chathubBasePath: "wss://substrate.office.com/m365Copilot/Chathub/u1@consumers",
+          sydneyToken: "expired-sydney",
+          sydneyTokenExpiresAt: PAST_MS,
+          updatedAt: FIXED_ISO,
+        });
+        let pkceCalls = 0;
+        let bootstrapCalls = 0;
+        const engine = new DirectM365ChatEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          acquireTokenViaCookiesFn: async () => {
+            pkceCalls += 1;
+            return {
+              accessToken: `sydney-pkce-${pkceCalls}`,
+              accessTokenExpiresAt: FAR_FUTURE_MS,
+              refreshToken: `m365-rt-${pkceCalls}`,
+              refreshTokenExpiresAt: FAR_FUTURE_MS,
+            };
+          },
+          bootstrapFn: async () => {
+            bootstrapCalls += 1;
+            throw new Error("Should not launch Chromium bootstrap when chathubBasePath is cached!");
+          },
+          createWebSocket: (url) => {
+            const sock = new MockSignalRSocket(url);
+            sock.onClientFrame = (frame, s) => {
+              if (frame.protocol === "json") s.pushServerFrame({});
+              else if (frame.target === "chat") {
+                s.pushServerFrame({
+                  type: 2,
+                  item: {
+                    conversationId: "c-pkce",
+                    messages: [{ author: "bot", messageType: "Chat", text: "M365_PKCE_OK" }],
+                    result: { value: "Success" },
+                  },
+                });
+                s.pushServerFrame({ type: 3 });
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          NodeAssert.equal(await engine.ensureFreshTokens(), true);
+          NodeAssert.equal(pkceCalls, 1);
+          NodeAssert.equal(bootstrapCalls, 0);
+          NodeAssert.equal(readDirectM365State(tmpDir)?.sydneyToken, "sydney-pkce-1");
+          NodeAssert.equal(readDirectM365State(tmpDir)?.refreshToken, "m365-rt-1");
+
+          const res = await engine.sendTurn({
+            prompt: "ping",
+            model: resolveCopilotWebModel("m365-gpt-6.2"),
+          });
+          NodeAssert.equal(res.text, "M365_PKCE_OK");
+          NodeAssert.equal(pkceCalls, 1);
+          NodeAssert.equal(bootstrapCalls, 0);
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "flags M365 cloud Code Interpreter sandbox (/mnt/data) and Office adaptive cards as officeMutation",
+    async () => {
+      const unitSet = new Set<string>();
+      inspectM365MessageForOfficeMutation(
+        { author: "bot", messageType: "Progress", contentType: "Code", text: "running python" },
+        unitSet,
+      );
+      inspectM365MessageForOfficeMutation(
+        {
+          author: "bot",
+          messageType: "RenderCardRequest",
+          adaptiveCards: [{ title: "Created PowerPoint deck" }],
+        },
+        unitSet,
+      );
+      NodeAssert.ok(unitSet.has("m365_cloud_code_sandbox"));
+      NodeAssert.ok(unitSet.has("m365_rendercardrequest"));
+
+      // Verify 3-slash sandbox:///, file:///mnt/data, bare /mnt/data markdown link/paths, and host-specific cards.
+      NodeAssert.equal(detectM365SandboxTextArtifact("sandbox:///mnt/data/404.html"), true);
+      NodeAssert.equal(
+        detectM365SandboxTextArtifact("I saved the result to /mnt/data/404.html"),
+        true,
+      );
+      NodeAssert.equal(
+        detectM365SandboxTextArtifact("Here you go: [/mnt/data/404.html](/mnt/data/404.html)"),
+        true,
+      );
+      NodeAssert.equal(detectM365SandboxTextArtifact("Output at /mnt/data/out.html", true), true);
+      NodeAssert.equal(
+        detectM365SandboxTextArtifact("Normal coding reply about src/app/page.tsx"),
+        false,
+      );
+      const loopSet = new Set<string>();
+      inspectM365MessageForOfficeMutation(
+        { author: "bot", messageType: "ActionRequest", text: "updateLoopPage" },
+        loopSet,
+      );
+      NodeAssert.ok(loopSet.has("m365_actionrequest"));
+      NodeAssert.ok(loopSet.has("m365_loop_page"));
+      const wordCardSet = new Set<string>();
+      inspectM365MessageForOfficeMutation(
+        {
+          author: "bot",
+          messageType: "RenderCardRequest",
+          adaptiveCards: [{ title: "Created Word document" }],
+        },
+        wordCardSet,
+      );
+      NodeAssert.ok(wordCardSet.has("m365_word_artifact"));
+
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "m365-mut-test-"));
+      try {
+        writeDirectM365State(tmpDir, {
+          version: 1,
+          userId: "u1",
+          tenantId: "consumers",
+          chathubBasePath: "wss://substrate.office.com/m365Copilot/Chathub/u1@consumers",
+          sydneyToken: "tok-valid",
+          sydneyTokenExpiresAt: FAR_FUTURE_MS,
+          updatedAt: FIXED_ISO,
+        });
+        const engine = new DirectM365ChatEngine({
+          profileDir: tmpDir,
+          log: () => {},
+          createWebSocket: (url) => {
+            const sock = new MockSignalRSocket(url);
+            sock.onClientFrame = (frame, s) => {
+              if (frame.protocol === "json") s.pushServerFrame({});
+              else if (frame.target === "chat") {
+                s.pushServerFrame({
+                  type: 1,
+                  target: "update",
+                  arguments: [
+                    {
+                      messages: [
+                        { author: "bot", messageType: "Progress", contentType: "Code", text: "py" },
+                      ],
+                    },
+                  ],
+                });
+                s.pushServerFrame({
+                  type: 2,
+                  item: {
+                    conversationId: "c-mut",
+                    messages: [
+                      {
+                        author: "bot",
+                        messageType: "Chat",
+                        text: "فحصت مساحة العمل ولم أجد ملفات. sandbox://mnt/data/404.html",
+                      },
+                    ],
+                    result: { value: "Success" },
+                  },
+                });
+                s.pushServerFrame({ type: 3 });
+              }
+            };
+            return sock;
+          },
+        });
+        try {
+          const res = await engine.sendTurn({
+            prompt: "صمم صفحة 404",
+            model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+          });
+          NodeAssert.equal(res.officeMutation?.detected, true);
+          NodeAssert.ok(res.officeMutation?.tools.includes("m365_cloud_code_sandbox"));
+          NodeAssert.ok(res.officeMutation?.tools.includes("m365_sandbox_mnt_data"));
+        } finally {
+          await engine.close();
+        }
+      } finally {
+        NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  NodeTest.it(
+    "M365 Playwright fallback captures Progress:Code and /mnt/data sandbox artifacts on officeMutation",
+    async () => {
+      let wsHandler: ((ws: unknown) => void) | undefined;
+      const frameListeners: Array<(ev: { payload: string }) => void> = [];
+      const mockPage = {
+        url: () => "https://copilot.cloud.microsoft/chat",
+        isClosed: () => false,
+        on: (event: string, fn: (ws: unknown) => void) => {
+          if (event === "websocket") wsHandler = fn;
+        },
+      };
+      const session = new M365CopilotChatSession({
+        getContext: async () => ({ pages: () => [mockPage] }) as never,
+        log: () => {},
+      });
+      const internals = session as unknown as {
+        attachChatHubTap: (page: unknown) => void;
+        ensurePage: () => Promise<unknown>;
+        startFreshChatIfNeeded: () => Promise<void>;
+        ensureModelSelected: () => Promise<void>;
+        fillAndSubmitPrompt: () => Promise<void>;
+      };
+      internals.ensurePage = async () => mockPage;
+      internals.startFreshChatIfNeeded = async () => {};
+      internals.ensureModelSelected = async () => {};
+      internals.attachChatHubTap(mockPage);
+      wsHandler?.({
+        url: () => "wss://substrate.office.com/m365Copilot/Chathub/mock",
+        on: (event: string, fn: (ev: { payload: string }) => void) => {
+          if (event === "framereceived") frameListeners.push(fn);
+        },
+      });
+      internals.fillAndSubmitPrompt = async () => {
+        setTimeout(() => {
+          const payload =
+            JSON.stringify({
+              type: 1,
+              target: "update",
+              arguments: [
+                {
+                  messages: [
+                    { author: "bot", messageType: "Progress", contentType: "Code", text: "py" },
+                  ],
+                },
+              ],
+            }) +
+            SEP +
+            JSON.stringify({
+              type: 2,
+              item: {
+                messages: [
+                  {
+                    author: "bot",
+                    messageType: "Chat",
+                    text: "I saved the result to /mnt/data/404.html",
+                  },
+                ],
+                result: { value: "Success" },
+              },
+            }) +
+            SEP;
+          for (const fn of frameListeners) fn({ payload });
+        }, 10);
+      };
+
+      const res = await session.sendTurn({
+        prompt: "Fix 404",
+        model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+        blockOfficeMutation: true,
+      });
+      NodeAssert.equal(res.officeMutation?.detected, true);
+      NodeAssert.ok(res.officeMutation?.tools.includes("m365_cloud_code_sandbox"));
+      NodeAssert.ok(res.officeMutation?.tools.includes("m365_sandbox_mnt_data"));
+
+      // Round 2 P1: Progress:Code in arguments[1] mentioning /mnt/data/404.html (even with neutral Chat text)
+      // MUST record m365_sandbox_mnt_data, AND timeout without terminal frame MUST fail closed!
+      internals.fillAndSubmitPrompt = async () => {
+        setTimeout(() => {
+          const payload =
+            JSON.stringify({
+              type: 1,
+              target: "update",
+              arguments: [
+                { messages: [] },
+                {
+                  messages: [
+                    {
+                      author: "bot",
+                      messageType: "Progress",
+                      contentType: "Code",
+                      text: "Writing /mnt/data/404.html",
+                    },
+                  ],
+                },
+              ],
+            }) +
+            SEP +
+            JSON.stringify({
+              type: 2,
+              item: {
+                messages: [{ author: "bot", messageType: "Chat", text: "Completed the task." }],
+                result: { value: "Success" },
+              },
+            }) +
+            SEP;
+          for (const fn of frameListeners) fn({ payload });
+        }, 10);
+      };
+      const resArg1 = await session.sendTurn({
+        prompt: "Fix 404",
+        model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+        blockOfficeMutation: true,
+      });
+      NodeAssert.equal(resArg1.officeMutation?.detected, true);
+      NodeAssert.ok(resArg1.officeMutation?.tools.includes("m365_sandbox_mnt_data"));
+
+      // Round 7 P0-2: DirectM365ChatEngine omits `rich_responses` when blockOfficeMutation is true
+      // AND sends a SignalR cancel frame `{ type: 5, invocationId: "0" }` mid-flight upon Progress:Code.
+      {
+        const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "m365-cancel-r7-"));
+        NodeFS.writeFileSync(
+          NodePath.join(dir, "direct-m365-session.json"),
+          JSON.stringify({
+            version: 1,
+            userId: "user-1",
+            tenantId: "tenant-1",
+            chathubBasePath: "https://substrate.office.com/m365Copilot/Chathub/user-1@tenant-1",
+            sydneyToken: "tok",
+            sydneyTokenExpiresAt: FAR_FUTURE_MS,
+            updatedAt: "2099-01-01T00:00:00.000Z",
+          }),
+        );
+        const sentFrames: string[] = [];
+        const engine = new DirectM365ChatEngine({
+          profileDir: dir,
+          log: () => {},
+          createWebSocket: () => {
+            const listeners = new Map<string, Array<(ev: unknown) => void>>();
+            const emit = (type: string, ev: unknown) => {
+              for (const fn of listeners.get(type) ?? []) fn(ev);
+            };
+            const sock = {
+              readyState: 1,
+              addEventListener: (type: string, fn: (ev: unknown) => void) => {
+                const arr = listeners.get(type) ?? [];
+                arr.push(fn);
+                listeners.set(type, arr);
+              },
+              send: (data: string) => {
+                sentFrames.push(data);
+                if (data.includes('"protocol":"json"')) {
+                  queueMicrotask(() => emit("message", { data: `{}${SEP}` }));
+                } else if (data.includes('"target":"chat"')) {
+                  queueMicrotask(() => {
+                    emit("message", {
+                      data:
+                        JSON.stringify({
+                          type: 1,
+                          target: "update",
+                          arguments: [
+                            {
+                              messages: [
+                                {
+                                  author: "bot",
+                                  messageType: "Progress",
+                                  contentType: "Code",
+                                  text: "python /mnt/data/out.html",
+                                },
+                              ],
+                            },
+                          ],
+                        }) + SEP,
+                    });
+                    emit("message", {
+                      data:
+                        JSON.stringify({
+                          type: 3,
+                          invocationId: "0",
+                          error: "Invocation canceled",
+                        }) + SEP,
+                    });
+                  });
+                }
+              },
+              close: () => {
+                sock.readyState = 3;
+              },
+            };
+            queueMicrotask(() => emit("open", {}));
+            return sock as never;
+          },
+        });
+        try {
+          const directRes = await engine.sendTurn({
+            prompt: "Fix 404",
+            model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+            blockOfficeMutation: true,
+          });
+          NodeAssert.equal(directRes.officeMutation?.detected, true);
+          NodeAssert.ok(directRes.officeMutation?.tools.includes("m365_cloud_code_sandbox"));
+          const chatSend = sentFrames.find((f) => f.includes('"target":"chat"')) ?? "";
+          NodeAssert.ok(
+            !chatSend.includes('"rich_responses"'),
+            `expected rich_responses omitted in read-only mode, got: ${chatSend}`,
+          );
+          NodeAssert.ok(
+            sentFrames.some((f) => f.includes('"type":5') && f.includes('"invocationId":"0"')),
+            `expected SignalR cancel frame type 5 on blocked Progress:Code, got: ${JSON.stringify(sentFrames)}`,
+          );
+
+          // Round 8 #4: Zero onDelta / onThought after blocked Progress:Code even if type:2 Chat follows.
+          const leakedDeltas: string[] = [];
+          const leakedThoughts: string[] = [];
+          const engine2 = new DirectM365ChatEngine({
+            profileDir: dir,
+            log: () => {},
+            createWebSocket: () => {
+              const listeners = new Map<string, Array<(ev: unknown) => void>>();
+              const emit = (type: string, ev: unknown) => {
+                for (const fn of listeners.get(type) ?? []) fn(ev);
+              };
+              const sock = {
+                readyState: 1,
+                addEventListener: (type: string, fn: (ev: unknown) => void) => {
+                  const arr = listeners.get(type) ?? [];
+                  arr.push(fn);
+                  listeners.set(type, arr);
+                },
+                send: (data: string) => {
+                  if (data.includes('"protocol":"json"')) {
+                    queueMicrotask(() => emit("message", { data: `{}${SEP}` }));
+                  } else if (data.includes('"target":"chat"')) {
+                    queueMicrotask(() => {
+                      emit("message", {
+                        data:
+                          JSON.stringify({
+                            type: 1,
+                            target: "update",
+                            arguments: [
+                              {
+                                messages: [
+                                  {
+                                    author: "bot",
+                                    messageType: "Progress",
+                                    contentType: "Code",
+                                    text: "py",
+                                  },
+                                  {
+                                    author: "bot",
+                                    messageType: "Reasoning",
+                                    text: "HIDDEN_THOUGHT",
+                                  },
+                                ],
+                              },
+                            ],
+                          }) +
+                          SEP +
+                          JSON.stringify({
+                            type: 2,
+                            item: {
+                              messages: [
+                                { author: "bot", messageType: "Chat", text: "AFTER_MUTATION" },
+                              ],
+                              result: { value: "Success" },
+                            },
+                          }) +
+                          SEP +
+                          JSON.stringify({ type: 3, invocationId: "0" }) +
+                          SEP,
+                      });
+                    });
+                  }
+                },
+                close: () => {
+                  sock.readyState = 3;
+                },
+              };
+              queueMicrotask(() => emit("open", {}));
+              return sock as never;
+            },
+          });
+          try {
+            const blockedRes = await engine2.sendTurn({
+              prompt: "Fix 404",
+              model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+              blockOfficeMutation: true,
+              onDelta: (d) => leakedDeltas.push(d),
+              onThought: (t) => leakedThoughts.push(t),
+            });
+            NodeAssert.equal(blockedRes.officeMutation?.detected, true);
+            NodeAssert.equal(blockedRes.text, "");
+            NodeAssert.deepEqual(leakedDeltas, []);
+            NodeAssert.deepEqual(leakedThoughts, []);
+
+            // Round 8 #13: Explicitly authorized allowM365Sandbox=true is NOT canceled and returns normal text.
+            const authRes = await engine2.sendTurn({
+              prompt: "Save to /mnt/data/out.png",
+              model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+              blockOfficeMutation: true,
+              allowM365Sandbox: true,
+              allowLoopPageMutation: false,
+            });
+            NodeAssert.equal(authRes.text, "AFTER_MUTATION");
+
+            // Round 9 #13: Echoed user message mentioning /mnt/data/ must NOT be flagged as sandbox mutation;
+            // Loop-only ActionRequest is allowed when allowLoopPageMutation=true, while createDocument is canceled!
+            const engine3 = new DirectM365ChatEngine({
+              profileDir: dir,
+              log: () => {},
+              createWebSocket: () => {
+                const listeners = new Map<string, Array<(ev: unknown) => void>>();
+                const emit = (type: string, ev: unknown) => {
+                  for (const fn of listeners.get(type) ?? []) fn(ev);
+                };
+                const sock = {
+                  readyState: 1,
+                  addEventListener: (type: string, fn: (ev: unknown) => void) => {
+                    const arr = listeners.get(type) ?? [];
+                    arr.push(fn);
+                    listeners.set(type, arr);
+                  },
+                  send: (data: string) => {
+                    if (data.includes('"protocol":"json"')) {
+                      queueMicrotask(() => emit("message", { data: `{}${SEP}` }));
+                    } else if (data.includes('"target":"chat"')) {
+                      queueMicrotask(() => {
+                        emit("message", {
+                          data:
+                            JSON.stringify({
+                              type: 2,
+                              item: {
+                                messages: [
+                                  {
+                                    author: "user",
+                                    messageType: "Chat",
+                                    text: "Do not write to /mnt/data/.",
+                                  },
+                                  {
+                                    author: "bot",
+                                    messageType: "ActionRequest",
+                                    text: "createLoopPage",
+                                  },
+                                  { author: "bot", messageType: "Chat", text: "LOOP_OK" },
+                                ],
+                                result: { value: "Success" },
+                              },
+                            }) +
+                            SEP +
+                            JSON.stringify({ type: 3, invocationId: "0" }) +
+                            SEP,
+                        });
+                      });
+                    }
+                  },
+                  close: () => {
+                    sock.readyState = 3;
+                  },
+                };
+                queueMicrotask(() => emit("open", {}));
+                return sock as never;
+              },
+            });
+            try {
+              const loopOk = await engine3.sendTurn({
+                prompt: "Create a Loop page",
+                model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+                blockOfficeMutation: true,
+                allowM365Sandbox: false,
+                allowLoopPageMutation: true,
+              });
+              NodeAssert.equal(loopOk.text, "LOOP_OK");
+              NodeAssert.ok(!loopOk.officeMutation?.tools.includes("m365_sandbox_mnt_data"));
+            } finally {
+              await engine3.close().catch(() => {});
+            }
+          } finally {
+            await engine2.close().catch(() => {});
+          }
+        } finally {
+          await engine.close().catch(() => {});
+          NodeFS.rmSync(dir, { recursive: true, force: true });
+        }
+      }
+
+      // Timeout after partial Chat update without type 2 completion MUST fail closed!
+      const origNow = Date.now;
+      let fakeNow = 2_000_000;
+      Date.now = () => fakeNow;
+      try {
+        internals.fillAndSubmitPrompt = async () => {
+          setTimeout(() => {
+            const payload =
+              JSON.stringify({
+                type: 1,
+                target: "update",
+                arguments: [
+                  { messages: [{ author: "bot", messageType: "Chat", text: "Partial only." }] },
+                ],
+              }) + SEP;
+            for (const fn of frameListeners) fn({ payload });
+            fakeNow += 300_000;
+          }, 10);
+        };
+        await NodeAssert.rejects(
+          () =>
+            session.sendTurn({
+              prompt: "Fix 404",
+              model: resolveCopilotWebModel("m365-gpt-6.2-sol"),
+              blockOfficeMutation: true,
+            }),
+          /terminal completion frame/i,
+        );
+      } finally {
+        Date.now = origNow;
+      }
+    },
+  );
 });

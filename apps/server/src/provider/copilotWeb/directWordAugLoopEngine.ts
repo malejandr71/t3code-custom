@@ -11,11 +11,14 @@ import {
   CopilotTransientError,
   CopilotTurnCancelledError,
   readCopilotSessionState,
+  sanitizeUpstreamErrorCode,
+  type CopilotOfficeMutationInfo,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
   type CopilotTurnImage,
 } from "./browserEngine.ts";
 import {
+  detectPowerPointOfficeMutation,
   exchangeMicrosoftRefreshToken,
   extForAugLoopImageMime,
   readDirectSessionState,
@@ -26,18 +29,27 @@ import {
   type DirectAugLoopTokenResponse,
   type DirectAugLoopUploadedImage,
 } from "./directAugLoopEngine.ts";
+import {
+  acquireAugLoopTokenViaCookies,
+  AUGLOOP_WAC_CLIENT_ID,
+  DEFAULT_MSA_REFRESH_TOKEN_TTL_MS,
+  hasStorageStateCookies,
+} from "./oauthCookieAuth.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
 
 const WORD_AUGLOOP_WS_URL = "wss://augloop.svc.cloud.microsoft/";
 const WORD_ORIGIN = "https://word-edit.officeapps.live.com";
 const WORD_HOME_URL = "https://word.cloud.microsoft/";
-const OFFICE_SPA_CLIENT_ID = "2821b473-fe24-4c86-ba16-62834d6e80c3";
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
 const TOKEN_REFRESH_LEAD_MS = 10 * 60_000;
+const PROACTIVE_ACCESS_REFRESH_LEAD_MS = 90 * 60_000;
+const PROACTIVE_REFRESH_TOKEN_LEAD_MS = 6 * 3_600_000;
 const DEFAULT_IDLE_CLOSE_MS = 15 * 60_000;
 const WS_KEEPALIVE_MS = 10_000;
+/** If an idle shared socket hasn't seen any server frame (`~` or JSON) for 35s despite 10s pings, recycle it before dispatching. */
+const IDLE_SOCKET_STALE_MS = 35_000;
 const TURN_TIMEOUT_MS = 150_000;
 const MAX_WORD_TURN_IMAGES = 4;
 
@@ -62,6 +74,8 @@ export interface DirectWordAugLoopEngineOptions {
   ) => DirectAugLoopSocketLike;
   /** Test seam: override AugLoop OAuth2 refresh-token exchange. */
   readonly refreshTokenFn?: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  /** Test seam: override pure-HTTP cookie PKCE token acquisition (zero Chromium). */
+  readonly acquireTokenViaCookiesFn?: () => Promise<DirectAugLoopTokenResponse>;
   /** Test seam: override direct AugLoop `/files` image upload. */
   readonly uploadImageFn?: (params: {
     readonly sliceUrl: string;
@@ -76,8 +90,84 @@ export interface DirectWordAugLoopEngineOptions {
   }) => Promise<DirectAugLoopUploadedImage>;
 }
 
+const WORD_EXPLICIT_READONLY_NAMES = new Set([
+  "get_active_document_html",
+  "get_document_html",
+  "get_document_text",
+  "get_document_content",
+  "get_document_metadata",
+  "get_document_properties",
+  "get_document_info",
+  "get_selection",
+  "get_selection_text",
+  "get_selection_html",
+  "get_active_selection",
+  "get_paragraphs",
+  "get_sections",
+  "get_outline",
+  "get_styles",
+  "get_comments",
+  "read_document_metadata",
+  "read_document_text",
+  "read_document_html",
+  "read_document_content",
+  "list_comments",
+  "list_headings",
+  "list_sections",
+  "list_bookmarks",
+  "getactivedocumenthtml",
+  "getdocumenthtml",
+  "getdocumenttext",
+  "getdocumentcontent",
+  "getdocumentmetadata",
+  "getselection",
+  "readdocumentmetadata",
+  "readdocumenttext",
+]);
+const WORD_READONLY_PASSIVE_SHAPE_RE =
+  /^(?:get|read|list|inspect|fetch|query|describe|count|has|is)(?:_(?:active_)?(?:document|doc|selection|paragraph|paragraphs|section|sections|heading|headings|table|tables|comment|comments|bookmark|bookmarks|style|styles|outline|metadata|properties|info|html|text|content|title|summary|context|status|state|range|cursor|headers?|footers?|body|count|length|version)|(?:Active)?(?:Document|Doc|Selection|Paragraphs?|Sections?|Headings?|Tables?|Comments?|Bookmarks?|Styles?|Outline|Metadata|Properties|Info|Html|HTML|Text|Content|Title|Summary|Context|Status|State|Range|Cursor|Headers?|Footers?|Body|Count|Length|Version))(?:$|_|(?=[A-Z]))/;
+const WORD_READONLY_DENY_SUBSTRING_RE =
+  /(?:edit|write|update|replace|delete|remove|insert|create|add|modify|mutate|apply|format|style|undo|redo|clear|set|run_?js|execute|exec|eval|patch|save|push|append|prepend|paste|rewrite|commit|move|reorder|sort|swap|copy|clone|duplicate|cut|drag|drop|shift|split|merge|wrap|unwrap|toggle|lock|unlock|protect|unprotect|convert|transform|render|export|import|upload|download|send|post|publish|share|invoke|call|begin|end|start|stop|rollback|revert|reset|accept|reject|track|highlight|annotate)/i;
+const WORD_MUTATING_FUNCTION_RE =
+  /^(?:begin_?edit_?session|end_?edit_?session|commit_?edit(?:_?session)?|run_?js(?:_?code)?|execute_?js(?:_?code)?|eval_?js|undo|redo|replace|delete|remove|insert|edit|update|write|add|create|format|apply|set|modify|mutate|patch|append|prepend|clear|style|comment|accept|reject|track|save|push|paste|rewrite|merge|split|move|reorder|swap|cut)(?:$|[_-]|[A-Z])/i;
+
+function stripWordFunctionNamespace(functionName: string | undefined): string {
+  const raw = functionName?.trim() ?? "";
+  if (!raw) return "";
+  const dotIdx = raw.lastIndexOf(".");
+  return dotIdx >= 0 ? raw.slice(dotIdx + 1).trim() : raw;
+}
+
+/**
+ * Strict explicit allowlist of passive, read-only Word AugLoop client-invoke functions (e.g.
+ * `get_active_document_html`, `read_document_metadata`). Unknown or verb-compound functions like
+ * `find_and_move` are NOT permitted so protected turns always fail closed.
+ */
+export function isWordReadOnlyFunction(functionName: string | undefined): boolean {
+  const base = stripWordFunctionNamespace(functionName);
+  if (!base) return false;
+  if (WORD_READONLY_DENY_SUBSTRING_RE.test(base)) return false;
+  if (WORD_EXPLICIT_READONLY_NAMES.has(base.toLowerCase())) return true;
+  return WORD_READONLY_PASSIVE_SHAPE_RE.test(base);
+}
+
+/**
+ * Identifies Microsoft Word AugLoop client-invoke functions that mutate (or begin mutating)
+ * the open Word document (snake_case, camelCase, namespaced, bare verbs, and compound verbs like
+ * `find_and_replace` / `find_and_move`), while permitting strict passive read-only probes.
+ */
+export function isWordDocumentMutationFunction(functionName: string | undefined): boolean {
+  const base = stripWordFunctionNamespace(functionName);
+  if (!base) return false;
+  if (isWordReadOnlyFunction(base)) return false;
+  return WORD_MUTATING_FUNCTION_RE.test(base) || WORD_READONLY_DENY_SUBSTRING_RE.test(base);
+}
+
 interface PendingWordRequest {
   readonly lane: WordLaneRuntime;
+  readonly blockOfficeMutation: boolean;
+  readonly officeMutationTools: string[];
+  officeMutationReason?: string;
   accumulated: string;
   workingMessageId?: string;
   thoughts: string;
@@ -101,6 +191,7 @@ interface PendingWordRequest {
     modelUsed?: string;
     effortUsed?: string;
     modelAdjusted?: unknown;
+    officeMutation?: CopilotOfficeMutationInfo;
   }) => void;
   reject: (err: Error) => void;
 }
@@ -108,6 +199,7 @@ interface PendingWordRequest {
 interface WordSharedTransport {
   ws: DirectAugLoopSocketLike | undefined;
   wsReady: boolean;
+  lastServerActivityAt: number;
   keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   provisionedToken: string | undefined;
   sliceUrl: string | undefined;
@@ -310,7 +402,9 @@ export function pickPreservedWordFinalText(
     return { text: trimmedWorking, tailDelta: "" };
   }
   const stripWs = (value: string) => value.replace(/\s+/g, "");
-  if (stripWs(trimmedWorking) === stripWs(trimmedCompleted)) {
+  const stripWorking = stripWs(trimmedWorking);
+  const stripCompleted = stripWs(trimmedCompleted);
+  if (stripWorking === stripCompleted) {
     return { text: trimmedWorking, tailDelta: "" };
   }
   if (completedText.startsWith(streamedWorking) && completedText.length > streamedWorking.length) {
@@ -319,10 +413,19 @@ export function pickPreservedWordFinalText(
       tailDelta: completedText.slice(streamedWorking.length),
     };
   }
-  if (
-    stripWs(trimmedCompleted).startsWith(stripWs(trimmedWorking)) &&
-    trimmedCompleted.length > trimmedWorking.length
-  ) {
+  if (stripCompleted.startsWith(stripWorking) && stripCompleted.length > stripWorking.length) {
+    // Preserve byte-exact indentation, repeated spaces, and dots from `trimmedWorking` and
+    // splice ONLY the missing trailing suffix from `trimmedCompleted`.
+    const { origIndices } = stripWsWithIndexMap(trimmedCompleted);
+    const tailOrigStart = origIndices[stripWorking.length];
+    if (tailOrigStart !== undefined) {
+      const tail = trimmedCompleted.slice(tailOrigStart);
+      const needsSep =
+        /\s$/.test(streamedWorking) ||
+        (tailOrigStart > 0 && /\s/.test(trimmedCompleted[tailOrigStart - 1]!));
+      const merged = `${trimmedWorking}${needsSep && !/^\s/.test(tail) ? " " : ""}${tail}`.trim();
+      return { text: merged, tailDelta: "" };
+    }
     return { text: trimmedCompleted, tailDelta: "" };
   }
   return trimmedWorking.length >= Math.floor(trimmedCompleted.length * 0.9)
@@ -349,11 +452,17 @@ function extractRefreshTokenFromStorageState(storageStatePath: string): string |
             secret?: string;
             expiresOn?: string | number;
           };
-          if (entry.credentialType !== "RefreshToken" || !entry.secret) continue;
+          if (
+            entry.credentialType !== "RefreshToken" ||
+            !entry.secret ||
+            entry.clientId !== AUGLOOP_WAC_CLIENT_ID
+          ) {
+            continue;
+          }
           candidates.push({
             secret: entry.secret,
             expiresOn: Number(entry.expiresOn ?? 0),
-            priority: entry.clientId === OFFICE_SPA_CLIENT_ID ? 2 : 1,
+            priority: 2,
           });
         } catch {
           // Skip malformed MSAL entries.
@@ -388,6 +497,8 @@ export class DirectWordAugLoopEngine {
     headers: Readonly<Record<string, string>>,
   ) => DirectAugLoopSocketLike;
   private readonly refreshTokenFn: (refreshToken: string) => Promise<DirectAugLoopTokenResponse>;
+  private readonly acquireTokenViaCookiesFn: () => Promise<DirectAugLoopTokenResponse>;
+  private readonly customCookieAcquire: boolean;
   private readonly uploadImageFn: NonNullable<DirectWordAugLoopEngineOptions["uploadImageFn"]>;
 
   private readonly undiciDispatcher: UndiciAgent;
@@ -396,10 +507,12 @@ export class DirectWordAugLoopEngine {
   private augToken: string | undefined;
   private augTokenExpiresAt = 0;
   private cachedRefreshToken: string | undefined;
+  private cachedRefreshTokenExpiresAt = 0;
   private augRefreshInFlight: Promise<string> | undefined;
   private readonly shared: WordSharedTransport = {
     ws: undefined,
     wsReady: false,
+    lastServerActivityAt: 0,
     keepaliveTimer: undefined,
     provisionedToken: undefined,
     sliceUrl: undefined,
@@ -439,6 +552,10 @@ export class DirectWordAugLoopEngine {
     this.refreshTokenFn =
       options.refreshTokenFn ??
       ((rt) => exchangeMicrosoftRefreshToken(rt, this.resolveUserAgent()));
+    this.customCookieAcquire = Boolean(options.acquireTokenViaCookiesFn);
+    this.acquireTokenViaCookiesFn =
+      options.acquireTokenViaCookiesFn ??
+      (() => acquireAugLoopTokenViaCookies(this.storageStatePath, this.resolveUserAgent()));
     this.uploadImageFn = options.uploadImageFn ?? uploadAugLoopImageDirect;
   }
 
@@ -451,7 +568,13 @@ export class DirectWordAugLoopEngine {
   }
 
   hasCredentials(): boolean {
-    return Boolean(this.getRefreshToken());
+    if (this.customCookieAcquire) return true;
+    if (this.getRefreshToken()) return true;
+    const persisted = readDirectSessionState(this.profileDir);
+    if (persisted?.augToken && (persisted.augTokenExpiresAt ?? 0) > Date.now() + 60_000) {
+      return true;
+    }
+    return hasStorageStateCookies(this.storageStatePath);
   }
 
   private resolveUserAgent(): string {
@@ -465,20 +588,30 @@ export class DirectWordAugLoopEngine {
     return extractRefreshTokenFromStorageState(this.storageStatePath);
   }
 
-  private persistRotatedRefreshToken(
-    refreshToken: string | undefined,
-    refreshTokenExpiresAt: number | undefined,
-  ): void {
-    if (!refreshToken) return;
-    this.cachedRefreshToken = refreshToken;
-    const existing = readDirectSessionState(this.profileDir);
-    if (!existing) return;
-    if (existing.refreshToken === refreshToken) return;
+  private persistTokens(tok: DirectAugLoopTokenResponse): void {
+    const now = Date.now();
+    this.augToken = tok.accessToken;
+    this.augTokenExpiresAt = tok.accessTokenExpiresAt;
+    const rtExpiry = tok.refreshToken
+      ? (tok.refreshTokenExpiresAt ?? now + DEFAULT_MSA_REFRESH_TOKEN_TTL_MS)
+      : undefined;
+    if (tok.refreshToken) {
+      this.cachedRefreshToken = tok.refreshToken;
+      this.cachedRefreshTokenExpiresAt = rtExpiry ?? 0;
+    }
+    const existing = readDirectSessionState(this.profileDir) ?? {
+      version: 1 as const,
+      lanes: {},
+      updatedAt: new Date(now).toISOString(),
+    };
     writeDirectSessionState(this.profileDir, {
       ...existing,
-      refreshToken,
-      ...(refreshTokenExpiresAt !== undefined ? { refreshTokenExpiresAt } : {}),
-      updatedAt: new Date().toISOString(),
+      augToken: tok.accessToken,
+      augTokenExpiresAt: tok.accessTokenExpiresAt,
+      augTokenClientId: AUGLOOP_WAC_CLIENT_ID,
+      ...(tok.refreshToken ? { refreshToken: tok.refreshToken } : {}),
+      ...(rtExpiry !== undefined ? { refreshTokenExpiresAt: rtExpiry } : {}),
+      updatedAt: new Date(now).toISOString(),
     });
   }
 
@@ -531,6 +664,7 @@ export class DirectWordAugLoopEngine {
     const ws = sh.ws;
     sh.ws = undefined;
     sh.wsReady = false;
+    sh.lastServerActivityAt = 0;
     sh.provisionedToken = undefined;
     sh.sliceUrl = undefined;
     sh.sessionKey = undefined;
@@ -606,6 +740,30 @@ export class DirectWordAugLoopEngine {
     await this.undiciDispatcher.close().catch(() => {});
   }
 
+  /**
+   * Proactively rotates the shared AugLoop access + refresh token before expiry (used by the
+   * bridge's background token keeper so neither Word nor PowerPoint ever hits an expired token).
+   */
+  async ensureFreshTokens(): Promise<boolean> {
+    if (!this.hasCredentials()) return false;
+    const now = Date.now();
+    const persisted = readDirectSessionState(this.profileDir);
+    const accessExp = Math.max(this.augTokenExpiresAt, persisted?.augTokenExpiresAt ?? 0);
+    const rtExp = Math.max(this.cachedRefreshTokenExpiresAt, persisted?.refreshTokenExpiresAt ?? 0);
+    const hasRt = Boolean(this.getRefreshToken());
+    const legacyClientToken =
+      hasStorageStateCookies(this.storageStatePath) &&
+      persisted?.augTokenClientId !== AUGLOOP_WAC_CLIENT_ID;
+    const needsRefresh =
+      legacyClientToken ||
+      !hasRt ||
+      accessExp <= now + PROACTIVE_ACCESS_REFRESH_LEAD_MS ||
+      (rtExp > 0 && rtExp <= now + PROACTIVE_REFRESH_TOKEN_LEAD_MS);
+    if (!needsRefresh) return false;
+    await this.ensureAugToken(true);
+    return true;
+  }
+
   private async ensureAugToken(forceRefresh = false): Promise<string> {
     const now = Date.now();
     if (!forceRefresh && this.augToken && this.augTokenExpiresAt > now + TOKEN_REFRESH_LEAD_MS) {
@@ -622,16 +780,46 @@ export class DirectWordAugLoopEngine {
     if (!this.augRefreshInFlight) {
       const refreshPromise = (async () => {
         const refreshToken = this.getRefreshToken();
-        if (!refreshToken) {
-          throw new CopilotAuthRequiredError(
-            "No Microsoft Copilot Web session found for Word Copilot. Run `codex-copilot-web --signin` first.",
-          );
+        if (refreshToken) {
+          try {
+            const tok = await this.refreshTokenFn(refreshToken);
+            this.persistTokens(tok);
+            const minsLeft = Math.round((tok.accessTokenExpiresAt - Date.now()) / 60_000);
+            this.log(
+              `[word-copilot:direct] Refreshed AugLoop OAuth2 access token directly (valid ~${minsLeft}m, zero Chromium).`,
+            );
+            return tok.accessToken;
+          } catch (err) {
+            if (!(err instanceof SeedExpiredError)) throw err;
+            this.cachedRefreshToken = undefined;
+            this.cachedRefreshTokenExpiresAt = 0;
+            this.log(
+              `[word-copilot:direct] Cached refresh token expired (${err.message}); re-acquiring via silent HTTP cookie PKCE...`,
+            );
+          }
         }
-        const tok = await this.refreshTokenFn(refreshToken);
-        this.augToken = tok.accessToken;
-        this.augTokenExpiresAt = tok.accessTokenExpiresAt;
-        this.persistRotatedRefreshToken(tok.refreshToken, tok.refreshTokenExpiresAt);
-        return tok.accessToken;
+        // Self-heal directly from saved Microsoft session cookies (pure HTTP PKCE, ~1.5s, zero Chromium).
+        if (this.customCookieAcquire || hasStorageStateCookies(this.storageStatePath)) {
+          try {
+            const tok = await this.acquireTokenViaCookiesFn();
+            this.persistTokens(tok);
+            const minsLeft = Math.round((tok.accessTokenExpiresAt - Date.now()) / 60_000);
+            this.log(
+              `[word-copilot:direct] Re-acquired fresh AugLoop OAuth2 token + refresh token via silent HTTP PKCE (valid ~${minsLeft}m, zero Chromium).`,
+            );
+            return tok.accessToken;
+          } catch (cookieErr) {
+            if (cookieErr instanceof CopilotAuthRequiredError) {
+              throw new CopilotAuthRequiredError(
+                "No Microsoft Copilot Web session found for Word Copilot. Run `codex-copilot-web --signin` first.",
+              );
+            }
+            throw cookieErr;
+          }
+        }
+        throw new CopilotAuthRequiredError(
+          "No Microsoft Copilot Web session found for Word Copilot. Run `codex-copilot-web --signin` first.",
+        );
       })();
       this.augRefreshInFlight = refreshPromise;
       const clear = () => {
@@ -665,20 +853,33 @@ export class DirectWordAugLoopEngine {
     if (signal?.aborted) throw new CopilotTurnCancelledError();
     const sh = this.shared;
     if (sh.ws && sh.ws.readyState === 1 && sh.wsReady) {
-      if (sh.provisionedToken !== augToken) {
-        this.sendFrame({
-          authToken: augToken,
-          version: 1,
-          H_: {
-            T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
-            B_: ["AugLoop_Session_Protocol_Message"],
-          },
-          cv: this.nextCv(),
-          messageId: this.nextMsgId(),
-        });
-        sh.provisionedToken = augToken;
+      // If the shared socket has been idle and stopped receiving server heartbeats (`~` every ~10s),
+      // proactively recycle it before sending a new turn to avoid zombie TCP code=1006 drops.
+      if (
+        sh.pendingRequests.size === 0 &&
+        sh.lastServerActivityAt > 0 &&
+        Date.now() - sh.lastServerActivityAt > IDLE_SOCKET_STALE_MS
+      ) {
+        this.log(
+          `[word-copilot:direct] Recycling stale idle Word AugLoop WS (no server frame for ${Math.round((Date.now() - sh.lastServerActivityAt) / 1_000)}s).`,
+        );
+        this.closeSharedSocket();
+      } else {
+        if (sh.provisionedToken !== augToken) {
+          this.sendFrame({
+            authToken: augToken,
+            version: 1,
+            H_: {
+              T_: "AugLoop_Session_Protocol_TokenProvisionMessage",
+              B_: ["AugLoop_Session_Protocol_Message"],
+            },
+            cv: this.nextCv(),
+            messageId: this.nextMsgId(),
+          });
+          sh.provisionedToken = augToken;
+        }
+        return;
       }
-      return;
     }
 
     if (!sh.connectInFlight) {
@@ -808,6 +1009,7 @@ export class DirectWordAugLoopEngine {
 
     ws.addEventListener("message", (ev) => {
       if (sh.ws !== ws) return;
+      sh.lastServerActivityAt = Date.now();
       const raw =
         typeof ev.data === "string"
           ? ev.data
@@ -832,6 +1034,10 @@ export class DirectWordAugLoopEngine {
             body?: {
               requestId?: string;
               conversationId?: string;
+              functionName?: string;
+              name?: string;
+              namespace?: string;
+              invokeMetadata?: { conversationId?: string; requestId?: string };
               workflowExecutionCorrelation?: unknown;
               success?: boolean;
               error?: { message?: string } | string;
@@ -839,6 +1045,18 @@ export class DirectWordAugLoopEngine {
                 agentModelTypeUsed?: string;
                 resolvedModelConfig?: { effort?: string; reasoningEffort?: string };
                 reasoningEffort?: string;
+                toolsTelemetry?: ReadonlyArray<{
+                  toolName?: string;
+                  success?: boolean;
+                  returnedRevisedDoc?: boolean;
+                  modifiesDocument?: boolean;
+                  crcNoChange?: boolean;
+                }>;
+                falseSuccessTelemetry?: {
+                  falseSuccess?: boolean;
+                  containerDocumentMutated?: boolean;
+                  containerPushEmitted?: boolean;
+                };
               };
               modelDecision?: { resolvedModel?: string; resolvedEffort?: string };
               content?: {
@@ -854,6 +1072,18 @@ export class DirectWordAugLoopEngine {
                   agentModelTypeUsed?: string;
                   resolvedModelConfig?: { effort?: string; reasoningEffort?: string };
                   reasoningEffort?: string;
+                  toolsTelemetry?: ReadonlyArray<{
+                    toolName?: string;
+                    success?: boolean;
+                    returnedRevisedDoc?: boolean;
+                    modifiesDocument?: boolean;
+                    crcNoChange?: boolean;
+                  }>;
+                  falseSuccessTelemetry?: {
+                    falseSuccess?: boolean;
+                    containerDocumentMutated?: boolean;
+                    containerPushEmitted?: boolean;
+                  };
                 };
               };
             };
@@ -895,68 +1125,178 @@ export class DirectWordAugLoopEngine {
         return;
       }
       if (typeName === "AugLoop_Session_Protocol_ErrorResponse") {
-        const errText = `Word AugLoop protocol error (code=${msg.code ?? "?"}): ${msg.error ?? "unknown"}`;
-        const err = new CopilotTransientError(errText);
+        const safeCode = typeof msg.code === "number" ? String(msg.code) : "?";
+        const safeErr = sanitizeUpstreamErrorCode(
+          typeof msg.error === "string" ? msg.error : undefined,
+        );
+        const errText = `Word AugLoop protocol error (code=${safeCode})${safeErr ? `: ${safeErr}` : ""}.`;
+        const err =
+          msg.code === 401 || msg.code === 403 || msg.code === 2101
+            ? new SeedExpiredError(errText)
+            : new CopilotTransientError(errText);
         if (!initSettled) rejectInit(err);
         if (!tokenSettled) rejectToken(err);
         return;
       }
 
       if (msg.annotationType === OFFICE_AGENT_INVOKE_ANNOTATION) {
-        const body = msg.ops?.[0]?.items?.[0]?.body;
-        if (body?.workflowExecutionCorrelation) {
-          try {
-            this.sendFrame({
-              workflowExecutionCorrelation: body.workflowExecutionCorrelation,
-              finalResponse: true,
-              content: {
-                items: [
-                  {
-                    contentType: "text/plain",
-                    content: "<html><head></head><body><p></p></body></html>",
-                  },
-                ],
-                H_: { T_: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionResultResponse", B_: [] },
-              },
-              H_: {
-                T_: "AugLoop_Session_Protocol_ExecutionCorrelatedClientResponse",
-                B_: ["AugLoop_Session_Protocol_Message"],
-              },
-              messageId: `cst-${++sh.seq}-0`,
-              cv: this.nextCv(),
-            });
-          } catch {
-            // Ignore.
+        const invokeBodies = (msg.ops ?? []).flatMap((op) =>
+          (op?.items ?? [])
+            .map((item) => item?.body)
+            .filter((b): b is NonNullable<typeof b> => Boolean(b)),
+        );
+        for (const body of invokeBodies) {
+          const fnName = (body.functionName ?? body.name ?? "").trim();
+          const candidateReqIds = [
+            ...new Set(
+              [body.invokeMetadata?.requestId, body.requestId].filter(
+                (id): id is string => typeof id === "string" && id.trim().length > 0,
+              ),
+            ),
+          ];
+          const candidateConvIds = [
+            ...new Set(
+              [body.invokeMetadata?.conversationId, body.conversationId].filter(
+                (id): id is string => typeof id === "string" && id.trim().length > 0,
+              ),
+            ),
+          ];
+          const matchedSet = new Set<PendingWordRequest>();
+          for (const rid of candidateReqIds) {
+            const p = sh.pendingRequests.get(rid);
+            if (p) matchedSet.add(p);
+          }
+          // Always correlate conversation IDs too so cross-lane mismatches (e.g. protected
+          // conversationId A paired with editable requestId B) are detected and fail closed.
+          for (const cid of candidateConvIds) {
+            for (const p of sh.pendingRequests.values()) {
+              if (p.conversationId === cid || p.lane.conversationId === cid) matchedSet.add(p);
+            }
+          }
+          if (
+            matchedSet.size === 0 &&
+            candidateReqIds.length === 0 &&
+            candidateConvIds.length === 0 &&
+            sh.pendingRequests.size === 1
+          ) {
+            matchedSet.add([...sh.pendingRequests.values()][0]!);
+          }
+          const conflictingIds =
+            candidateReqIds.length > 1 || candidateConvIds.length > 1 || matchedSet.size > 1;
+          const matchedList = [...matchedSet];
+
+          const isReadOnly = isWordReadOnlyFunction(fnName);
+          const isKnownMutation = isWordDocumentMutationFunction(fnName);
+          const isNonReadOnly = isKnownMutation || !isReadOnly;
+          const anyMatchedProtected = matchedList.some((p) => p.blockOfficeMutation);
+          const allActiveAllowMutation =
+            sh.pendingRequests.size > 0 &&
+            [...sh.pendingRequests.values()].every((p) => !p.blockOfficeMutation);
+          // Conservative fail-closed correlation: block whenever ANY candidate matched turn is
+          // protected, OR request/conversation IDs conflict and we cannot prove all lanes allow
+          // editing, OR the invoke is uncorrelated while any protected turn may be active.
+          const shouldBlock =
+            isNonReadOnly &&
+            (anyMatchedProtected ||
+              (conflictingIds && !allActiveAllowMutation) ||
+              (matchedList.length === 0 && !allActiveAllowMutation));
+
+          if (isKnownMutation || shouldBlock) {
+            const label = fnName || "unknown_word_invoke";
+            const targets: PendingWordRequest[] =
+              matchedList.length > 0 && !conflictingIds
+                ? matchedList
+                : [
+                    ...new Set([
+                      ...matchedList,
+                      ...[...sh.pendingRequests.values()].filter(
+                        (p) =>
+                          p.blockOfficeMutation ||
+                          (candidateReqIds.length === 0 && isKnownMutation),
+                      ),
+                    ]),
+                  ];
+            for (const target of targets) {
+              if (!target.officeMutationTools.includes(label)) {
+                target.officeMutationTools.push(label);
+              }
+              target.officeMutationReason = `word_invoke:${target.officeMutationTools.join(",")}`;
+            }
+            this.log(
+              `[word-copilot:direct] Intercepted Word document invoke (${label}) (matched=${matchedList.length}, conflictingIds=${conflictingIds}, targets=${targets.length}, shouldBlock=${shouldBlock})`,
+            );
+          }
+
+          if (body.workflowExecutionCorrelation) {
+            const responseContent = shouldBlock
+              ? JSON.stringify({
+                  error:
+                    "DOCUMENT_READ_ONLY: Word document editing is disabled for this software codebase task. Do NOT modify the Word document; follow the prompt's structured ```action JSON format or answer directly in Markdown.",
+                })
+              : "<html><head></head><body><p></p></body></html>";
+            try {
+              this.sendFrame({
+                workflowExecutionCorrelation: body.workflowExecutionCorrelation,
+                finalResponse: true,
+                content: {
+                  items: [
+                    {
+                      contentType: "text/plain",
+                      content: responseContent,
+                    },
+                  ],
+                  H_: { T_: "AugLoop_OfficeAgent_OfficeAgentInvokeFunctionResultResponse", B_: [] },
+                },
+                H_: {
+                  T_: "AugLoop_Session_Protocol_ExecutionCorrelatedClientResponse",
+                  B_: ["AugLoop_Session_Protocol_Message"],
+                },
+                messageId: `cst-${++sh.seq}-0`,
+                cv: this.nextCv(),
+              });
+            } catch {
+              // Ignore.
+            }
           }
         }
         return;
       }
 
       if (msg.annotationType === OFFICE_AGENT_MODEL_ADJUSTED_ANNOTATION) {
-        const body = msg.ops?.[0]?.items?.[0]?.body;
-        if (body?.requestId) {
-          const pending = sh.pendingRequests.get(body.requestId);
-          if (pending) {
-            pending.modelAdjusted = body;
-            this.log(
-              `[word-copilot:direct] Server adjusted model selection: ${JSON.stringify(body)}`,
-            );
+        for (const op of msg.ops ?? []) {
+          for (const item of op?.items ?? []) {
+            const body = item?.body;
+            if (body?.requestId) {
+              const pending = sh.pendingRequests.get(body.requestId);
+              if (pending) {
+                pending.modelAdjusted = body;
+                this.log(
+                  `[word-copilot:direct] Server adjusted model selection: ${JSON.stringify(body)}`,
+                );
+              }
+            }
           }
         }
         return;
       }
 
       if (msg.annotationType === OFFICE_AGENT_SIGNAL_RESULT_ANNOTATION) {
-        const body = msg.ops?.[0]?.items?.[0]?.body;
-        if (body?.requestId && body.success === false) {
-          const pending = sh.pendingRequests.get(body.requestId);
-          if (pending) {
-            sh.pendingRequests.delete(body.requestId);
-            const errMsg =
-              typeof body.error === "string"
-                ? body.error
-                : (body.error?.message ?? "Word Copilot rejected the request signal.");
-            pending.reject(new CopilotTransientError(errMsg));
+        for (const op of msg.ops ?? []) {
+          for (const item of op?.items ?? []) {
+            const body = item?.body;
+            if (body?.requestId && body.success === false) {
+              const pending = sh.pendingRequests.get(body.requestId);
+              if (pending) {
+                sh.pendingRequests.delete(body.requestId);
+                const rawErr = typeof body.error === "string" ? body.error : body.error?.message;
+                const safeErr = sanitizeUpstreamErrorCode(rawErr);
+                pending.reject(
+                  new CopilotTransientError(
+                    `Word Copilot rejected the request signal${safeErr ? ` (${safeErr})` : ""}.`,
+                  ),
+                );
+              }
+            }
           }
         }
         return;
@@ -964,102 +1304,241 @@ export class DirectWordAugLoopEngine {
 
       if (msg.annotationType !== OFFICE_AGENT_ANNOTATION) return;
 
-      const body = msg.ops?.[0]?.items?.[0]?.body;
-      if (!body?.requestId) return;
-      const pending = sh.pendingRequests.get(body.requestId);
-      if (!pending) return;
+      const agentBodies = (msg.ops ?? []).flatMap((op) =>
+        (op?.items ?? [])
+          .map((item) => item?.body)
+          .filter((b): b is NonNullable<typeof b> => Boolean(b)),
+      );
+      if (agentBodies.length === 0) return;
 
-      if (typeof body.conversationId === "string" && body.conversationId) {
-        pending.conversationId = body.conversationId;
-        pending.lane.conversationId = body.conversationId;
-      }
-      const content = body.content ?? {};
-      const usedModel =
-        body.agentTelemetry?.agentModelTypeUsed ??
-        content.agentTelemetry?.agentModelTypeUsed ??
-        body.modelDecision?.resolvedModel;
-      if (usedModel) pending.modelUsed = usedModel;
-      const reportedEffort =
-        body.agentTelemetry?.resolvedModelConfig?.effort ??
-        body.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
-        body.agentTelemetry?.reasoningEffort ??
-        content.agentTelemetry?.resolvedModelConfig?.effort ??
-        content.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
-        content.agentTelemetry?.reasoningEffort ??
-        body.modelDecision?.resolvedEffort;
-      if (typeof reportedEffort === "string" && reportedEffort) {
-        pending.effortUsed = reportedEffort;
-      }
+      const isWordFailureStatus = (val: string): boolean =>
+        val === "failed" ||
+        val === "error" ||
+        val === "disengaged" ||
+        val === "canceled" ||
+        val === "cancelled" ||
+        val === "aborted" ||
+        val.startsWith("error");
 
-      pending.frameCount += 1;
-      if (pending.firstFrameAt === undefined) {
-        pending.firstFrameAt = Date.now();
-        pending.onProgress?.();
-      }
+      // Pass 0: apply telemetry and detect any error/failed/disengaged/canceled item across batched
+      // items before emitting text deltas or completions. Never echo arbitrary upstream prose
+      // (`content.text`, `resultDescription`, `failureReason`) into thrown Error messages.
+      const completedReqIds = new Map<string, string>();
+      const failedReqs = new Map<string, Error>();
 
-      const msgType = content.messageType ?? "";
-      const status = content.status ?? "";
+      for (const body of agentBodies) {
+        if (!body.requestId) continue;
+        const pending = sh.pendingRequests.get(body.requestId);
+        if (!pending) continue;
 
-      if (msgType === "Progress") {
-        if (typeof content.text === "string" && content.text.trim()) {
-          const nextProgress = content.text.trim();
-          const changed = nextProgress !== pending.lastProgressText;
-          pending.lastProgressText = nextProgress;
-          pending.thoughtChunks += 1;
-          if (changed) pending.progressChanges += 1;
-          pending.thoughts = nextProgress;
-          pending.onThought?.(pending.thoughts, changed);
+        if (typeof body.conversationId === "string" && body.conversationId) {
+          pending.conversationId = body.conversationId;
+          pending.lane.conversationId = body.conversationId;
         }
-        return;
-      }
-
-      if (
-        msgType === "Chat" &&
-        status !== "completed" &&
-        typeof content.text === "string" &&
-        content.text.length > 0
-      ) {
-        const nextText = content.text;
-        const msgId = typeof content.messageId === "string" ? content.messageId : undefined;
-        if (msgId && pending.workingMessageId && msgId !== pending.workingMessageId) {
-          pending.accumulated = "";
+        const content = body.content ?? {};
+        const usedModel =
+          body.agentTelemetry?.agentModelTypeUsed ??
+          content.agentTelemetry?.agentModelTypeUsed ??
+          body.modelDecision?.resolvedModel;
+        if (usedModel) pending.modelUsed = usedModel;
+        const reportedEffort =
+          body.agentTelemetry?.resolvedModelConfig?.effort ??
+          body.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
+          body.agentTelemetry?.reasoningEffort ??
+          content.agentTelemetry?.resolvedModelConfig?.effort ??
+          content.agentTelemetry?.resolvedModelConfig?.reasoningEffort ??
+          content.agentTelemetry?.reasoningEffort ??
+          body.modelDecision?.resolvedEffort;
+        if (typeof reportedEffort === "string" && reportedEffort) {
+          pending.effortUsed = reportedEffort;
         }
-        if (msgId) pending.workingMessageId = msgId;
+        const telemetryMutation = detectPowerPointOfficeMutation(
+          body.agentTelemetry,
+          content.agentTelemetry,
+        );
+        if (telemetryMutation) {
+          for (const t of telemetryMutation.tools) {
+            if (!pending.officeMutationTools.includes(t)) pending.officeMutationTools.push(t);
+          }
+          pending.officeMutationReason = pending.officeMutationReason
+            ? `${pending.officeMutationReason};${telemetryMutation.reason}`
+            : telemetryMutation.reason;
+        }
+
+        pending.frameCount += 1;
+        if (pending.firstFrameAt === undefined) {
+          pending.firstFrameAt = Date.now();
+          pending.onProgress?.();
+        }
+
+        const msgType = content.messageType ?? "";
+        const status = content.status ?? "";
+        const respStatus = content.responseStatus ?? "";
+        const msgTypeLower = msgType.trim().toLowerCase();
+        const statusLower = status.trim().toLowerCase();
+        const respStatusLower = respStatus.trim().toLowerCase();
+        const bodyErrStr =
+          typeof body.error === "string"
+            ? body.error
+            : typeof body.error?.message === "string"
+              ? body.error.message
+              : "";
+
         if (
-          pending.accumulated.length > 0 &&
-          nextText.startsWith(pending.accumulated) &&
-          nextText.length > pending.accumulated.length
+          msgTypeLower === "error" ||
+          msgTypeLower === "disengaged" ||
+          isWordFailureStatus(statusLower) ||
+          isWordFailureStatus(respStatusLower) ||
+          Boolean(content.failureReason) ||
+          Boolean(bodyErrStr) ||
+          body.success === false
         ) {
-          const delta = nextText.slice(pending.accumulated.length);
-          pending.accumulated = nextText;
-          pending.onDelta?.(delta);
-        } else if (nextText !== pending.accumulated) {
-          // Guard against cumulative snapshot rewrites (e.g., Word collapsing whitespace mid-stream):
-          // if `nextText` shares the same non-whitespace opening prefix as `pending.accumulated`,
-          // replace rather than concatenating a duplicate copy.
-          const accPrefix = pending.accumulated.replace(/\s+/g, "").slice(0, 24);
-          const nextPrefix = nextText.replace(/\s+/g, "").slice(0, 24);
+          const classifyRaw = [
+            content.resultDescription ?? "",
+            content.failureReason ?? "",
+            respStatus,
+            status,
+            bodyErrStr,
+          ].join(" ");
+          const safeCode =
+            sanitizeUpstreamErrorCode(respStatus) ??
+            sanitizeUpstreamErrorCode(status) ??
+            sanitizeUpstreamErrorCode(content.failureReason) ??
+            sanitizeUpstreamErrorCode(content.resultDescription) ??
+            sanitizeUpstreamErrorCode(bodyErrStr) ??
+            sanitizeUpstreamErrorCode(msgType) ??
+            "failed";
+          const safeMsg = `Word Copilot returned failed status (${safeCode}).`;
+          failedReqs.set(
+            body.requestId,
+            /canceled|cancelled|timeout|transient|rate.?limit|overloaded|unavailable/i.test(
+              classifyRaw,
+            )
+              ? new CopilotTransientError(safeMsg)
+              : new CopilotRefusedError(safeMsg),
+          );
+        }
+      }
+
+      // Pass 1: apply progress, deltas, and completions ONLY for requests without a batch failure.
+      for (const body of agentBodies) {
+        if (!body.requestId || failedReqs.has(body.requestId)) continue;
+        const pending = sh.pendingRequests.get(body.requestId);
+        if (!pending) continue;
+        const content = body.content ?? {};
+        const msgTypeLower = (content.messageType ?? "").trim().toLowerCase();
+        const statusLower = (content.status ?? "").trim().toLowerCase();
+
+        if (msgTypeLower === "progress") {
+          if (typeof content.text === "string" && content.text.trim()) {
+            const nextProgress = content.text.trim();
+            const changed = nextProgress !== pending.lastProgressText;
+            pending.lastProgressText = nextProgress;
+            pending.thoughtChunks += 1;
+            if (changed) pending.progressChanges += 1;
+            pending.thoughts = nextProgress;
+            pending.onThought?.(pending.thoughts, changed);
+          }
+          continue;
+        }
+
+        if (
+          msgTypeLower === "chat" &&
+          statusLower !== "completed" &&
+          typeof content.text === "string" &&
+          content.text.length > 0
+        ) {
+          const nextText = content.text;
+          const msgId = typeof content.messageId === "string" ? content.messageId : undefined;
+          if (msgId && pending.workingMessageId && msgId !== pending.workingMessageId) {
+            pending.accumulated = "";
+          }
+          if (msgId) pending.workingMessageId = msgId;
           if (
-            accPrefix.length >= 16 &&
-            nextPrefix === accPrefix &&
-            nextText.length >= Math.floor(pending.accumulated.length * 0.7)
+            pending.accumulated.length > 0 &&
+            nextText.startsWith(pending.accumulated) &&
+            nextText.length > pending.accumulated.length
           ) {
+            const delta = nextText.slice(pending.accumulated.length);
             pending.accumulated = nextText;
-          } else {
-            pending.accumulated += nextText;
-            pending.onDelta?.(nextText);
+            pending.onDelta?.(delta);
+          } else if (nextText !== pending.accumulated) {
+            // Guard against cumulative snapshot rewrites (e.g., Word collapsing whitespace mid-stream):
+            // preserve `pending.accumulated`'s intact whitespace/dots and splice only genuinely new text.
+            const stripAcc = pending.accumulated.replace(/\s+/g, "");
+            const stripNext = nextText.replace(/\s+/g, "");
+            const accPrefix = stripAcc.slice(0, 24);
+            const nextPrefix = stripNext.slice(0, 24);
+            if (stripAcc.length > 0 && stripNext === stripAcc) {
+              if (nextText.length > pending.accumulated.length) {
+                pending.accumulated = nextText;
+              }
+            } else if (
+              stripAcc.length >= 16 &&
+              stripNext.startsWith(stripAcc) &&
+              stripNext.length > stripAcc.length
+            ) {
+              const { origIndices } = stripWsWithIndexMap(nextText);
+              const tailStart = origIndices[stripAcc.length];
+              if (tailStart !== undefined) {
+                const tail = nextText.slice(tailStart);
+                const needsSep =
+                  tailStart > 0 &&
+                  /\s/.test(nextText[tailStart - 1]!) &&
+                  !/\s$/.test(pending.accumulated) &&
+                  !/^\s/.test(tail);
+                const delta = `${needsSep ? " " : ""}${tail}`;
+                pending.accumulated += delta;
+                pending.onDelta?.(delta);
+              } else {
+                pending.accumulated = nextText;
+              }
+            } else if (
+              accPrefix.length >= 16 &&
+              nextPrefix === accPrefix &&
+              nextText.length >= Math.floor(pending.accumulated.length * 0.7)
+            ) {
+              pending.accumulated = nextText;
+            } else {
+              pending.accumulated += nextText;
+              pending.onDelta?.(nextText);
+            }
           }
         }
+
+        if (msgTypeLower === "chat" && statusLower === "completed") {
+          completedReqIds.set(body.requestId, typeof content.text === "string" ? content.text : "");
+          continue;
+        }
       }
 
-      if (msgType === "Chat" && status === "completed") {
-        sh.pendingRequests.delete(body.requestId);
-        const completedText = typeof content.text === "string" ? content.text : "";
+      // Pass 2: rejections ALWAYS take precedence over completions in the same batched frame.
+      for (const [reqId, err] of failedReqs) {
+        const pending = sh.pendingRequests.get(reqId);
+        if (!pending) continue;
+        sh.pendingRequests.delete(reqId);
+        completedReqIds.delete(reqId);
+        pending.reject(err);
+      }
+      for (const [reqId, completedText] of completedReqIds) {
+        const pending = sh.pendingRequests.get(reqId);
+        if (!pending) continue;
+        sh.pendingRequests.delete(reqId);
         const chosen = pickPreservedWordFinalText(pending.accumulated, completedText);
         if (chosen.tailDelta.length > 0) {
           pending.accumulated = chosen.text;
           pending.onDelta?.(chosen.tailDelta);
         }
+        const officeMutation: CopilotOfficeMutationInfo | undefined =
+          pending.officeMutationTools.length > 0 || pending.officeMutationReason
+            ? {
+                detected: true,
+                tools: [...pending.officeMutationTools],
+                reason:
+                  pending.officeMutationReason ??
+                  `word_invoke:${pending.officeMutationTools.join(",")}`,
+              }
+            : undefined;
         pending.resolve({
           text: chosen.text,
           thought: pending.thoughts,
@@ -1067,30 +1546,8 @@ export class DirectWordAugLoopEngine {
           ...(pending.modelUsed ? { modelUsed: pending.modelUsed } : {}),
           ...(pending.effortUsed ? { effortUsed: pending.effortUsed } : {}),
           ...(pending.modelAdjusted !== undefined ? { modelAdjusted: pending.modelAdjusted } : {}),
+          ...(officeMutation ? { officeMutation } : {}),
         });
-        return;
-      }
-
-      if (
-        msgType === "Error" ||
-        msgType === "Disengaged" ||
-        status === "failed" ||
-        status === "error"
-      ) {
-        sh.pendingRequests.delete(body.requestId);
-        const detail =
-          content.resultDescription ||
-          content.failureReason ||
-          content.responseStatus ||
-          content.text ||
-          `Word Copilot returned ${msgType || status}.`;
-        if (
-          /canceled|cancelled|timeout|transient|rate.?limit|overloaded|unavailable/i.test(detail)
-        ) {
-          pending.reject(new CopilotTransientError(detail));
-        } else {
-          pending.reject(new CopilotRefusedError(detail));
-        }
       }
     });
 
@@ -1204,6 +1661,7 @@ export class DirectWordAugLoopEngine {
       }
 
       sh.wsReady = true;
+      sh.lastServerActivityAt = Date.now();
       sh.provisionedToken = augToken;
       sh.keepaliveTimer = setInterval(() => {
         if (sh.ws === ws && ws.readyState === 1) {
@@ -1268,7 +1726,7 @@ export class DirectWordAugLoopEngine {
       const attemptStartedAt = Date.now();
       let emittedDelta = false;
       try {
-        const augToken = await this.ensureAugToken(forceTokenRefresh);
+        let augToken = await this.ensureAugToken(forceTokenRefresh);
         forceTokenRefresh = false;
         await this.ensureConnected(augToken, turn.signal);
 
@@ -1280,30 +1738,59 @@ export class DirectWordAugLoopEngine {
         const turnImages = (turn.images ?? []).slice(-MAX_WORD_TURN_IMAGES);
         let uploadedImages: DirectAugLoopUploadedImage[] = [];
         if (turnImages.length > 0) {
-          const { sliceUrl, sessionKey, origin } = this.shared;
-          if (!sliceUrl || !sessionKey || !origin) {
-            throw new CopilotTransientError(
-              "Direct Word AugLoop session did not provide blob upload metadata (sliceUrl/sessionKey/origin).",
+          const uploadBatch = (token: string) => {
+            const { sliceUrl, sessionKey, origin } = this.shared;
+            if (!sliceUrl || !sessionKey || !origin) {
+              throw new CopilotTransientError(
+                "Direct Word AugLoop session did not provide blob upload metadata (sliceUrl/sessionKey/origin).",
+              );
+            }
+            return Promise.all(
+              turnImages.map((image, idx) => {
+                const ext = extForAugLoopImageMime(image.mimeType);
+                const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
+                const fileName = `attached-image-${idx + 1}.${ext}`;
+                return this.uploadImageFn({
+                  sliceUrl,
+                  sessionKey,
+                  origin,
+                  augToken: token,
+                  image,
+                  fileKey,
+                  fileName,
+                  httpOrigin: WORD_ORIGIN,
+                  ...(turn.signal ? { signal: turn.signal } : {}),
+                });
+              }),
             );
+          };
+          try {
+            uploadedImages = await uploadBatch(augToken);
+          } catch (uploadErr) {
+            if (!(uploadErr instanceof SeedExpiredError) || turn.signal?.aborted) {
+              throw uploadErr;
+            }
+            this.log(
+              `[word-copilot:direct] Image upload auth rejected on lane ${rt.lane} (${uploadErr.message}); refreshing AugLoop WacOAuth token in-place...`,
+            );
+            augToken = await this.ensureAugToken(true);
+            await this.ensureConnected(augToken, turn.signal);
+            try {
+              uploadedImages = await uploadBatch(augToken);
+            } catch (retryErr) {
+              // If other lanes are actively streaming on the healthy shared WS, NEVER close the
+              // socket on an isolated blob upload failure; fail only this turn cleanly.
+              if (
+                retryErr instanceof SeedExpiredError &&
+                this.shared.wsReady &&
+                this.shared.ws?.readyState === 1 &&
+                this.shared.pendingRequests.size > 0
+              ) {
+                throw new CopilotTransientError(retryErr.message);
+              }
+              throw retryErr;
+            }
           }
-          uploadedImages = await Promise.all(
-            turnImages.map((image, idx) => {
-              const ext = extForAugLoopImageMime(image.mimeType);
-              const fileKey = `${NodeCrypto.randomUUID()}.${ext}`;
-              const fileName = `attached-image-${idx + 1}.${ext}`;
-              return this.uploadImageFn({
-                sliceUrl,
-                sessionKey,
-                origin,
-                augToken,
-                image,
-                fileKey,
-                fileName,
-                httpOrigin: WORD_ORIGIN,
-                ...(turn.signal ? { signal: turn.signal } : {}),
-              });
-            }),
-          );
         }
 
         const selectedModel = mapWordSelectedModel(turn.model);
@@ -1423,9 +1910,12 @@ export class DirectWordAugLoopEngine {
           modelUsed?: string;
           effortUsed?: string;
           modelAdjusted?: unknown;
+          officeMutation?: CopilotOfficeMutationInfo;
         }>((resolve, reject) => {
           this.shared.pendingRequests.set(requestId, {
             lane: rt,
+            blockOfficeMutation: turn.blockOfficeMutation ?? true,
+            officeMutationTools: [],
             accumulated: "",
             thoughts: "",
             startedAt: t0,
@@ -1475,6 +1965,7 @@ export class DirectWordAugLoopEngine {
           }
           rt.conversationId = undefined;
           rt.clientConversationId = undefined;
+          rt.epoch = this.epochCounter += 1;
         };
         if (turn.signal?.aborted) {
           onAbort();
@@ -1576,7 +2067,7 @@ export class DirectWordAugLoopEngine {
           const resolvedModelUsed = result.modelUsed ?? selectedModel;
           const resolvedEffortUsed = normalizeEffort(result.effortUsed);
           this.log(
-            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${resolvedEffortUsed ?? "unreported"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}`,
+            `[word-copilot:direct] Turn complete (lane ${rt.lane}, ${Date.now() - t0}ms): requested=${turn.model.id} serverModel=${resolvedModelUsed} requestedEffort=${effort ?? "default"} serverEffort=${resolvedEffortUsed ?? "unreported"} chatMode=${isChatMode} images=${uploadedImages.length} chars=${finalText.length}${result.officeMutation?.detected ? ` officeMutation=${result.officeMutation.reason}` : ""}`,
           );
           return {
             text: finalText,
@@ -1584,6 +2075,7 @@ export class DirectWordAugLoopEngine {
             deckUrl: WORD_HOME_URL,
             modelUsed: resolvedModelUsed,
             ...(resolvedEffortUsed ? { effortUsed: resolvedEffortUsed } : {}),
+            ...(result.officeMutation ? { officeMutation: result.officeMutation } : {}),
           };
         } finally {
           turn.signal?.removeEventListener("abort", onAbort);
@@ -1598,7 +2090,7 @@ export class DirectWordAugLoopEngine {
           (isSeedExpired || err instanceof CopilotTransientError || isTransientNetworkError(err))
         ) {
           const socketHealthy = this.shared.wsReady && this.shared.ws?.readyState === 1;
-          if (isSeedExpired || !socketHealthy || this.shared.pendingRequests.size === 0) {
+          if (!socketHealthy || this.shared.pendingRequests.size === 0) {
             this.closeSharedSocket();
           }
           if (isSeedExpired) {

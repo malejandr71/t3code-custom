@@ -19,6 +19,7 @@ import {
 } from "./browserEngine.ts";
 import { readDirectSessionState } from "./directAugLoopEngine.ts";
 import { readDirectM365State } from "./directM365ChatEngine.ts";
+import { hasStorageStateCookies } from "./oauthCookieAuth.ts";
 
 function flag(args: ReadonlyArray<string>, name: string): string | undefined {
   const index = args.indexOf(`--${name}`);
@@ -74,6 +75,9 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
           directApi: !["0", "false"].includes(
             (process.env.COPILOT_WEB_DIRECT_API ?? "").trim().toLowerCase(),
           ),
+          hasStorageCookies: hasStorageStateCookies(
+            NodePath.join(profileDir, "storage-state.json"),
+          ),
           directSession: {
             seededLanes: direct
               ? Object.values(direct.lanes).filter((l) => l.anonymousTokenExpiresAt > now).length
@@ -82,12 +86,18 @@ export async function runCopilotWebBridgeCli(args: ReadonlyArray<string>): Promi
             augTokenExpiresAt: direct?.augTokenExpiresAt
               ? new Date(direct.augTokenExpiresAt).toISOString()
               : null,
+            refreshTokenExpiresAt: direct?.refreshTokenExpiresAt
+              ? new Date(direct.refreshTokenExpiresAt).toISOString()
+              : null,
           },
           directM365Session: {
-            ready: Boolean(directM365?.chathubBasePath && directM365?.refreshToken),
+            ready: Boolean(directM365?.chathubBasePath),
             hasRefreshToken: Boolean(directM365?.refreshToken),
             sydneyTokenExpiresAt: directM365?.sydneyTokenExpiresAt
               ? new Date(directM365.sydneyTokenExpiresAt).toISOString()
+              : null,
+            refreshTokenExpiresAt: directM365?.refreshTokenExpiresAt
+              ? new Date(directM365.refreshTokenExpiresAt).toISOString()
               : null,
           },
           models: catalog.map((m) => ({ id: m.id, slug: m.slug, displayName: m.displayName })),

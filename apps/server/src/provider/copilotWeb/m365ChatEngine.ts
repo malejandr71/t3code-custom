@@ -12,10 +12,17 @@ import {
   CopilotRefusedError,
   CopilotTransientError,
   CopilotTurnCancelledError,
+  sanitizeUpstreamErrorCode,
+  type CopilotOfficeMutationInfo,
   type CopilotSendTurnOptions,
   type CopilotSendTurnResult,
   type CopilotTurnImage,
 } from "./browserEngine.ts";
+import {
+  detectM365SandboxTextArtifact,
+  inspectM365MessageForOfficeMutation,
+  isDisallowedM365Mutation,
+} from "./directM365ChatEngine.ts";
 import type { CopilotWebModelSpec } from "./modelCatalog.ts";
 
 export const M365_COPILOT_CHAT_URL = "https://copilot.cloud.microsoft/chat";
@@ -65,6 +72,15 @@ const IGNORED_MESSAGE_TYPES = new Set([
 interface ActiveM365Turn {
   accumulated: string;
   thoughts: string;
+  mutationTools: Set<string>;
+  blockMutation?: boolean;
+  allowM365Sandbox?: boolean;
+  allowLoopPageMutation?: boolean;
+  allowPowerPointMutation?: boolean;
+  allowWordMutation?: boolean;
+  blockedMutationDetected?: boolean;
+  stopTriggered?: boolean;
+  onBlockedMutation?: () => void;
   done: boolean;
   finalText?: string;
   error?: string;
@@ -208,6 +224,7 @@ interface SignalRMessageItem {
   responseIdentifier?: string | null;
   addToChainOfThought?: boolean;
   text?: string | null;
+  adaptiveCards?: ReadonlyArray<unknown>;
 }
 
 interface SignalRFrame {
@@ -411,59 +428,220 @@ export class M365CopilotChatSession {
         const turn = this.activeTurn;
         if (!turn || turn.done) return;
 
+        const frames: SignalRFrame[] = [];
         for (const rawPart of ev.payload.split("\u001e").filter(Boolean)) {
-          let frame: SignalRFrame;
           try {
-            frame = JSON.parse(rawPart) as SignalRFrame;
+            frames.push(JSON.parse(rawPart) as SignalRFrame);
           } catch {
             continue;
           }
+        }
+        if (frames.length === 0) return;
+
+        const latchBlocked = () => {
+          if (
+            isDisallowedM365Mutation(turn.mutationTools, {
+              blockMutation: Boolean(turn.blockMutation),
+              ...(turn.allowM365Sandbox ? { allowM365Sandbox: true } : {}),
+              ...(turn.allowLoopPageMutation ? { allowLoopPageMutation: true } : {}),
+              ...(turn.allowPowerPointMutation ? { allowPowerPointMutation: true } : {}),
+              ...(turn.allowWordMutation ? { allowWordMutation: true } : {}),
+            })
+          ) {
+            turn.blockedMutationDetected = true;
+            if (!turn.stopTriggered) {
+              turn.onBlockedMutation?.();
+            }
+          }
+        };
+
+        // Pass 0: scan all frames in the SignalR batch for close/error/disengaged BEFORE emitting
+        // deltas or resolving a type-2 completion in the same payload.
+        for (const frame of frames) {
+          if (frame.type === 7) {
+            if (turn.blockedMutationDetected) {
+              turn.finalText = "";
+              turn.done = true;
+              turn.resolveWait?.();
+              return;
+            }
+            const safeErr = sanitizeUpstreamErrorCode(frame.error);
+            turn.error = `M365 Copilot Chat closed by server${safeErr ? `: ${safeErr}` : "."}`;
+            turn.done = true;
+            turn.resolveWait?.();
+            return;
+          }
+          if (frame.type === 1 && frame.target === "update") {
+            for (const arg of frame.arguments ?? []) {
+              for (const msg of arg?.messages ?? []) {
+                inspectM365MessageForOfficeMutation(msg, turn.mutationTools);
+                latchBlocked();
+                const mt = (msg.messageType ?? "").trim().toLowerCase();
+                if (mt === "disengaged") {
+                  if (turn.blockedMutationDetected) {
+                    turn.finalText = "";
+                    turn.done = true;
+                    turn.resolveWait?.();
+                    return;
+                  }
+                  turn.error = "M365 Copilot Chat disengaged.";
+                  turn.refused = true;
+                  turn.done = true;
+                  turn.resolveWait?.();
+                  return;
+                }
+                if (mt === "autherror") {
+                  if (turn.blockedMutationDetected) {
+                    turn.finalText = "";
+                    turn.done = true;
+                    turn.resolveWait?.();
+                    return;
+                  }
+                  turn.error = "M365 Copilot Chat auth error.";
+                  turn.done = true;
+                  turn.resolveWait?.();
+                  return;
+                }
+              }
+            }
+          }
+          if (frame.type === 2) {
+            const messages = Array.isArray(frame.item?.messages) ? frame.item!.messages : [];
+            for (const m of messages) {
+              inspectM365MessageForOfficeMutation(m, turn.mutationTools);
+              if (
+                m.author === "bot" &&
+                typeof m.text === "string" &&
+                detectM365SandboxTextArtifact(
+                  m.text,
+                  turn.mutationTools.has("m365_cloud_code_sandbox"),
+                )
+              ) {
+                turn.mutationTools.add("m365_sandbox_mnt_data");
+              }
+              latchBlocked();
+              const mt = (m.messageType ?? "").trim().toLowerCase();
+              if (mt === "disengaged") {
+                if (turn.blockedMutationDetected) {
+                  turn.finalText = "";
+                  turn.done = true;
+                  turn.resolveWait?.();
+                  return;
+                }
+                turn.error = "M365 Copilot Chat disengaged.";
+                turn.refused = true;
+                turn.done = true;
+                turn.resolveWait?.();
+                return;
+              }
+              if (mt === "autherror") {
+                if (turn.blockedMutationDetected) {
+                  turn.finalText = "";
+                  turn.done = true;
+                  turn.resolveWait?.();
+                  return;
+                }
+                turn.error = "M365 Copilot Chat auth error.";
+                turn.done = true;
+                turn.resolveWait?.();
+                return;
+              }
+            }
+            const resultVal = frame.item?.result?.value ?? "";
+            const resultValLower = resultVal.trim().toLowerCase();
+            const resultMsg = frame.item?.result?.message ?? "";
+            const safeVal = sanitizeUpstreamErrorCode(resultVal) ?? "error";
+            const safeMsg = sanitizeUpstreamErrorCode(resultMsg);
+            if (resultValLower && resultValLower !== "success") {
+              if (turn.blockedMutationDetected) {
+                turn.finalText = "";
+                turn.done = true;
+                turn.resolveWait?.();
+                return;
+              }
+              turn.error = `M365 Copilot Chat returned ${safeVal}${safeMsg ? `: ${safeMsg}` : ""}.`;
+              if (/unauthorized|authentication/i.test(resultVal)) {
+                turn.refused = false;
+              } else if (
+                /throttled|ratelimit|quota|contentfiltered|disengaged|offense/i.test(resultVal)
+              ) {
+                turn.refused = true;
+              }
+              turn.done = true;
+              turn.resolveWait?.();
+              return;
+            }
+          }
+          if (frame.type === 3 && frame.error) {
+            if (turn.blockedMutationDetected) {
+              turn.finalText = "";
+              turn.done = true;
+              turn.resolveWait?.();
+              return;
+            }
+            const safeErr = sanitizeUpstreamErrorCode(frame.error);
+            turn.error = `M365 Copilot Chat stream error${safeErr ? `: ${safeErr}` : "."}`;
+            turn.done = true;
+            turn.resolveWait?.();
+            return;
+          }
+        }
+
+        for (const frame of frames) {
           // Pings (type 6) arrive while idle too; only real turn traffic counts as activity.
           if (frame.type === 1 || frame.type === 2 || frame.type === 3) {
             turn.lastActivityAt = Date.now();
           }
 
           if (frame.type === 1 && frame.target === "update") {
-            const arg = frame.arguments?.[0];
-            if (!Array.isArray(arg?.messages)) continue;
-            for (const msg of arg.messages) {
-              if (msg.author !== "bot" || typeof msg.text !== "string") continue;
-              const msgType = msg.messageType ?? "";
-              if (
-                msgType === "Reasoning" ||
-                msgType === "InternalThinking" ||
-                msg.contentType === "ChainOfThought" ||
-                msg.addToChainOfThought === true
-              ) {
-                const cleaned = msg.text.trim();
-                if (cleaned && cleaned !== turn.thoughts) {
-                  turn.thoughts = cleaned;
-                  turn.onThought?.(cleaned);
+            if (turn.blockedMutationDetected) continue;
+            for (const arg of frame.arguments ?? []) {
+              if (!Array.isArray(arg?.messages)) continue;
+              for (const msg of arg.messages) {
+                if (msg.author !== "bot" || typeof msg.text !== "string") continue;
+                const msgType = msg.messageType ?? "";
+                if (
+                  msgType === "Reasoning" ||
+                  msgType === "InternalThinking" ||
+                  msg.contentType === "ChainOfThought" ||
+                  msg.addToChainOfThought === true
+                ) {
+                  const cleaned = msg.text.trim();
+                  if (cleaned && cleaned !== turn.thoughts) {
+                    turn.thoughts = cleaned;
+                    turn.onThought?.(cleaned);
+                  }
+                  continue;
                 }
-                continue;
-              }
-              if (msgType && IGNORED_MESSAGE_TYPES.has(msgType)) continue;
-              if (msg.contentType === "EarlyProgress") continue;
-              if (msgType && msgType !== "Chat") continue;
+                if (msgType && IGNORED_MESSAGE_TYPES.has(msgType)) continue;
+                if (msg.contentType === "EarlyProgress") continue;
+                if (msgType && msgType !== "Chat") continue;
 
-              if (arg.cursor) {
-                turn.accumulated += msg.text;
-                turn.onDelta?.(msg.text);
-              } else if (
-                msg.text.startsWith(turn.accumulated) &&
-                msg.text.length > turn.accumulated.length
-              ) {
-                const delta = msg.text.slice(turn.accumulated.length);
-                turn.accumulated = msg.text;
-                turn.onDelta?.(delta);
-              } else if (msg.text.length > turn.accumulated.length) {
-                turn.accumulated = msg.text;
+                if (arg.cursor) {
+                  turn.accumulated += msg.text;
+                  turn.onDelta?.(msg.text);
+                } else if (
+                  msg.text.startsWith(turn.accumulated) &&
+                  msg.text.length > turn.accumulated.length
+                ) {
+                  const delta = msg.text.slice(turn.accumulated.length);
+                  turn.accumulated = msg.text;
+                  turn.onDelta?.(delta);
+                } else if (msg.text.length > turn.accumulated.length) {
+                  turn.accumulated = msg.text;
+                }
               }
             }
             continue;
           }
 
           if (frame.type === 2) {
+            if (turn.blockedMutationDetected) {
+              turn.finalText = "";
+              turn.done = true;
+              turn.resolveWait?.();
+              return;
+            }
             const messages = Array.isArray(frame.item?.messages) ? frame.item!.messages : [];
             const botMsgs = messages.filter(
               (m) =>
@@ -474,9 +652,11 @@ export class M365CopilotChatSession {
                 m.text.trim().length > 0,
             );
             const resultVal = frame.item?.result?.value ?? "";
+            const resultValLower = resultVal.trim().toLowerCase();
             const resultMsg = frame.item?.result?.message ?? "";
+
             const finalCandidate =
-              botMsgs.at(-1)?.text ?? (resultVal === "Success" ? resultMsg : "");
+              botMsgs.at(-1)?.text ?? (resultValLower === "success" ? resultMsg : "");
 
             if (finalCandidate) {
               if (
@@ -490,13 +670,8 @@ export class M365CopilotChatSession {
               turn.finalText = finalCandidate;
             } else if (turn.accumulated.trim()) {
               turn.finalText = turn.accumulated;
-            } else if (resultVal && resultVal !== "Success") {
-              turn.error = `M365 Copilot Chat returned ${resultVal}${resultMsg ? `: ${resultMsg}` : ""}`;
-              if (/Unauthorized|Authentication/i.test(resultVal)) {
-                turn.refused = false;
-              } else if (/Throttled|RateLimit|Quota/i.test(resultVal)) {
-                turn.refused = true;
-              }
+            } else {
+              turn.error = `M365 Copilot Chat returned ${sanitizeUpstreamErrorCode(resultVal) ?? "empty"}.`;
             }
 
             turn.done = true;
@@ -505,8 +680,8 @@ export class M365CopilotChatSession {
           }
 
           if (frame.type === 3) {
-            if (frame.error) {
-              turn.error = `M365 Copilot Chat stream error: ${frame.error}`;
+            if (!turn.done && turn.blockedMutationDetected) {
+              turn.finalText = "";
               turn.done = true;
               turn.resolveWait?.();
             } else if (!turn.done && turn.accumulated.trim()) {
@@ -1011,9 +1186,30 @@ export class M365CopilotChatSession {
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+    const blockMutation = Boolean(
+      turn.blockOfficeMutation || turn.readOnlyOfficeDocument || turn.allowEditing === false,
+    );
     const wsTurn: ActiveM365Turn = {
       accumulated: "",
       thoughts: "",
+      mutationTools: new Set<string>(),
+      blockMutation,
+      allowM365Sandbox: Boolean(turn.allowM365Sandbox && turn.allowEditing !== false),
+      allowLoopPageMutation: Boolean(turn.allowLoopPageMutation && turn.allowEditing !== false),
+      allowPowerPointMutation: Boolean(turn.allowPowerPointMutation && turn.allowEditing !== false),
+      allowWordMutation: Boolean(turn.allowWordMutation && turn.allowEditing !== false),
+      blockedMutationDetected: false,
+      stopTriggered: false,
+      onBlockedMutation: () => {
+        if (wsTurn.stopTriggered) return;
+        wsTurn.stopTriggered = true;
+        if (typeof page.locator !== "function") return;
+        const stopBtn = page.locator(M365_STOP_BUTTON_SELECTOR).first();
+        void stopBtn
+          .isVisible()
+          .then((visible) => (visible ? stopBtn.click({ timeout: 2_000 }) : undefined))
+          .catch(() => {});
+      },
       done: false,
       onDelta: turn.onDelta,
       onThought: turn.onThought,
@@ -1050,8 +1246,28 @@ export class M365CopilotChatSession {
         throw new CopilotTransientError(wsTurn.error);
       }
 
+      // Never return an incomplete partial stream after timeout without a terminal SignalR frame.
+      if (!wsTurn.done) {
+        throw new CopilotTransientError(
+          `M365 Copilot Chat timed out before receiving a terminal completion frame (last activity ${Math.round((Date.now() - wsTurn.lastActivityAt) / 1000)}s ago).`,
+        );
+      }
+
       const finalText = (wsTurn.finalText ?? wsTurn.accumulated).trim();
       if (!finalText) {
+        if (wsTurn.blockedMutationDetected && wsTurn.mutationTools.size > 0) {
+          const officeMutation: CopilotOfficeMutationInfo = {
+            detected: true,
+            tools: [...wsTurn.mutationTools],
+            reason: `m365:${[...wsTurn.mutationTools].join(",")}`,
+          };
+          return {
+            text: "",
+            deckUrl: page.url(),
+            modelUsed: turn.model.id,
+            officeMutation,
+          };
+        }
         throw new CopilotTransientError(
           wsTurn.done
             ? "M365 Copilot Chat finished the turn without any text."
@@ -1059,14 +1275,32 @@ export class M365CopilotChatSession {
         );
       }
 
+      if (
+        detectM365SandboxTextArtifact(
+          finalText,
+          wsTurn.mutationTools.has("m365_cloud_code_sandbox"),
+        )
+      ) {
+        wsTurn.mutationTools.add("m365_sandbox_mnt_data");
+      }
+      const officeMutation: CopilotOfficeMutationInfo | undefined =
+        wsTurn.mutationTools.size > 0
+          ? {
+              detected: true,
+              tools: [...wsTurn.mutationTools],
+              reason: `m365:${[...wsTurn.mutationTools].join(",")}`,
+            }
+          : undefined;
+
       this.log(
-        `[m365-copilot] Turn complete: model=${turn.model.id} (${turn.model.uiLabel}) chars=${finalText.length}`,
+        `[m365-copilot] Turn complete: model=${turn.model.id} (${turn.model.uiLabel}) chars=${finalText.length}${officeMutation ? ` officeMutation=${officeMutation.reason}` : ""}`,
       );
       return {
         text: finalText,
         ...(wsTurn.thoughts ? { thought: wsTurn.thoughts } : {}),
         deckUrl: page.url(),
         modelUsed: turn.model.id,
+        ...(officeMutation ? { officeMutation } : {}),
       };
     } finally {
       if (this.activeTurn === wsTurn) {
