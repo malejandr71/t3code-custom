@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="pbg" x1="140" y1="100" x2="884" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#05291E"/>
+      <stop offset="52%" stop-color="#0F7656"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <radialGradient id="pglow" cx="32%" cy="22%" r="68%">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.45"/>
+      <stop offset="60%" stop-color="#10B981" stop-opacity="0.1"/>
+      <stop offset="100%" stop-color="#05291E" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- macOS HIG squircle (824x824 centered in 1024x1024, matching browser-icon.svg 1:1) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#pbg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#pglow)"/>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="6"/>
+
+  <!-- Subtle console window header dots -->
+  <rect x="206" y="210" width="612" height="604" rx="96" fill="#022C22" fill-opacity="0.24" stroke="#A7F3D0" stroke-opacity="0.26" stroke-width="10"/>
+  <circle cx="278" cy="268" r="14" fill="#A7F3D0" fill-opacity="0.72"/>
+  <circle cx="324" cy="268" r="14" fill="#A7F3D0" fill-opacity="0.48"/>
+  <circle cx="370" cy="268" r="14" fill="#A7F3D0" fill-opacity="0.28"/>
+
+  <!-- Luminous white Moltskin Chameleon mark centered inside console frame -->
+  <g transform="translate(232, 300) scale(2.92)" fill="#FFFFFF">
+    <path d="M24 113 c-12 2 -17 15 -12 26 c6 15 24 21 40 14 c17 -7 25 -20 29 -42 l4 -14 l-16 -9 l-6 28 c-3 19 -14 29 -25 29 c-11 0 -19 -7 -18 -16 c0 -6 4 -10 9 -10 c5 0 7 4 6 7 q-1 3 -4 4 c7 2 13 -2 13 -9 c0 -9 -9 -12 -20 -8 z"/>
+    <path d="M61 124 c4 -14 -1 -32 10 -48 c12 -18 33 -27 54 -25 l10 1 l13 -13 q3 -3 6 0 l28 30 q4 4 0 8 l-2 2 q-7 4 -17 4 q6 3 12 2 c-9 12 -22 17 -40 18 c-11 10 -24 16 -38 17 c-15 1 -22 -3 -27 -6 z"/>
+    <circle cx="154" cy="66" r="7.5" fill="#065F46"/>
+    <path d="M130 99 l5 18 l13 -1 l-4 6 l-15 2 q-4 0 -6 -4 l-7 -12 z"/>
+    <path d="M92 110 l12 5 l-12 13 l12 -1 l-5 7 l-16 1 q-5 0 -3 -5 z"/>
+  </g>
+</svg>

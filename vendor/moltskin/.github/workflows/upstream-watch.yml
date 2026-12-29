@@ -1,0 +1,178 @@
+name: Chromium Upstream Watch
+
+on:
+  schedule:
+    # Check Google Chrome VersionHistory twice weekly (Mon & Thu 02:00 UTC)
+    - cron: "0 2 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: chromium-upstream-watch
+  cancel-in-progress: true
+
+jobs:
+  check-upstream:
+    name: Check Chromium Upstream & SLA Status
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Compare chromium/upstream.json against official Google Chrome channels
+        id: check
+        run: |
+          python - <<'PY'
+          import json, os
+          from urllib.request import Request, urlopen
+          from chromium import rebase_upstream as ru
+
+          pin = ru.load_upstream_pin()
+          cur_ver = pin["version"]
+          cur_major = ru.parse_version(cur_ver)[0]
+          cur_commit = pin["commit"]
+
+          stable_ver = ru.fetch_latest_chromium_version(channel="stable", platform="mac_arm64")
+          extended_ver = ru.fetch_latest_chromium_version(channel="extended", platform="mac_arm64")
+
+          # Also check latest published security minor in the SAME major milestone
+          # (e.g. 159.0.8154.59 -> 159.0.8154.113 even after Stable moves to 160).
+          same_major_latest = cur_ver
+          for ch in ("stable", "extended"):
+              url = (
+                  f"https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64"
+                  f"/channels/{ch}/versions?order_by=version%20desc&page_size=25"
+              )
+              req = Request(url, headers={"User-Agent": "Moltskin-Upstream-Watch/1.0"})
+              with urlopen(req, timeout=20) as resp:
+                  data = json.load(resp)
+              for item in data.get("versions") or []:
+                  v = str(item.get("version") or "").strip()
+                  if not ru.VERSION_RE.fullmatch(v):
+                      continue
+                  if ru.parse_version(v)[0] == cur_major and ru.parse_version(v) > ru.parse_version(same_major_latest):
+                      same_major_latest = v
+
+          minor_upgrade = ru.classify_upgrade(cur_ver, same_major_latest)
+          stable_upgrade = ru.classify_upgrade(cur_ver, stable_ver)
+          extended_upgrade = ru.classify_upgrade(cur_ver, extended_ver)
+
+          needs_attention = minor_upgrade != "none" or stable_upgrade != "none"
+          report = {
+              "current_version": cur_ver,
+              "current_commit": cur_commit,
+              "same_major_latest": same_major_latest,
+              "minor_upgrade": minor_upgrade,
+              "stable_version": stable_ver,
+              "stable_upgrade": stable_upgrade,
+              "extended_version": extended_ver,
+              "extended_upgrade": extended_upgrade,
+              "needs_attention": needs_attention,
+          }
+          with open("upstream_watch.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2)
+
+          lines = [
+              "## Chromium Upstream Security & Milestone Watch",
+              "",
+              "| Field | Value |",
+              "| --- | --- |",
+              f"| Pinned (`chromium/upstream.json`) | `{cur_ver}` (`{cur_commit[:12]}`) |",
+              f"| Same-Milestone Latest (`M{cur_major}`) | `{same_major_latest}` (`{minor_upgrade}`) |",
+              f"| Google Stable | `{stable_ver}` (`{stable_upgrade}`) |",
+              f"| Google Extended Stable | `{extended_ver}` (`{extended_upgrade}`) |",
+              "",
+          ]
+          summary = "\n".join(lines)
+          print(summary)
+          if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write(summary + "\n")
+          PY
+
+      - name: Sync pinned upstream tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, subprocess
+
+          report = json.loads(open("upstream_watch.json", encoding="utf-8").read())
+          marker = "<!-- moltskin-upstream-watch -->"
+
+          # Find existing open tracking issue created by this workflow
+          raw = subprocess.check_output(
+              [
+                  "gh", "issue", "list", "--state", "open", "--limit", "30",
+                  "--search", "moltskin-upstream-watch in:body",
+                  "--json", "number,title,body",
+              ],
+              text=True,
+          )
+          existing = [
+              it for it in json.loads(raw or "[]")
+              if marker in str(it.get("body") or "")
+          ]
+
+          if not report["needs_attention"]:
+              for it in existing:
+                  subprocess.run(
+                      [
+                          "gh", "issue", "close", str(it["number"]),
+                          "--reason", "completed",
+                          "--comment",
+                          f"Pinned Chromium version `{report['current_version']}` is up to date with upstream Stable (`{report['stable_version']}`).",
+                      ],
+                      check=True,
+                  )
+              print("Upstream is current; no tracking issue needed.")
+              raise SystemExit(0)
+
+          if report["minor_upgrade"] != "none":
+              title = f"chore(chromium): security minor update available ({report['current_version']} → {report['same_major_latest']})"
+              sla_note = "Same-milestone security minor SLA: **≤ 7 days** (≤ 72h for actively exploited 0-day / Critical CVE)."
+              next_target = report["same_major_latest"]
+          else:
+              title = f"chore(chromium): Stable milestone update available ({report['current_version']} → {report['stable_version']})"
+              sla_note = "Major milestone upgrade SLA: **4–8 weeks** (`chromium/UPSTREAM_SLA.md`)."
+              next_target = report["stable_version"]
+
+          body = "\n".join([
+              marker,
+              "Automated Chromium upstream check from `.github/workflows/upstream-watch.yml`.",
+              "",
+              "| Channel / Pin | Version | Status |",
+              "| --- | --- | --- |",
+              f"| Current Pin (`chromium/upstream.json`) | `{report['current_version']}` (`{report['current_commit'][:12]}`) | Pinned |",
+              f"| Same-Milestone Latest | `{report['same_major_latest']}` | `{report['minor_upgrade']}` |",
+              f"| Google Stable | `{report['stable_version']}` | `{report['stable_upgrade']}` |",
+              f"| Google Extended Stable | `{report['extended_version']}` | `{report['extended_upgrade']}` |",
+              "",
+              sla_note,
+              "",
+              "### Rebase Command",
+              "```bash",
+              f"python chromium/rebase_upstream.py rebase --chromium-src /path/to/chromium/src --target-version {next_target}",
+              "```",
+          ])
+
+          if existing:
+              num = str(existing[0]["number"])
+              subprocess.run(
+                  ["gh", "issue", "edit", num, "--title", title, "--body", body],
+                  check=True,
+              )
+              print(f"Updated upstream tracking issue #{num}")
+          else:
+              subprocess.run(
+                  ["gh", "issue", "create", "--title", title, "--body", body],
+                  check=True,
+              )
+              print("Created upstream tracking issue")
+          PY

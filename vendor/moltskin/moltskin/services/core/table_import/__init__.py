@@ -1,0 +1,91 @@
+"""Zero-dependency Excel (.xlsx), CSV, and spreadsheet-paste batch import/export for profiles & proxies.
+
+Package facade re-exporting all public and internal symbols from modular submodules.
+"""
+
+from __future__ import annotations
+
+from .commit_export import (  # noqa: F401
+    _can_auto_webrtc_proxy,
+    _retry_cookie_rows,
+    commit_table,
+    export_profiles_table,
+)
+from .row_analyzer import (  # noqa: F401
+    ParsedImportRow,
+    _analyze_rows,
+    _cell,
+    _mask_proxy_summary,
+    _parse_cookies_for_table_row,
+    _parse_modules_cell,
+    _parse_platform_cell,
+    _parse_proxy_for_row,
+    _parse_resolution_cell,
+    _parse_startup_urls_cell,
+    _parse_tags_cell,
+    _proxy_dedup_key,
+    preview_table,
+)
+from .schema import (  # noqa: F401
+    FIELD_KEYS,
+    FIELD_SPECS,
+    MAX_COLS,
+    MAX_CSV_FIELD_BYTES,
+    MAX_FILE_BYTES,
+    MAX_ROWS,
+    MAX_XLSX_ENTRIES,
+    MAX_XLSX_UNCOMPRESSED_BYTES,
+    TableImportError,
+    _CELL_REF_RE,
+    _CTRL_CHAR_RE,
+    _EMAIL_LIKE_RE,
+    _FORMULA_PREFIXES,
+    _HEADER_ALIASES,
+    _IP_PORT_LIKE_RE,
+    _MAX_CONFIGURABLE_ROWS,
+    _MIN_CONFIGURABLE_ROWS,
+    _MODULE_ALIASES,
+    _MODULE_LABELS_ZH,
+    _PLAIN_NUM_RE,
+    _URL_LIKE_RE,
+    _XML_CTRL_RE,
+    max_import_rows,
+)
+from .source_parsers import (  # noqa: F401
+    _DIRECT_PROXY_TOKENS,
+    _IGNORE_FUZZY_HEADERS,
+    _SOURCE_LABELS,
+    _VENDOR_PROXY_SOFT_TOKENS,
+    _build_alias_lookup,
+    _flatten_json_profile_record,
+    _fuzzy_alias_matches,
+    _parse_input_table_with_source,
+    detect_import_source,
+    guess_column_mapping,
+    parse_input_table,
+    parse_json_table,
+    sanitize_mapping,
+)
+from .spreadsheet_io import (  # noqa: F401
+    TEMPLATE_GUIDE_ROWS,
+    TEMPLATE_HEADERS,
+    TEMPLATE_SAMPLE_ROWS,
+    _clean_numeric_str,
+    _col_letters_to_index,
+    _count_unquoted,
+    _display_width,
+    _ensure_csv_field_size_limit,
+    _index_to_col_letters,
+    _neutralize_formula,
+    _normalize_header_token,
+    _safe_xml_from_bytes,
+    _sanitize_xml_text,
+    build_csv_bytes,
+    build_xlsx_bytes,
+    decode_text_bytes,
+    generate_template,
+    looks_like_adspower_kv_text,
+    parse_adspower_kv_text,
+    parse_delimited_text,
+    read_xlsx_bytes,
+)

@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Daily native Chromium 159 verification & 20-surface fingerprint probe (03:00 UTC)
+    - cron: "0 3 * * *"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+jobs:
+  lint-and-offline:
+    name: Lint & Offline Suite (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Lint (Python)
+        run: ruff check --select E9,F chromium moltskin tests scripts
+      - name: Syntax check (Frontend JS)
+        run: |
+          for f in web/i18n.js web/js/*.js; do
+            node --check "$f"
+          done
+      - name: JS SDK & CLI tests
+        run: npm --prefix packages/js test
+      - name: Byte-compile
+        run: python -m compileall -q chromium moltskin tests scripts
+      - name: Offline regression tests
+        run: python -m pytest -q tests
+
+  native-chromium-macos:
+    name: Native Chromium 159 (macOS 15 ARM64)
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MOLTSKIN_TEST_NATIVE_BROWSERS: "1"
+      MOLTSKIN_KEY_BACKEND: "file"
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Cache Chromium 159 macOS kernel
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/moltskin-ci-kernels
+          key: moltskin-kernel-159-macos-arm64-${{ hashFiles('chromium/kernels_catalog.json') }}
+      - name: Fetch, verify SHA-256 & unpack Chromium 159 kernel
+        run: |
+          python scripts/ci_fetch_kernel.py \
+            --version 159.0.8154.113 \
+            --cache-dir ~/.cache/moltskin-ci-kernels \
+            --dest-dir "${RUNNER_TEMP}/moltskin-chromium"
+      - name: 20-Surface Fingerprint Benchmark (all 10 C++ patches)
+        run: |
+          python chromium/benchmark_fingerprint.py \
+            --md-out fingerprint-report-macos.md \
+            --json-out fingerprint-report-macos.json
+          cat fingerprint-report-macos.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload macOS fingerprint probe artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fingerprint-report-macos-159
+          path: |
+            fingerprint-report-macos.md
+            fingerprint-report-macos.json
+          if-no-files-found: ignore
+      - name: Run native Chromium 159 tests (macOS)
+        run: |
+          python - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+
+          files = sorted(
+              str(p) for p in Path("tests").glob("test_*.py")
+              if p.name == "test_team_sync_concurrency.py" or any(tok in p.read_text(encoding="utf-8", errors="ignore")
+                     for tok in ("MOLTSKIN_TEST_NATIVE_BROWSERS", "default_binary"))
+          )
+          print(f"[macOS native] Running {len(files)} native test files:")
+          for f in files:
+              print("  -", f)
+          rc = subprocess.call([sys.executable, "-m", "pytest", "-v", "--tb=short", "--durations=15", *files])
+          raise SystemExit(rc)
+          PY
+
+  native-chromium-windows:
+    name: Native Chromium 159 (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      MOLTSKIN_TEST_NATIVE_BROWSERS: "1"
+      MOLTSKIN_KEY_BACKEND: "file"
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Cache Chromium 159 Windows kernel
+        uses: actions/cache@v6
+        with:
+          path: ~/moltskin-ci-kernels
+          key: moltskin-kernel-159-windows-x64-${{ hashFiles('chromium/kernels_catalog.json') }}
+      - name: Fetch, verify SHA-256 & unpack Chromium 159 kernel
+        shell: pwsh
+        run: |
+          python scripts/ci_fetch_kernel.py `
+            --version 159.0.8154.113 `
+            --cache-dir "$HOME/moltskin-ci-kernels" `
+            --dest-dir "$env:RUNNER_TEMP/moltskin-chromium"
+      - name: 20-Surface Fingerprint Benchmark (Windows Chromium 159)
+        shell: pwsh
+        run: |
+          python chromium/benchmark_fingerprint.py `
+            --md-out fingerprint-report-windows.md `
+            --json-out fingerprint-report-windows.json
+          Get-Content fingerprint-report-windows.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Upload Windows fingerprint probe artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fingerprint-report-windows-159
+          path: |
+            fingerprint-report-windows.md
+            fingerprint-report-windows.json
+          if-no-files-found: ignore
+      - name: Cross-platform security & core native Chromium tests (Windows)
+        shell: pwsh
+        run: |
+          python -m pytest -q --tb=short `
+            tests/test_security_hardening_p0.py `
+            tests/test_windows_platform.py `
+            tests/test_windows_support.py `
+            tests/test_team_sync_concurrency.py `
+            tests/test_backup_paths.py `
+            tests/test_backup_safety.py `
+            tests/test_updater.py `
+            tests/test_chromium_webdriver.py `
+            tests/test_chromium_canvas_noise.py `
+            tests/test_chromium_audio_noise.py `
+            tests/test_chromium_webgl_info.py `
+            tests/test_chromium_platform.py `
+            tests/test_chromium_port_scan_protection.py

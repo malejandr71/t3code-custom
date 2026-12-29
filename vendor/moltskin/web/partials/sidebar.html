@@ -1,0 +1,83 @@
+  <aside class="side" id="sidePanel" data-ws-mode="base" aria-label="主导航">
+    <div class="brand camo-header">
+      <span class="camo-print" aria-hidden="true"></span>
+      <img src="/logo.svg" width="30" height="30" alt="">
+      <div class="brand-name" translate="no">Moltskin</div>
+      <span class="brand-ver" id="brandVer" data-no-i18n>__MOLTSKIN_VERSION__</span>
+      <button type="button" class="mobile-nav-btn" id="mobileNavBtn" aria-controls="mobileNavDrawer"
+        aria-expanded="false" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="#i-list"/></svg>导航</button>
+    </div>
+
+    <button type="button" class="side-cmd-btn" id="sideCmdBtn" title="快速查找窗口 (⌘K)">
+      <svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
+      <span>快速查找…</span>
+      <kbd>⌘K</kbd>
+    </button>
+
+    <div class="ws-switcher" id="wsModeSwitcher" role="tablist" aria-label="切换业务工作台">
+      <button type="button" class="ws-mode-btn active" data-ws-pick="base" role="tab" aria-selected="true">基础环境</button>
+      <button type="button" class="ws-mode-btn" id="wsSpecialSlotBtn" data-ws-pick="social" role="tab" aria-selected="false">社媒运营</button>
+      <button type="button" class="ws-mode-btn ws-mode-more" id="wsMoreModesBtn" title="切换业务工作台与设置默认展示" aria-haspopup="menu" aria-label="切换业务工作台与设置默认展示"><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg></button>
+    </div>
+
+    <nav class="nav" id="nav">
+      <div class="nav-group" data-ws-group="base">
+        <div class="nav-sec-label">工作空间</div>
+        <a class="nav-item active" href="#/windows" data-page="windows">
+          <svg class="i"><use href="#i-nav-window"/></svg><span>浏览器窗口</span>
+          <span class="count" id="navWindows" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/vault" data-page="vault">
+          <svg class="i"><use href="#i-nav-lock"/></svg><span>密码保险箱</span>
+          <span class="count" id="navVault" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/extensions" data-page="extensions">
+          <svg class="i"><use href="#i-nav-puzzle"/></svg><span>扩展中心</span>
+          <span class="count" id="navExtensions" hidden>0</span>
+        </a>
+        <div class="nav-rule" aria-hidden="true"></div>
+        <div class="nav-sec-label">调度与系统</div>
+        <a class="nav-item" href="#/proxies" data-page="proxies">
+          <svg class="i"><use href="#i-nav-proxy"/></svg><span>代理 IP</span>
+          <span class="count" id="navProxies" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/memory-pool" data-page="memory-pool">
+          <svg class="i"><use href="#i-nav-layers"/></svg><span>时间片与内存池</span>
+          <span class="count" id="navHibernated" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/schedules" data-page="schedules">
+          <svg class="i"><use href="#i-nav-calendar"/></svg><span>定时任务</span>
+          <span class="count" id="navSchedules" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/logs" data-page="logs">
+          <svg class="i"><use href="#i-nav-log"/></svg><span>操作日志</span>
+        </a>
+        <a class="nav-item" href="#/trash" data-page="trash">
+          <svg class="i"><use href="#i-nav-trash"/></svg><span>回收站</span>
+          <span class="count nav-trash-count" id="navTrash" hidden>0</span>
+        </a>
+        <a class="nav-item" href="#/settings" data-page="settings">
+          <svg class="i"><use href="#i-nav-gear"/></svg><span>设置</span>
+        </a>
+      </div>
+
+<!-- @extensions sidebar -->
+    </nav>
+
+    <div class="side-foot">
+      <a class="nav-item" href="#/help" data-page="help">
+        <svg class="i"><use href="#i-nav-help"/></svg><span>使用帮助</span>
+      </a>
+      <button type="button" class="nav-item side-update-btn" id="sideUpdateBtn" title="检查 GitHub 是否有新版本发布">
+        <svg class="i"><use href="#i-nav-refresh"/></svg><span id="sideUpdateLabel">检查更新</span>
+        <span class="side-update-badge" id="sideUpdateBadge" hidden>新版本</span>
+      </button>
+      <button type="button" class="side-mem-strip" id="sideMemStrip" title="查看智能内存池与闲置休眠状态">
+        <span>内存池</span>
+        <strong id="sideMemSummary">驻留 0 · 休眠 0</strong>
+      </button>
+      <div class="engine-card" id="engineCard">
+        <b>引擎检测中…</b>
+      </div>
+    </div>
+  </aside>

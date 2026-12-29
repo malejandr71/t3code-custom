@@ -1,0 +1,31 @@
+# runtime data
+data/
+*.db
+*.db-wal
+*.db-shm
+api.token
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# macos
+.DS_Store
+release/macos/dmg-DS_Store
+chromium/libmoltskin_panel_dock.dylib
+
+# logs / local artifacts
+*.log
+.env
+.env.local
+chromium/.rebase.lock
+
+# release artifacts
+dist/
+
+# optional local Open-Core extensions (kept in independent private repos)
+/extensions/

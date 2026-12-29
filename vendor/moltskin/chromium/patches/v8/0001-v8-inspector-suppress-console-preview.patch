@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Tue, 22 Dec 2026 18:35:00 +0800
+Subject: [PATCH] Suppress V8 Inspector eager console ObjectPreview under CDP stealth
+
+Adds V8InspectorClient::suppressConsolePreview() and honors it in
+V8RuntimeAgentImpl::messageAdded() so Runtime.enable sessions (e.g. standard
+Playwright connect_over_cdp) do not run wrapTable / buildObjectPreview side
+effects on console.table() or console.debug(Error) when --moltskin-hide-webdriver
+is active.
+
+Pinned to Chromium 159.0.8154.113 (v8 ac27cdef9f6).
+---
+diff --git a/include/v8-inspector.h b/include/v8-inspector.h
+index c2a2833f46e..6e261a3376b 100644
+--- a/include/v8-inspector.h
++++ b/include/v8-inspector.h
+@@ -290,6 +290,7 @@ class V8_EXPORT V8InspectorClient {
+     return nullptr;
+   }
+   virtual bool isInspectableHeapObject(v8::Local<v8::Object>) { return true; }
++  virtual bool suppressConsolePreview() { return false; }
+ 
+   virtual v8::Local<v8::Context> ensureDefaultContextInGroup(
+       int contextGroupId) {
+diff --git a/src/inspector/v8-debugger.cc b/src/inspector/v8-debugger.cc
+index 24ce6b7d8cf..5ebdf2ee7b4 100644
+--- a/src/inspector/v8-debugger.cc
++++ b/src/inspector/v8-debugger.cc
+@@ -1170,6 +1170,19 @@ void V8Debugger::setMaxCallStackSizeToCapture(V8RuntimeAgentImpl* agent,
+   // browser via `Runtime` domain while still minimizing the performance
+   // overhead of having the inspector attached - see the relevant design
+   // document https://bit.ly/v8-cheaper-inspector-stack-traces for more
++  // Under Moltskin stealth mode (--moltskin-hide-webdriver), never turn on V8's
++  // eager 200-frame uncaught-exception stack capture when Runtime.enable is
++  // called by an external CDP client (Playwright / Puppeteer / DevTools MCP).
++  // Otherwise every `new Error()` in page JS walks up to 200 frames instead of
++  // `Error.stackTraceLimit` (10), creating an O(depth) linear timing side
++  // channel flagged as `hasInconsistentTimingResolution` (Issue #140).
++  if (m_inspector->client()->suppressConsolePreview()) {
++    m_maxCallStackSizeToCapture =
++        V8StackTraceImpl::kDefaultMaxCallStackSizeToCapture;
++    m_isolate->SetCaptureStackTraceForUncaughtExceptions(false);
++    return;
++  }
++
+   if (m_maxCallStackSizeToCaptureMap.empty()) {
+     m_maxCallStackSizeToCapture =
+         V8StackTraceImpl::kDefaultMaxCallStackSizeToCapture;
+@@ -1467,7 +1480,7 @@ std::unique_ptr<V8StackTraceImpl> V8Debugger::captureStackTrace(
+   int stackSize = 1;
+   if (fullStack) {
+     stackSize = V8StackTraceImpl::kDefaultMaxCallStackSizeToCapture;
+-  } else {
++  } else if (!m_inspector->client()->suppressConsolePreview()) {
+     m_inspector->forEachSession(
+         contextGroupId, [this, &stackSize](V8InspectorSessionImpl* session) {
+           if (session->runtimeAgent()->enabled()) {
+diff --git a/src/inspector/v8-runtime-agent-impl.cc b/src/inspector/v8-runtime-agent-impl.cc
+index 7bc03f24bbb..19476817468 100644
+--- a/src/inspector/v8-runtime-agent-impl.cc
++++ b/src/inspector/v8-runtime-agent-impl.cc
+@@ -33,6 +33,7 @@
+ #include <inttypes.h>
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "../../third_party/inspector_protocol/crdtp/json.h"
+ #include "include/v8-container.h"
+@@ -47,6 +48,7 @@
+ #include "src/inspector/protocol/Protocol.h"
+ #include "src/inspector/protocol/Runtime.h"
+ #include "src/inspector/remote-object-id.h"
++#include "src/inspector/value-mirror.h"
+ #include "src/inspector/v8-console-message.h"
+ #include "src/inspector/v8-debugger-agent-impl.h"
+ #include "src/inspector/v8-debugger.h"
+@@ -1310,11 +1312,20 @@ void V8RuntimeAgentImpl::inspect(
+ }
+ 
+ void V8RuntimeAgentImpl::messageAdded(V8ConsoleMessage* message) {
+-  if (m_enabled) reportMessage(message, true);
++  if (m_enabled) {
++    const bool generatePreview =
++        !m_inspector->client()->suppressConsolePreview();
++    reportMessage(message, generatePreview);
++  }
+ }
+ 
+ bool V8RuntimeAgentImpl::reportMessage(V8ConsoleMessage* message,
+                                        bool generatePreview) {
++  std::optional<MoltskinSuppressSideEffectsScope> suppress_scope;
++  if (m_inspector->client()->suppressConsolePreview()) {
++    suppress_scope.emplace();
++    generatePreview = false;
++  }
+   message->reportToFrontend(&m_frontend, m_session, generatePreview);
+   m_frontend.flush();
+   return m_inspector->hasConsoleMessageStorage(m_session->contextGroupId());
+diff --git a/src/inspector/value-mirror.cc b/src/inspector/value-mirror.cc
+index b9fcf2bc097..a13831f6401 100644
+--- a/src/inspector/value-mirror.cc
++++ b/src/inspector/value-mirror.cc
+@@ -26,6 +26,24 @@
+ 
+ namespace v8_inspector {
+ 
++namespace {
++thread_local int g_moltskin_suppress_side_effects_depth = 0;
++}  // namespace
++
++MoltskinSuppressSideEffectsScope::MoltskinSuppressSideEffectsScope() {
++  ++g_moltskin_suppress_side_effects_depth;
++}
++
++MoltskinSuppressSideEffectsScope::~MoltskinSuppressSideEffectsScope() {
++  if (g_moltskin_suppress_side_effects_depth > 0) {
++    --g_moltskin_suppress_side_effects_depth;
++  }
++}
++
++bool IsMoltskinSuppressingSideEffects() {
++  return g_moltskin_suppress_side_effects_depth > 0;
++}
++
+ using protocol::Response;
+ using protocol::Runtime::EntryPreview;
+ using protocol::Runtime::ObjectPreview;
+@@ -379,6 +397,13 @@ String16 descriptionForError(v8::Local<v8::Context> context,
+   v8::Isolate* isolate = v8::Isolate::GetCurrent();
+   v8::TryCatch tryCatch(isolate);
+ 
++  if (IsMoltskinSuppressingSideEffects()) {
++    // Side-effect-free description for Runtime.consoleAPICalled / exception
++    // reporting under --moltskin-hide-webdriver: never invoke custom getters
++    // or Error.prepareStackTrace (closes console.clear(Error) & refcount leak).
++    return constructorNameForObject(isolate, object);
++  }
++
+   String16 name = constructorNameForObject(isolate, object);
+   {
+     v8::Local<v8::Value> nameValue;
+@@ -1844,6 +1869,11 @@ std::unique_ptr<ValueMirror> clientMirror(v8::Local<v8::Context> context,
+   }
+   if (subtype == "array" && value->IsObject()) {
+     v8::Isolate* isolate = v8::Isolate::GetCurrent();
++    if (IsMoltskinSuppressingSideEffects()) {
++      return std::make_unique<ObjectMirror>(
++          value, RemoteObject::SubtypeEnum::Array,
++          descriptionForObject(isolate, value));
++    }
+     v8::TryCatch tryCatch(isolate);
+     v8::Local<v8::Value> lengthValue;
+     if (value->Get(context, toV8String(isolate, "length"))
+diff --git a/src/inspector/value-mirror.h b/src/inspector/value-mirror.h
+index 5dad7529aac..016e7dacce1 100644
+--- a/src/inspector/value-mirror.h
++++ b/src/inspector/value-mirror.h
+@@ -20,6 +20,18 @@ namespace v8_inspector {
+ 
+ class ValueMirror;
+ 
++class MoltskinSuppressSideEffectsScope {
++ public:
++  MoltskinSuppressSideEffectsScope();
++  ~MoltskinSuppressSideEffectsScope();
++  MoltskinSuppressSideEffectsScope(const MoltskinSuppressSideEffectsScope&) =
++      delete;
++  MoltskinSuppressSideEffectsScope& operator=(
++      const MoltskinSuppressSideEffectsScope&) = delete;
++};
++
++bool IsMoltskinSuppressingSideEffects();
++
+ struct PrivatePropertyMirror {
+   String16 name;
+   std::unique_ptr<ValueMirror> value;

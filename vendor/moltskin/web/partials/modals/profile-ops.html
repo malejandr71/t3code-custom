@@ -1,0 +1,354 @@
+<dialog class="mask" id="launchMask" aria-labelledby="launchTitle" aria-describedby="launchName launchStatus">
+  <div class="modal launch-dialog">
+    <div class="head"><span id="launchTitle">正在启动浏览器</span></div>
+    <div class="body single">
+      <div class="launch-name" id="launchName"></div>
+      <div class="launch-meter" id="launchMeter" role="progressbar" aria-label="启动进度"></div>
+      <div class="hint" id="launchStatus" role="status"></div>
+    </div>
+    <div class="foot"><button class="btn" id="launchDismiss" data-close="launchMask" data-initial-focus>后台继续</button></div>
+  </div>
+</dialog>
+
+<!-- 任务进度 -->
+<dialog class="mask" id="jobMask" aria-labelledby="jobTitle">
+  <div class="modal" style="width:520px">
+    <div class="head"><span id="jobTitle">批量操作</span><button class="x" data-close="jobMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single">
+      <div class="job-bar"><span id="jobBarFill"></span></div>
+      <div class="hint" id="jobSummary" style="margin:10px 0 6px">准备中…</div>
+      <div class="job-list" id="jobList"></div>
+    </div>
+    <div class="foot">
+      <button class="btn" id="jobClose" data-close="jobMask">关闭</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 环境详情 -->
+<dialog class="mask" id="detailMask" aria-labelledby="detailName">
+  <div class="modal wide">
+    <div class="head">环境详情<button class="x" data-close="detailMask" aria-label="关闭环境详情"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single">
+      <div class="detail-head">
+        <div>
+          <h2 class="detail-name" id="detailName" tabindex="-1" data-initial-focus>—</h2>
+          <div class="detail-sub" id="detailSub">—</div>
+        </div>
+        <span id="detailStatus"></span>
+      </div>
+      <section class="section">
+        <h3 id="measurementHeading" tabindex="-1">浏览器实测<button class="btn small" id="recheckBtn">刷新结果</button></h3>
+        <div id="consistency" class="check-list" aria-live="polite"></div>
+      </section>
+      <section class="section">
+        <details id="presetDetails">
+          <summary id="detailConfigHeading">指纹设置</summary>
+          <div class="kv-grid" id="fingerprintPreview"></div>
+          <div class="fingerprint-actions" id="detailFingerprintActions">
+            <button class="btn small" id="editFingerprint" type="button" aria-haspopup="dialog"><svg class="i"><use href="#i-finger"/></svg><span>编辑指纹设置</span></button>
+            <span class="hint" id="detailFingerprintHint"></span>
+          </div>
+        </details>
+      </section>
+      <section class="section">
+        <h3>扩展<button class="btn small" id="reloadExtBtn">刷新</button></h3>
+        <div id="detailExtensions" class="ext-picker"><span class="muted">加载中…</span></div>
+      </section>
+
+      <section class="section">
+        <h3>环境同步<button class="btn small" id="stateSizeRefresh">刷新</button></h3>
+        <p class="hint">可从其他环境同步，或直接从本机 AdsPower / Chrome 配置目录导入 LocalStorage、IndexedDB、书签与历史（操作前请先关闭环境）。</p>
+        <div class="field-row" style="flex-wrap:wrap">
+          <button class="btn small" id="syncStateBtn">从其他环境同步</button>
+          <button class="btn small" id="importLocalDirBtn" type="button">从本地浏览器目录导入</button>
+        </div>
+        <div class="hint" id="stateSize" style="margin-top:6px">统计中…</div>
+      </section>
+
+      <section class="section">
+        <h3>Cookie<button class="btn small" id="cookieRefresh">刷新</button></h3>
+        <div id="cookieSummary" class="hint">加载中…</div>
+        <div id="cookiePendingBox" hidden style="margin:8px 0;padding:10px 12px;border-radius:8px;border:1px solid rgba(217,119,6,.45);background:rgba(245,158,11,.08);font-size:12px"></div>
+        <div class="field-row" style="flex-wrap:wrap">
+          <button class="btn small" id="cookieImportBtn">导入</button>
+          <button class="btn small" id="cookieExportJson">导出 JSON</button>
+          <button class="btn small" id="cookieExportNetscape">导出 cookies.txt</button>
+          <button class="btn small" id="cookieCopyBtn">从其他环境复制</button>
+          <button class="btn small danger" id="cookieClearBtn">清空</button>
+        </div>
+      </section>
+
+      <section class="section">
+        <h3>指纹自检</h3>
+        <p class="hint">在 Moltskin Chromium 无头模式中打开 CreepJS 并截图，运行前需要先关闭环境。</p>
+        <button class="btn primary small" id="selfTestBtn">运行自检</button>
+        <div id="selfTestResult" class="selftest-result"></div>
+      </section>
+    </div>
+  </div>
+</dialog>
+
+<!-- 快捷修改窗口代理弹窗（对标比特浏览器行内修改代理） -->
+<dialog class="mask" id="quickProxyMask" aria-labelledby="quickProxyTitle">
+  <div class="modal" style="width:560px">
+    <div class="head"><span id="quickProxyTitle">修改代理</span><button class="x" data-close="quickProxyMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single" style="display:grid;grid-template-columns:1fr;gap:12px">
+      <div class="field">
+        <label>代理方式</label>
+        <div class="proxy-mode-tabs" role="radiogroup" aria-label="代理方式">
+          <label><input type="radio" name="qpSource" value="custom" id="qpSourceCustom" checked>自定义代理</label>
+          <label><input type="radio" name="qpSource" value="pool" id="qpSourcePool">代理IP管理（从代理库选择）</label>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px" id="qpTypeRow">
+        <div class="field" id="qpTypeField">
+          <label for="qpType">代理类型</label>
+          <select class="select" id="qpType">
+            <option value="direct">直连模式（不设置代理 / 跟随本机 IP）</option>
+            <option value="http">HTTP 代理</option>
+            <option value="https">HTTPS 代理</option>
+            <option value="socks5">SOCKS5 代理</option>
+          </select>
+        </div>
+        <div class="field" id="qpPoolField" hidden>
+          <label for="qpPoolSelect">已保存代理</label>
+          <select class="select" id="qpPoolSelect"><option value="">不使用代理（直连模式）</option></select>
+        </div>
+        <div class="field">
+          <label for="qpChannel">IP查询渠道</label>
+          <select class="select" id="qpChannel">
+            <option value="ipinfo">IPinfo（推荐）</option>
+            <option value="decodo">Decodo / Smartproxy (IPinfo)</option>
+            <option value="ipapi">IP-API</option>
+            <option value="ipify">ipify + 本地离线库</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="qpDirectCard" class="direct-ip-card">
+        <div style="display:flex;align-items:center"><span class="direct-tag" id="qpDirectFlag"><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg></span><span id="qpDirectInfo">系统网络：跟随当前出口国家与公网 IP</span></div>
+        <button class="btn small" type="button" id="qpRefreshDirectBtn">刷新本机 IP</button>
+      </div>
+
+      <div id="qpSmartWrap" class="proxy-smart-box">
+        <div class="field">
+          <label for="qpPasteText">智能粘贴识别（粘贴购买的代理自动切换并填充，支持 curl 命令）</label>
+          <div style="display:flex;gap:8px;align-items:flex-start">
+            <textarea class="input" id="qpPasteText" style="flex:1;min-width:0" rows="3" dir="ltr" spellcheck="false" placeholder='粘贴购买的 IP 内容，例如：&#10;美国&#10;curl -U "user-region-us-ip-48.45.79.140:YourProxyPass" -x "isp.decodo.com:10001" "https://ip.decodo.com/json?provider=IPinfo"'></textarea>
+            <button class="btn small" type="button" id="qpParseBtn" style="white-space:nowrap;height:34px">识别填入</button>
+          </div>
+        </div>
+
+        <div id="qpCustomInputs" style="display:grid;gap:10px" hidden>
+          <div style="display:grid;grid-template-columns:1fr 120px;gap:10px">
+            <div class="field"><label for="qpHost">代理主机 *</label><input class="input" id="qpHost" dir="ltr" spellcheck="false" placeholder="如 isp.decodo.com"></div>
+            <div class="field"><label for="qpPort">端口 *</label><input class="input" id="qpPort" type="number" min="1" max="65535" placeholder="10001"></div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div class="field"><label for="qpUser">代理账号</label><input class="input" id="qpUser" dir="ltr" spellcheck="false" placeholder="可选"></div>
+            <div class="field"><label for="qpPass">代理密码</label><input class="input" id="qpPass" type="password" dir="ltr" spellcheck="false" autocomplete="new-password" placeholder="可选"></div>
+          </div>
+          <div class="field"><label for="qpName">备注名称（地区标签）</label><input class="input" id="qpName" placeholder="如 美国 · 48.45.79.140"></div>
+        </div>
+      </div>
+
+      <div class="field" id="qpRefreshUrlRow">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <label for="qpRefreshUrl" style="margin:0">刷新 URL（动态代理一键换 IP，可选）</label>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:400;cursor:pointer">
+            <input type="checkbox" id="qpAutoRefresh">
+            <span>开窗前自动刷新 IP</span>
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input class="input mono" id="qpRefreshUrl" style="flex:1;min-width:0" dir="ltr" spellcheck="false" placeholder="https://api.proxy-provider.com/rotate?key=...">
+          <button class="btn small" type="button" id="qpTriggerRefreshBtn" style="white-space:nowrap">刷新 IP</button>
+        </div>
+      </div>
+
+      <div class="proxy-check-pill" id="qpCheckStatus" hidden></div>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" id="qpTestBtn" style="margin-right:auto"><svg class="i" aria-hidden="true"><use href="#i-bolt"/></svg><span>检测代理</span></button>
+      <button class="btn" data-close="quickProxyMask">取消</button>
+      <button class="btn primary" id="qpConfirmBtn">确定</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 批量更换代理弹窗 -->
+<dialog class="mask" id="batchProxyMask" aria-labelledby="batchProxyTitle">
+  <div class="modal" style="width:min(580px, 95vw)">
+    <div class="head">
+      <span id="batchProxyTitle">批量更换代理</span>
+      <button class="x" data-close="batchProxyMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="hint" id="bpTargetSummary" style="padding:8px 10px;border-radius:var(--r-sm);background:var(--panel-2);border:1px solid var(--border);color:var(--text);font-size:12.5px"></div>
+
+      <div class="field">
+        <label>分配模式</label>
+        <div class="cx-seg" id="bpModeBar" role="group" aria-label="批量分配代理模式" style="display:flex;width:100%">
+          <button type="button" class="cx-seg-btn active" data-bp-mode="one_to_one" style="flex:1">一对一按顺序分配（防关联）</button>
+          <button type="button" class="cx-seg-btn" data-bp-mode="shared" style="flex:1">全部共用同一条代理</button>
+          <button type="button" class="cx-seg-btn" data-bp-mode="direct" style="flex:1">批量解绑（恢复直连）</button>
+        </div>
+      </div>
+
+      <div id="bpOneToOnePane" style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div class="proxy-mode-tabs" role="radiogroup" aria-label="一对一代理来源">
+            <label><input type="radio" name="bpOneSource" value="paste" id="bpSourcePaste" checked>粘贴多行新代理</label>
+            <label><input type="radio" name="bpOneSource" value="pool" id="bpSourcePool">从已有代理库勾选</label>
+          </div>
+          <div id="bpProtoWrap" style="display:flex;align-items:center;gap:6px">
+            <label for="bpDefaultProto" class="muted" style="font-size:12px;margin:0">默认协议</label>
+            <select class="select" id="bpDefaultProto" style="height:28px;font-size:12px;width:auto;padding-inline:8px 26px">
+              <option value="http">HTTP</option>
+              <option value="socks5">SOCKS5</option>
+              <option value="https">HTTPS</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="bpPasteBox" class="field">
+          <textarea class="input mono" id="bpPasteLines" rows="6" dir="ltr" spellcheck="false" placeholder="每行粘贴 1 条代理（按所选窗口顺序一对一绑定，绝不重复混用）：&#10;198.11.36.187:1324:user01:pass01&#10;socks5://user02:pass02@198.11.36.188:1324&#10;curl -U &quot;user03:pass03&quot; -x &quot;isp.decodo.com:10001&quot;"></textarea>
+        </div>
+
+        <div id="bpPoolBox" class="field" hidden>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-size:12px">
+            <span class="muted">按勾选顺序与所选窗口一对一配对</span>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn small ghost" id="bpPoolPickAvail">全选可用代理</button>
+              <button type="button" class="btn small ghost" id="bpPoolClear">清空勾选</button>
+            </div>
+          </div>
+          <div id="bpPoolList" style="max-height:180px;overflow:auto;border:1px solid var(--border);border-radius:var(--r-sm);padding:6px 8px;display:flex;flex-direction:column;gap:4px"></div>
+        </div>
+
+        <div class="proxy-check-pill" id="bpMatchHint"></div>
+      </div>
+
+      <div id="bpSharedPane" style="display:flex;flex-direction:column;gap:10px" hidden>
+        <div class="field">
+          <label for="bpSharedSelect">从代理库选择要共用的通道</label>
+          <select class="select" id="bpSharedSelect"></select>
+        </div>
+        <div class="field">
+          <label for="bpSharedPaste">或直接粘贴 1 条动态轮转代理（填写后优先使用此处）</label>
+          <input class="input mono" id="bpSharedPaste" dir="ltr" spellcheck="false" placeholder="如 socks5://user:pass@gate.provider.com:10000">
+        </div>
+        <span class="hint">适用于每次请求自动轮换出口 IP 的动态代理池通道；静态独享 IP 请改用「一对一按顺序分配」。</span>
+      </div>
+
+      <div id="bpDirectPane" hidden>
+        <div class="direct-ip-card">
+          <span>将清空所选窗口绑定的代理并恢复走本机系统网络（正在打开运行的窗口会自动跳过）。</span>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="batchProxyMask">取消</button>
+      <button class="btn primary" id="bpConfirmBtn">确认更换</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 批量修改标签弹窗 -->
+<dialog class="mask" id="batchTagsMask" aria-labelledby="batchTagsTitle">
+  <div class="modal" style="width:min(460px, 95vw)">
+    <div class="head">
+      <span id="batchTagsTitle">批量修改标签</span>
+      <button class="x" data-close="batchTagsMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="hint" id="btTargetSummary"></div>
+      <div class="field">
+        <label>修改方式</label>
+        <div class="cx-seg" id="btModeBar" role="group" aria-label="标签修改方式" style="display:flex;width:100%">
+          <button type="button" class="cx-seg-btn active" data-bt-mode="append" style="flex:1">追加标签（保留原有）</button>
+          <button type="button" class="cx-seg-btn" data-bt-mode="replace" style="flex:1">替换全部标签</button>
+          <button type="button" class="cx-seg-btn" data-bt-mode="clear" style="flex:1">清空全部标签</button>
+        </div>
+      </div>
+      <div class="field" id="btInputWrap">
+        <label for="btTagsInput">标签名称（多个用逗号分隔）</label>
+        <input class="input" id="btTagsInput" placeholder="如：美区主号, 12月新批">
+        <div id="btExistingPool" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"></div>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="batchTagsMask">取消</button>
+      <button class="btn primary" id="btConfirmBtn">保存标签</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 批量修改启动网址弹窗 -->
+<dialog class="mask" id="batchStartupMask" aria-labelledby="batchStartupTitle">
+  <div class="modal" style="width:min(480px, 95vw)">
+    <div class="head">
+      <span id="batchStartupTitle">批量修改启动网址（URL）</span>
+      <button class="x" data-close="batchStartupMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="hint" id="bsTargetSummary"></div>
+      <div class="field">
+        <label for="bsPageMode">打开窗口时默认行为</label>
+        <select class="select" id="bsPageMode">
+          <option value="custom">自动打开指定网址（URL）</option>
+          <option value="default">默认启动页</option>
+          <option value="restore">恢复上次关闭前未关的标签页</option>
+          <option value="blank">空白页（about:blank）</option>
+        </select>
+      </div>
+      <div class="field" id="bsUrlsWrap">
+        <label for="bsUrlsInput">启动网址（每行 1 个，支持同时打开多个标签页）</label>
+        <textarea class="input mono" id="bsUrlsInput" rows="4" dir="ltr" spellcheck="false" placeholder="https://www.tiktok.com/&#10;https://sellercentral.amazon.com/"></textarea>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="batchStartupMask">取消</button>
+      <button class="btn primary" id="bsConfirmBtn">保存设置</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 批量切换指纹噪声档位弹窗 -->
+<dialog class="mask" id="batchNoiseMask" aria-labelledby="batchNoiseTitle">
+  <div class="modal" style="width:min(490px, 95vw)">
+    <div class="head">
+      <span id="batchNoiseTitle">批量切换指纹噪声档位</span>
+      <button class="x" data-close="batchNoiseMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:14px">
+      <div class="hint" id="bnTargetSummary"></div>
+      <div class="field">
+        <label>应用范围</label>
+        <div class="cx-seg" id="bnScopeBar" role="group" aria-label="应用范围">
+          <button type="button" class="cx-seg-btn active" data-bn-scope="selected"><span id="bnScopeSelLabel">仅已选环境</span></button>
+          <button type="button" class="cx-seg-btn" data-bn-scope="all"><span id="bnScopeAllLabel">全部存量环境</span></button>
+        </div>
+      </div>
+      <div class="field">
+        <label>默认指纹噪声档位</label>
+        <div class="cx-seg" id="bnTierBar" role="group" aria-label="默认指纹噪声档位">
+          <button type="button" class="cx-seg-btn active" data-bn-tier="stealth">高敏风控（推荐 · 无噪声）</button>
+          <button type="button" class="cx-seg-btn" data-bn-tier="isolation">多号强隔离（开噪声）</button>
+        </div>
+        <span class="hint" style="margin-top:6px">高敏风控保持原生 Canvas/Audio 渲染，可避开 FingerprintJS Pro / 支付 / 广告风控的 ML 噪声评分；多号强隔离会为同机多号叠加像素与音频微扰防哈希关联。</span>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
+        <input type="checkbox" id="bnSyncDefault" checked>
+        <span>同步设为新建窗口默认档位</span>
+      </label>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="batchNoiseMask">取消</button>
+      <button class="btn primary" id="bnConfirmBtn">保存设置</button>
+    </div>
+  </div>
+</dialog>
+

@@ -1,0 +1,285 @@
+<!-- 文本输入弹窗 -->
+<dialog class="mask" id="promptMask" aria-labelledby="promptTitle">
+  <div class="modal" style="width:420px">
+    <div class="head"><span id="promptTitle">输入</span><button class="x" data-close="promptMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single">
+      <div class="field"><label id="promptLabel" for="promptInput">内容</label><input class="input" id="promptInput" aria-describedby="promptHint"></div>
+      <div class="field" id="promptHintWrap" style="margin-top:8px"><div class="hint" id="promptHint"></div></div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="promptMask">取消</button>
+      <button class="btn primary" id="promptOk">确定</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 选择弹窗 -->
+<dialog class="mask" id="chooseMask" aria-labelledby="chooseTitle">
+  <div class="modal" style="width:420px">
+    <div class="head"><span id="chooseTitle">选择</span><button class="x" data-close="chooseMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single">
+      <div class="field">
+        <label id="chooseLabel" for="chooseSelect">选项</label>
+        <select class="select" id="chooseSelect"></select>
+        <div class="choose-multi-list" id="chooseMulti" hidden></div>
+      </div>
+      <div class="field" id="chooseExtra" style="margin-top:8px;display:none"><label for="chooseInput">新分组名称</label><input class="input" id="chooseInput" placeholder="留空则使用所选分组"></div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="chooseMask">取消</button>
+      <button class="btn primary" id="chooseOk">确定</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 确认弹窗 -->
+<dialog class="mask" id="confirmMask" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+  <div class="modal" style="width:400px">
+    <div class="head"><span id="confirmTitle">确认</span><button class="x" data-close="confirmMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button></div>
+    <div class="body single"><div id="confirmText" class="muted" style="line-height:1.65"></div></div>
+    <div class="foot">
+      <button class="btn" data-close="confirmMask">取消</button>
+      <button class="btn primary" id="confirmOk">确定</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 多窗口群控同步器（AdsPower 风格 Synchronizer） -->
+<dialog class="mask" id="syncMask" aria-labelledby="syncModalTitle">
+  <div class="modal" style="width:min(680px, 95vw)">
+    <div class="head">
+      <span id="syncModalTitle">多窗口同步器与群控分发（Synchronizer）</span>
+      <button class="x" data-close="syncMask" aria-label="关闭同步器"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 12px;border-radius:9px;background:var(--panel-2);border:1px solid var(--border)">
+        <div>
+          <strong id="syncStateBadge">实时主从同步：未开启</strong>
+          <div class="hint" id="syncStateSub">在主控窗口内的点击、滚轮、输入与网址跳转会实时同步到所有受控窗口。</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn small" type="button" id="syncTileGridBtn">宫格平铺运行窗口</button>
+          <button class="btn small primary" type="button" id="syncToggleBtn">开启实时同步</button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="field">
+          <label for="syncMasterSelect">主控窗口（Master · 须已打开）</label>
+          <select class="select" id="syncMasterSelect"></select>
+        </div>
+        <div class="field">
+          <label>同步项勾选</label>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;min-height:32px;align-items:center;font-size:12.5px">
+            <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="syncOptUrl" checked>网址跳转</label>
+            <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="syncOptClick" checked>鼠标点击</label>
+            <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="syncOptScroll" checked>页面滚轮</label>
+            <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" id="syncOptKey" checked>输入与按键</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>被控窗口（Followers · 勾选参与同步或群控广播的运行中窗口）</label>
+        <div id="syncFollowersBox" style="max-height:130px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:5px"></div>
+      </div>
+
+      <div style="border-top:1px solid var(--border-soft);padding-top:12px;display:flex;flex-direction:column;gap:10px">
+        <strong style="font-size:13px">群控广播动作（支持独立剪贴板逐窗口差异化仿真输入）</strong>
+        <div class="field-row">
+          <input class="input" id="syncBroadcastUrl" aria-label="同步打开的网址" style="flex:1" dir="ltr" spellcheck="false" placeholder="输入网址（如 https://x.com/home）一键在全部勾选窗口同步打开">
+          <button class="btn small" type="button" id="syncGoUrlBtn">同步打开网址</button>
+        </div>
+        <div class="field">
+          <label for="syncBroadcastText">仿真人工打字内容（若选「逐窗口分发不同文案」，每行对应 1 个窗口，防止多号文案雷同）</label>
+          <textarea class="input" id="syncBroadcastText" rows="3" placeholder="第 1 个窗口输入的文案&#10;第 2 个窗口输入的文案"></textarea>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between">
+          <input class="input" id="syncTargetSelector" aria-label="输入目标 CSS 选择器" style="flex:1;min-width:210px" dir="ltr" spellcheck="false" placeholder="CSS 选择器（留空输至当前焦点）">
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn small" type="button" id="syncTypeSameBtn">全窗口仿真输入相同文案</button>
+            <button class="btn small primary" type="button" id="syncTypeUniqueBtn">逐窗口分发不同文案</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="syncMask">关闭面板</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 全局与分组书签预设管理 -->
+<dialog class="mask" id="bookmarksMask" aria-labelledby="bookmarksModalTitle">
+  <div class="modal" style="width:min(700px, 95vw)">
+    <div class="head">
+      <span id="bookmarksModalTitle">全局与分组书签预设（启动窗口自动挂载书签栏）</span>
+      <button class="x" data-close="bookmarksMask" aria-label="关闭书签管理"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <p class="hint" style="margin:0">添加的书签会在窗口启动时无损同步至浏览器书签栏（同时完整保留你在窗口内手动收藏的书签）。</p>
+      <div style="display:grid;grid-template-columns:1.1fr 1.8fr 0.9fr 1fr auto;gap:6px;align-items:end">
+        <div class="field"><label for="bmTitle">名称</label><input class="input" id="bmTitle" autocomplete="off" placeholder="TikTok 创作者后台"></div>
+        <div class="field"><label for="bmUrl">网址</label><input class="input" id="bmUrl" dir="ltr" autocomplete="off" spellcheck="false" placeholder="https://tiktok.com/creator"></div>
+        <div class="field"><label for="bmFolder">文件夹（可选）</label><input class="input" id="bmFolder" autocomplete="off" placeholder="社媒后台"></div>
+        <div class="field"><label for="bmGroup">适用范围</label><select class="select" id="bmGroup"><option value="">全部窗口</option></select></div>
+        <button class="btn primary" type="button" id="bmAddBtn">添加</button>
+      </div>
+      <details style="border:1px solid var(--border-soft);border-radius:8px;padding:8px 10px">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--muted)">批量导入书签（支持浏览器导出的 bookmarks.html 或「名称 | 网址」每行一条）</summary>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+          <textarea class="input" id="bmBulkText" aria-label="批量导入书签内容" rows="3" spellcheck="false" placeholder="X 创作者后台 | https://x.com/home&#10;Meta Business | https://business.facebook.com/"></textarea>
+          <div style="display:flex;justify-content:flex-end"><button class="btn small primary" type="button" id="bmBulkImportBtn">批量导入</button></div>
+        </div>
+      </details>
+      <div id="bmListWrap" style="max-height:240px;overflow:auto;border:1px solid var(--border);border-radius:8px">
+        <table class="grid" style="min-width:100%">
+          <thead><tr><th>书签名称</th><th>网址</th><th>文件夹 / 范围</th><th style="width:72px">操作</th></tr></thead>
+          <tbody id="bmRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="bookmarksMask">完成</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 单窗口仿真人工粘贴（Paste as Human Typing） -->
+<dialog class="mask" id="pasteHumanMask" aria-labelledby="pasteHumanTitle">
+  <div class="modal" style="width:480px">
+    <div class="head">
+      <span id="pasteHumanTitle">仿真人工输入（规避 Ctrl+V 粘贴检测）</span>
+      <button class="x" data-close="pasteHumanMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:10px">
+      <div class="hint">请先在目标浏览器窗口内点击要输入的文本框（或指定下方选择器），系统将按真人击键停留与双字母组节奏逐字敲入。</div>
+      <div class="field">
+        <label for="phText">要仿真敲入的文本内容</label>
+        <textarea class="input" id="phText" rows="4" placeholder="粘贴需要逐字输入的帖子文案、简介或验证码…"></textarea>
+      </div>
+      <div class="field">
+        <label for="phSelector">目标元素选择器（可选，留空直接输入到窗口当前光标焦点处）</label>
+        <input class="input" id="phSelector" dir="ltr" spellcheck="false" placeholder="例如 textarea 或 [contenteditable=&quot;true&quot;]">
+      </div>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px"><input type="checkbox" id="phSubmit">输入完毕后自动按回车提交</label>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="pasteHumanMask">取消</button>
+      <button class="btn primary" id="phConfirmBtn">开始仿真输入</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Cookie Robot 自动养号预热 -->
+<dialog class="mask" id="warmupMask" aria-labelledby="warmupModalTitle">
+  <div class="modal" style="width:500px">
+    <div class="head">
+      <span id="warmupModalTitle">Cookie Robot 自动养号预热</span>
+      <button class="x" data-close="warmupMask" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:10px">
+      <div class="hint" id="warmupTargetHint">自动访问高权重日常站点并执行拟人阅读停留与惯性滚动，为新社媒环境积累自然的本地 Cookie 与浏览记录。</div>
+      <div class="field">
+        <label for="wuPreset">预设站点池</label>
+        <select class="select" id="wuPreset">
+          <option value="social_global">海外社媒通用池（Wikipedia / BBC / Reddit / YouTube / IMDb）</option>
+          <option value="ecommerce_us">北美电商消费池（NYTimes / Amazon / eBay / BestBuy）</option>
+          <option value="tech_creator">科技创作者池（HN / GitHub / StackOverflow / Medium）</option>
+          <option value="custom">自定义预热网址列表</option>
+        </select>
+      </div>
+      <div class="field" id="wuCustomWrap" hidden>
+        <label for="wuUrls">自定义预热网址（每行一个 http:// 或 https://）</label>
+        <textarea class="input" id="wuUrls" rows="4" dir="ltr" spellcheck="false" placeholder="https://www.wikipedia.org/&#10;https://www.reddit.com/"></textarea>
+      </div>
+      <div class="field">
+        <label for="wuDwell">每站点基准阅读停留秒数</label>
+        <input class="input" id="wuDwell" type="number" min="1" max="15" step="0.5" value="2.5">
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" data-close="warmupMask">取消</button>
+      <button class="btn primary" id="wuStartBtn">开始养号预热</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="mask live-view-dialog" id="liveViewMask" aria-labelledby="liveViewName">
+  <div class="modal">
+    <div class="live-tabstrip-bar">
+      <div class="live-env-chip" title="当前内嵌操控环境">
+        <span class="live-status-dot" id="liveViewStatus"><i></i><span hidden>连接中…</span></span>
+        <strong id="liveViewName">内嵌视口</strong>
+      </div>
+      <div class="live-tabs" id="liveTabsBar"></div>
+      <button type="button" class="live-win-close" id="liveViewCloseBtn" title="关闭视口 (Esc)" aria-label="关闭内嵌视口"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="live-toolbar">
+      <div class="live-nav-cluster">
+        <button type="button" class="live-icon-btn" id="liveBackBtn" title="后退" aria-label="后退"><svg class="i"><use href="#i-left"/></svg></button>
+        <button type="button" class="live-icon-btn" id="liveFwdBtn" title="前进" aria-label="前进"><svg class="i"><use href="#i-right"/></svg></button>
+        <button type="button" class="live-icon-btn" id="liveReloadBtn" title="刷新页面" aria-label="刷新"><svg class="i"><use href="#i-refresh"/></svg></button>
+      </div>
+      <div class="live-omnibox">
+        <svg class="i live-omnibox-ico" aria-hidden="true"><use id="liveUrlIconUse" href="#i-lock"/></svg>
+        <input type="text" class="live-url-input" id="liveUrlInput" dir="ltr" spellcheck="false" placeholder="输入网址或搜索词，按 Enter 访问…">
+        <button type="button" class="live-omnibox-go" id="liveGoBtn" title="前往网址" aria-label="前往"><svg class="i"><use href="#i-arrow-up-right"/></svg></button>
+      </div>
+      <div class="live-tools">
+        <button type="button" class="live-tool-btn" id="liveFitBtn" title="将后台浏览器调整为 1280×840 标准宽屏"><svg class="i"><use href="#i-expand"/></svg><span>宽屏</span></button>
+        <button type="button" class="live-tool-btn" id="livePasteBtn" title="向当前焦点输入框直接粘贴文本（支持中文、密码、验证码）"><svg class="i"><use href="#i-copy"/></svg><span>粘贴</span></button>
+        <span class="live-tool-sep" aria-hidden="true"></span>
+        <button type="button" class="live-tool-btn" id="liveMinHostBtn" title="收起外部桌面窗口，仅在 Moltskin 内操控"><svg class="i"><use href="#i-panel-right"/></svg><span>收起桌面窗</span></button>
+        <button type="button" class="live-tool-btn" id="liveRestoreHostBtn" hidden title="恢复显示外部桌面窗口"><svg class="i"><use href="#i-window"/></svg><span>显示桌面窗</span></button>
+      </div>
+    </div>
+    <div class="live-stage" id="liveStage">
+      <canvas class="live-canvas" id="liveViewCanvas" tabindex="0" width="1280" height="800"></canvas>
+      <div class="live-ai-aura" id="liveStageAiAura" aria-hidden="true"></div>
+      <div class="live-ai-dock" id="liveStageAiPill" hidden aria-live="polite">
+        <span class="live-ai-spinner" aria-hidden="true"></span>
+        <div class="live-ai-dock-copy">
+          <div class="live-ai-dock-title" id="liveStageAiTitle" data-no-i18n>Moltskin Agent</div>
+          <div class="live-ai-dock-sub" id="liveStageAiText" data-no-i18n>Agent Active</div>
+        </div>
+        <div class="live-ai-dock-actions">
+          <button type="button" class="live-ai-btn" id="liveAiTakeoverBtn" data-no-i18n>Take Over</button>
+          <button type="button" class="live-ai-btn danger" id="liveAiStopBtn" data-no-i18n>Stop</button>
+        </div>
+      </div>
+      <div class="ai-cursor-layer" id="liveStageCursorLayer"></div>
+      <textarea class="live-ime-proxy" id="liveImeProxy" aria-hidden="true"></textarea>
+      <div class="live-empty" id="liveEmptyState" hidden>
+        <div class="live-empty-card">
+          <div class="live-loop-page" id="liveLoopPage" aria-hidden="true">
+            <div class="live-loop-top">
+              <div class="live-loop-url"></div>
+              <div class="live-loop-bar"></div>
+            </div>
+            <div class="live-loop-body">
+              <div class="live-skel hero"></div>
+              <div class="live-loop-cols">
+                <div class="live-skel card-s"></div>
+                <div class="live-skel card-s"></div>
+              </div>
+              <div class="live-skel line-1"></div>
+              <div class="live-skel line-2"></div>
+            </div>
+          </div>
+          <div class="live-empty-meta">
+            <div class="live-empty-title" id="liveEmptyText">正在同步浏览器实时画面…</div>
+            <div class="live-empty-sub" id="liveEmptySub">正在建立本地低延迟投屏通道</div>
+          </div>
+          <button type="button" class="live-retry-btn" id="liveRetryBtn" hidden>重新连接</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<input type="file" id="importFile" accept="application/json,.json" hidden>
+<input type="file" id="extFile" accept=".crx,.zip,application/x-chrome-extension,application/zip" hidden>
+<input type="file" id="restoreFile" accept=".zip,application/zip" hidden>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+

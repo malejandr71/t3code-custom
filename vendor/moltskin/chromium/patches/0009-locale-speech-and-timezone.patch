@@ -1,0 +1,622 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] Locale, ICU/Windows timezone & SpeechSynthesis voice alignment
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/base/i18n/icu_util.cc b/base/i18n/icu_util.cc
+index ebcbcaade9..1173aa8901 100644
+--- a/base/i18n/icu_util.cc
++++ b/base/i18n/icu_util.cc
+@@ -59,12 +59,13 @@
+ #include "base/fuchsia/intl_profile_watcher.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_WIN)
+ #include "third_party/icu/source/common/unicode/unistr.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || \
+-    BUILDFLAG(IS_CHROMEOS) || (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS))
++    BUILDFLAG(IS_CHROMEOS) || (BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CASTOS)) || \
++    BUILDFLAG(IS_WIN)
+ #include "third_party/icu/source/i18n/unicode/timezone.h"
+ #endif
+ 
+@@ -343,6 +344,21 @@ void InitializeIcuTimeZone() {
+   // cache in ICU has to be populated on starting up.
+   // See TimeZoneMonitorLinux::NotifyClientsFromImpl().
+   std::unique_ptr<icu::TimeZone> zone(icu::TimeZone::createDefault());
++#elif BUILDFLAG(IS_WIN)
++  // Moltskin: ICU on Windows always reads the operating system time zone and
++  // ignores TZ. Honour the per-profile TZ passed by the launcher so Date and
++  // Intl match the declared fingerprint, like the POSIX builds.
++  std::unique_ptr<base::Environment> environment(base::Environment::Create());
++  if (environment) {
++    std::optional<std::string> zone_id = environment->GetVar("TZ");
++    if (zone_id && !zone_id->empty()) {
++      std::unique_ptr<icu::TimeZone> zone(
++          icu::TimeZone::createTimeZone(icu::UnicodeString::fromUTF8(*zone_id)));
++      if (*zone != icu::TimeZone::getUnknown()) {
++        icu::TimeZone::adoptDefault(zone.release());
++      }
++    }
++  }
+ #endif  // BUILDFLAG(IS_FUSCHIA)
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/speech/speech_synthesis.cc b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+index 6c5b40a313..221e6744c4 100644
+--- a/third_party/blink/renderer/modules/speech/speech_synthesis.cc
++++ b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+@@ -25,9 +25,16 @@
+ 
+ #include "third_party/blink/renderer/modules/speech/speech_synthesis.h"
+ 
++#include "third_party/blink/public/common/moltskin_brand.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
++
++#include <optional>
++#include <string>
+ #include <tuple>
+ 
++#include "base/command_line.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -47,6 +54,283 @@
+ 
+ namespace blink {
+ 
++namespace {
++
++struct MoltskinVoiceSpec {
++  const char* name;
++};
++
++constexpr MoltskinVoiceSpec kEnglishUsVoices[] = {
++    {"Microsoft David - English (United States)"},
++    {"Microsoft Zira - English (United States)"},
++    {"Microsoft Mark - English (United States)"},
++};
++constexpr MoltskinVoiceSpec kEnglishGbVoices[] = {
++    {"Microsoft George - English (United Kingdom)"},
++    {"Microsoft Hazel - English (United Kingdom)"},
++};
++constexpr MoltskinVoiceSpec kJapaneseVoices[] = {
++    {"Microsoft Haruka - Japanese (Japan)"},
++    {"Microsoft Ichiro - Japanese (Japan)"},
++};
++constexpr MoltskinVoiceSpec kGermanVoices[] = {
++    {"Microsoft Hedda - German (Germany)"},
++    {"Microsoft Stefan - German (Germany)"},
++};
++constexpr MoltskinVoiceSpec kFrenchVoices[] = {
++    {"Microsoft Hortense - French (France)"},
++    {"Microsoft Paul - French (France)"},
++};
++constexpr MoltskinVoiceSpec kChineseVoices[] = {
++    {"Microsoft Huihui - Chinese (Simplified, PRC)"},
++    {"Microsoft Yaoyao - Chinese (Simplified, PRC)"},
++};
++constexpr MoltskinVoiceSpec kChineseTwVoices[] = {
++    {"Microsoft Hanhan - Chinese (Traditional, Taiwan)"},
++    {"Microsoft Yating - Chinese (Traditional, Taiwan)"},
++};
++constexpr MoltskinVoiceSpec kKoreanVoices[] = {
++    {"Microsoft Heami - Korean (Korea)"},
++};
++constexpr MoltskinVoiceSpec kSpanishVoices[] = {
++    {"Microsoft Helena - Spanish (Spain)"},
++    {"Microsoft Pablo - Spanish (Spain)"},
++};
++constexpr MoltskinVoiceSpec kPortugueseBrVoices[] = {
++    {"Microsoft Maria - Portuguese (Brazil)"},
++    {"Microsoft Daniel - Portuguese (Brazil)"},
++};
++constexpr MoltskinVoiceSpec kItalianVoices[] = {
++    {"Microsoft Elsa - Italian (Italy)"},
++    {"Microsoft Cosimo - Italian (Italy)"},
++};
++constexpr MoltskinVoiceSpec kRussianVoices[] = {
++    {"Microsoft Irina - Russian (Russia)"},
++    {"Microsoft Pavel - Russian (Russia)"},
++};
++constexpr MoltskinVoiceSpec kDutchVoices[] = {
++    {"Microsoft Frank - Dutch (Netherlands)"},
++};
++constexpr MoltskinVoiceSpec kPolishVoices[] = {
++    {"Microsoft Paulina - Polish (Poland)"},
++    {"Microsoft Adam - Polish (Poland)"},
++};
++constexpr MoltskinVoiceSpec kTurkishVoices[] = {
++    {"Microsoft Tolga - Turkish (Turkey)"},
++};
++constexpr MoltskinVoiceSpec kVietnameseVoices[] = {
++    {"Microsoft An - Vietnamese (Vietnam)"},
++};
++constexpr MoltskinVoiceSpec kThaiVoices[] = {
++    {"Microsoft Pattara - Thai (Thailand)"},
++};
++constexpr MoltskinVoiceSpec kIndonesianVoices[] = {
++    {"Microsoft Andika - Indonesian (Indonesia)"},
++};
++constexpr MoltskinVoiceSpec kArabicVoices[] = {
++    {"Microsoft Naayf - Arabic (Saudi Arabia)"},
++};
++
++std::optional<std::string> GetMoltskinSpeechLanguage() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  std::string language;
++  if (command_line->HasSwitch(switches::kMoltskinSpeechVoices)) {
++    language =
++        command_line->GetSwitchValueASCII(switches::kMoltskinSpeechVoices);
++  }
++  if (language.empty()) {
++    return std::nullopt;
++  }
++  return language;
++}
++
++bool IsMoltskinSpeechFactoryOnly() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  return command_line &&
++         command_line->HasSwitch(switches::kMoltskinSpeechFactoryOnly);
++}
++
++std::optional<std::string> GetMoltskinLocaleLanguage() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinLocale)) {
++    return std::nullopt;
++  }
++  std::string locale =
++      command_line->GetSwitchValueASCII(switches::kMoltskinLocale);
++  if (locale.empty()) {
++    return std::nullopt;
++  }
++  return locale;
++}
++
++std::string NormalizeLangTag(const std::string& raw) {
++  std::string out;
++  out.reserve(raw.size());
++  for (char c : raw) {
++    if (c == '_') {
++      out.push_back('-');
++    } else if (c >= 'A' && c <= 'Z') {
++      out.push_back(static_cast<char>(c - 'A' + 'a'));
++    } else {
++      out.push_back(c);
++    }
++  }
++  return out;
++}
++
++const char* PreferredHostVoiceNameForLocale(const std::string& norm_locale) {
++  if (norm_locale == "en-us") return "samantha";
++  if (norm_locale == "en-gb") return "daniel";
++  if (norm_locale == "en-au") return "karen";
++  if (norm_locale == "ja-jp") return "kyoko";
++  if (norm_locale == "de-de") return "anna";
++  if (norm_locale == "fr-fr") return "thomas";
++  if (norm_locale == "zh-cn") return "tingting";
++  if (norm_locale == "zh-tw") return "meijia";
++  if (norm_locale == "zh-hk") return "sinji";
++  if (norm_locale == "ko-kr") return "yuna";
++  if (norm_locale == "es-es") return "mónica";
++  if (norm_locale == "es-mx") return "paulina";
++  if (norm_locale == "pt-br") return "luciana";
++  if (norm_locale == "it-it") return "alice";
++  if (norm_locale == "ru-ru") return "milena";
++  return nullptr;
++}
++
++void AlignHostDefaultVoiceToLocale(
++    const std::string& locale,
++    Vector<mojom::blink::SpeechSynthesisVoicePtr>* voices) {
++  if (!voices || voices->empty()) {
++    return;
++  }
++  const std::string target = NormalizeLangTag(locale);
++  const size_t dash = target.find('-');
++  const std::string primary =
++      dash == std::string::npos ? target : target.substr(0, dash);
++  const char* preferred_name = PreferredHostVoiceNameForLocale(target);
++
++  std::optional<wtf_size_t> exact_preferred;
++  std::optional<wtf_size_t> exact_local;
++  std::optional<wtf_size_t> exact_any;
++  std::optional<wtf_size_t> primary_local;
++  std::optional<wtf_size_t> primary_any;
++
++  for (wtf_size_t i = 0; i < voices->size(); ++i) {
++    const auto& v = (*voices)[i];
++    const std::string vlang = NormalizeLangTag(v->lang.Utf8());
++    const size_t vdash = vlang.find('-');
++    const std::string vprimary =
++        vdash == std::string::npos ? vlang : vlang.substr(0, vdash);
++
++    if (vlang == target) {
++      if (preferred_name && !exact_preferred.has_value()) {
++        std::string vname = NormalizeLangTag(v->name.Utf8());
++        if (vname == preferred_name ||
++            vname.find(preferred_name) != std::string::npos) {
++          exact_preferred = i;
++        }
++      }
++      if (v->is_local_service && !exact_local.has_value()) {
++        exact_local = i;
++      }
++      if (!exact_any.has_value()) {
++        exact_any = i;
++      }
++    } else if (!primary.empty() && vprimary == primary) {
++      if (v->is_local_service && !primary_local.has_value()) {
++        primary_local = i;
++      }
++      if (!primary_any.has_value()) {
++        primary_any = i;
++      }
++    }
++  }
++
++  const std::optional<wtf_size_t> chosen =
++      exact_preferred ? exact_preferred
++                      : (exact_local ? exact_local
++                                     : (exact_any ? exact_any
++                                                  : (primary_local
++                                                         ? primary_local
++                                                         : primary_any)));
++  if (!chosen.has_value()) {
++    return;
++  }
++  for (wtf_size_t i = 0; i < voices->size(); ++i) {
++    (*voices)[i]->is_default = (i == *chosen);
++  }
++}
++
++template <size_t N>
++void AppendMoltskinSpeechVoices(
++    const MoltskinVoiceSpec (&specs)[N],
++    const std::string& language,
++    Vector<mojom::blink::SpeechSynthesisVoicePtr>* result) {
++  size_t index = 0;
++  for (const MoltskinVoiceSpec& spec : specs) {
++    auto voice = mojom::blink::SpeechSynthesisVoice::New();
++    voice->name = String::FromUtf8(spec.name);
++    voice->voice_uri = voice->name;
++    voice->lang = String::FromUtf8(language);
++    voice->is_local_service = true;
++    voice->is_default = index == 0;
++    result->push_back(std::move(voice));
++    ++index;
++  }
++}
++
++Vector<mojom::blink::SpeechSynthesisVoicePtr> BuildMoltskinSpeechVoices(
++    const std::string& language) {
++  const std::string norm = NormalizeLangTag(language);
++  Vector<mojom::blink::SpeechSynthesisVoicePtr> result;
++  if (norm == "en-us") {
++    AppendMoltskinSpeechVoices(kEnglishUsVoices, "en-US", &result);
++  } else if (norm == "en-gb") {
++    AppendMoltskinSpeechVoices(kEnglishGbVoices, "en-GB", &result);
++  } else if (norm == "ja-jp") {
++    AppendMoltskinSpeechVoices(kJapaneseVoices, "ja-JP", &result);
++  } else if (norm == "de-de") {
++    AppendMoltskinSpeechVoices(kGermanVoices, "de-DE", &result);
++  } else if (norm == "fr-fr") {
++    AppendMoltskinSpeechVoices(kFrenchVoices, "fr-FR", &result);
++  } else if (norm == "zh-cn") {
++    AppendMoltskinSpeechVoices(kChineseVoices, "zh-CN", &result);
++  } else if (norm == "zh-tw" || norm == "zh-hk") {
++    AppendMoltskinSpeechVoices(kChineseTwVoices, "zh-TW", &result);
++  } else if (norm == "ko-kr") {
++    AppendMoltskinSpeechVoices(kKoreanVoices, "ko-KR", &result);
++  } else if (norm == "es-es" || norm.starts_with("es-")) {
++    AppendMoltskinSpeechVoices(kSpanishVoices, "es-ES", &result);
++  } else if (norm == "pt-br" || norm.starts_with("pt-")) {
++    AppendMoltskinSpeechVoices(kPortugueseBrVoices, "pt-BR", &result);
++  } else if (norm == "it-it") {
++    AppendMoltskinSpeechVoices(kItalianVoices, "it-IT", &result);
++  } else if (norm == "ru-ru") {
++    AppendMoltskinSpeechVoices(kRussianVoices, "ru-RU", &result);
++  } else if (norm == "nl-nl") {
++    AppendMoltskinSpeechVoices(kDutchVoices, "nl-NL", &result);
++  } else if (norm == "pl-pl") {
++    AppendMoltskinSpeechVoices(kPolishVoices, "pl-PL", &result);
++  } else if (norm == "tr-tr") {
++    AppendMoltskinSpeechVoices(kTurkishVoices, "tr-TR", &result);
++  } else if (norm == "vi-vn") {
++    AppendMoltskinSpeechVoices(kVietnameseVoices, "vi-VN", &result);
++  } else if (norm == "th-th") {
++    AppendMoltskinSpeechVoices(kThaiVoices, "th-TH", &result);
++  } else if (norm == "id-id") {
++    AppendMoltskinSpeechVoices(kIndonesianVoices, "id-ID", &result);
++  } else if (norm == "ar-sa" || norm.starts_with("ar-")) {
++    AppendMoltskinSpeechVoices(kArabicVoices, "ar-SA", &result);
++  } else {
++    // Always synthesize a safe Windows voice list rather than returning empty
++    // and leaking host OS voices on an unrecognized locale tag.
++    AppendMoltskinSpeechVoices(kEnglishUsVoices, "en-US", &result);
++  }
++  return result;
++}
++
++}  // namespace
++
+ const char SpeechSynthesis::kSupplementName[] = "SpeechSynthesis";
+ 
+ 
+@@ -82,8 +366,217 @@ SpeechSynthesis::SpeechSynthesis(LocalDOMWindow& window)
+       receiver_(this, &window),
+       mojom_synthesis_(&window) {}
+ 
++Vector<mojom::blink::SpeechSynthesisVoicePtr> BuildAndroidGoogleVoices(
++    const std::string& locale) {
++  struct VoiceSpec {
++    const char* name;
++    const char* lang;
++  };
++  static constexpr VoiceSpec kAndroidVoices[] = {
++      {"Google US English", "en-US"},
++      {"Google UK English Female", "en-GB"},
++      {"Google UK English Male", "en-GB"},
++      {"Google español", "es-ES"},
++      {"Google français", "fr-FR"},
++      {"Google Deutsch", "de-DE"},
++      {"Google italiano", "it-IT"},
++      {"Google 日本語", "ja-JP"},
++      {"Google 한국의", "ko-KR"},
++      {"Google 普通话（中国大陆）", "zh-CN"},
++      {"Google 國語（臺灣）", "zh-TW"},
++      {"Google português do Brasil", "pt-BR"},
++      {"Google русский", "ru-RU"},
++      {"Google Nederlands", "nl-NL"},
++      {"Google polski", "pl-PL"},
++      {"Google Türkçe", "tr-TR"},
++      {"Google Tiếng Việt", "vi-VN"},
++      {"Google ไทย", "th-TH"},
++      {"Google Bahasa Indonesia", "id-ID"},
++      {"Google العربية", "ar-SA"},
++  };
++  const std::string target = NormalizeLangTag(locale);
++  const std::string target_base = target.substr(0, target.find('-'));
++  Vector<mojom::blink::SpeechSynthesisVoicePtr> out;
++  std::optional<wtf_size_t> exact_idx;
++  std::optional<wtf_size_t> base_idx;
++  wtf_size_t i = 0;
++  for (const auto& spec : kAndroidVoices) {
++    auto v = mojom::blink::SpeechSynthesisVoice::New();
++    v->name = String::FromUtf8(spec.name);
++    v->lang = String::FromUtf8(spec.lang);
++    v->voice_uri = v->name;
++    v->is_local_service = true;
++    v->is_default = false;
++    const std::string v_lang = NormalizeLangTag(spec.lang);
++    const std::string v_base = v_lang.substr(0, v_lang.find('-'));
++    if (!exact_idx.has_value() && v_lang == target) {
++      exact_idx = i;
++    } else if (!base_idx.has_value() && v_base == target_base) {
++      base_idx = i;
++    }
++    out.push_back(std::move(v));
++    ++i;
++  }
++  const wtf_size_t chosen = exact_idx.value_or(base_idx.value_or(0));
++  if (chosen < out.size()) {
++    out[chosen]->is_default = true;
++  }
++  return out;
++}
++
++Vector<mojom::blink::SpeechSynthesisVoicePtr> BuildAppleSpeechVoices(
++    const std::string& locale,
++    bool is_ios) {
++  struct VoiceSpec {
++    const char* name;
++    const char* lang;
++  };
++  static constexpr VoiceSpec kAppleVoices[] = {
++      {"Samantha", "en-US"},
++      {"Daniel", "en-GB"},
++      {"Karen", "en-AU"},
++      {"Kyoko", "ja-JP"},
++      {"Anna", "de-DE"},
++      {"Thomas", "fr-FR"},
++      {"Tingting", "zh-CN"},
++      {"Meijia", "zh-TW"},
++      {"Yuna", "ko-KR"},
++      {"Mónica", "es-ES"},
++      {"Luciana", "pt-BR"},
++      {"Alice", "it-IT"},
++      {"Milena", "ru-RU"},
++      {"Xander", "nl-NL"},
++      {"Zosia", "pl-PL"},
++      {"Yelda", "tr-TR"},
++      {"Linh", "vi-VN"},
++      {"Kanya", "th-TH"},
++      {"Damayanti", "id-ID"},
++      {"Majed", "ar-SA"},
++  };
++  Vector<mojom::blink::SpeechSynthesisVoicePtr> out;
++  for (const auto& spec : kAppleVoices) {
++    auto v = mojom::blink::SpeechSynthesisVoice::New();
++    v->name = String::FromUtf8(spec.name);
++    v->lang = String::FromUtf8(spec.lang);
++    v->voice_uri = is_ios ? v->name : String::FromUtf8(spec.name);
++    v->is_local_service = true;
++    v->is_default = false;
++    out.push_back(std::move(v));
++  }
++  if (!out.empty()) {
++    out[0]->is_default = true;
++    AlignHostDefaultVoiceToLocale(locale, &out);
++  }
++  return out;
++}
++
++void AppendChromeDesktopGoogleVoices(
++    Vector<mojom::blink::SpeechSynthesisVoicePtr>* out) {
++  if (!out) {
++    return;
++  }
++  for (const auto& existing : *out) {
++    if (existing && existing->name == "Google US English") {
++      return;
++    }
++  }
++  struct VoiceSpec {
++    const char* name;
++    const char* lang;
++  };
++  static constexpr VoiceSpec kChromeGoogleVoices[] = {
++      {"Google Deutsch", "de-DE"},
++      {"Google US English", "en-US"},
++      {"Google UK English Female", "en-GB"},
++      {"Google UK English Male", "en-GB"},
++      {"Google español", "es-ES"},
++      {"Google español de Estados Unidos", "es-US"},
++      {"Google français", "fr-FR"},
++      {"Google हिन्दी", "hi-IN"},
++      {"Google Bahasa Indonesia", "id-ID"},
++      {"Google italiano", "it-IT"},
++      {"Google 日本語", "ja-JP"},
++      {"Google 한국의", "ko-KR"},
++      {"Google Nederlands", "nl-NL"},
++      {"Google polski", "pl-PL"},
++      {"Google português do Brasil", "pt-BR"},
++      {"Google русский", "ru-RU"},
++      {"Google\xC2\xA0普通话（中国大陆）", "zh-CN"},
++      {"Google\xC2\xA0粤語（香港）", "zh-HK"},
++      {"Google 國語（臺灣）", "zh-TW"},
++  };
++  for (const auto& spec : kChromeGoogleVoices) {
++    auto v = mojom::blink::SpeechSynthesisVoice::New();
++    v->name = String::FromUtf8(spec.name);
++    v->voice_uri = v->name;
++    v->lang = String::FromUtf8(spec.lang);
++    v->is_local_service = false;
++    v->is_default = false;
++    out->push_back(std::move(v));
++  }
++}
++
+ void SpeechSynthesis::OnSetVoiceList(
+     Vector<mojom::blink::SpeechSynthesisVoicePtr> mojom_voices) {
++  const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++  const std::optional<std::string> locale = GetMoltskinLocaleLanguage();
++#if BUILDFLAG(IS_WIN)
++  constexpr std::string_view kHostOs = "windows";
++#elif BUILDFLAG(IS_MAC)
++  constexpr std::string_view kHostOs = "macos";
++#elif BUILDFLAG(IS_LINUX)
++  constexpr std::string_view kHostOs = "linux";
++#elif BUILDFLAG(IS_ANDROID)
++  constexpr std::string_view kHostOs = "android";
++#else
++  constexpr std::string_view kHostOs = "ios";
++#endif
++  const bool cross_os =
++      platform.has_value() && platform->platform != kHostOs;
++
++  if (const std::optional<std::string> language = GetMoltskinSpeechLanguage()) {
++    mojom_voices = BuildMoltskinSpeechVoices(*language);
++  } else if (platform && platform->platform == "android") {
++    mojom_voices = BuildAndroidGoogleVoices(locale.value_or("en-US"));
++  } else if (platform && platform->platform == "ios" && cross_os) {
++    mojom_voices = BuildAppleSpeechVoices(locale.value_or("en-US"), true);
++  } else if (platform && platform->platform == "macos" && cross_os) {
++    mojom_voices = BuildAppleSpeechVoices(locale.value_or("en-US"), false);
++  } else if (platform && platform->platform == "windows" && cross_os) {
++    mojom_voices = BuildMoltskinSpeechVoices(locale.value_or("en-US"));
++  } else if (platform && platform->platform == "linux" && cross_os) {
++    // Stock Linux Chrome without speech-dispatcher reports an empty voice list;
++    // never leak Windows Microsoft or macOS Apple voices onto a Linux profile.
++    mojom_voices.clear();
++  } else if (IsMoltskinSpeechFactoryOnly()) {
++    // Issue #99: opt-in factory-only speech subset on same-OS hosts so extra
++    // user-installed host OS voices are never exposed to web pages.
++    const std::string target_locale = locale.value_or("en-US");
++    const std::string_view target_os =
++        platform ? std::string_view(platform->platform) : kHostOs;
++    if (target_os == "macos" || target_os == "ios") {
++      mojom_voices =
++          BuildAppleSpeechVoices(target_locale, target_os == "ios");
++    } else if (target_os == "windows") {
++      mojom_voices = BuildMoltskinSpeechVoices(target_locale);
++    } else if (target_os == "linux") {
++      mojom_voices.clear();
++    }
++  } else if (locale) {
++    AlignHostDefaultVoiceToLocale(*locale, &mojom_voices);
++  }
++
++  // Real Google Chrome desktop ships 19 network Google TTS voices alongside
++  // OS local voices. Open-source Chromium omits them, which anti-fraud
++  // detectors combine with Widevine/Chrome-brand cues to classify the build
++  // as a repackaged Chromium anti-detect browser.
++  const std::string_view effective_os =
++      platform ? std::string_view(platform->platform) : kHostOs;
++  const bool is_desktop_win_or_mac =
++      effective_os == "macos" || effective_os == "windows";
++  if (GetMoltskinBrand().has_value() && is_desktop_win_or_mac) {
++    AppendChromeDesktopGoogleVoices(&mojom_voices);
++  }
+   voice_list_.clear();
+   for (auto& mojom_voice : mojom_voices) {
+     voice_list_.push_back(
+diff --git a/ui/base/l10n/l10n_util.cc b/ui/base/l10n/l10n_util.cc
+index f5a68518b1..cde7dcef8b 100644
+--- a/ui/base/l10n/l10n_util.cc
++++ b/ui/base/l10n/l10n_util.cc
+@@ -167,6 +167,16 @@ std::vector<LanguageTag> GetCandidates() {
+ // Preferred locales are enabled everywhere but Linux systems with GLib. This
+ // function parses `preferred_locale` into a `LanguageTag` if they are enabled.
+ std::optional<LanguageTag> GetPreferredTag(std::string_view preferred_locale) {
++  if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
++    const std::string moltskin_locale =
++        cmd->GetSwitchValueASCII("moltskin-locale");
++    if (!moltskin_locale.empty()) {
++      if (std::optional<LanguageTag> tag =
++              GetLanguageTagFromString(moltskin_locale)) {
++        return tag;
++      }
++    }
++  }
+ #if BUILDFLAG(IS_APPLE)
+   std::string_view locale_override = l10n_util::GetLocaleOverride();
+   return GetLanguageTagFromString(locale_override.empty() ? preferred_locale
+diff --git a/ui/base/l10n/l10n_util_mac.mm b/ui/base/l10n/l10n_util_mac.mm
+index 0066e50c2c..e52ad776ea 100644
+--- a/ui/base/l10n/l10n_util_mac.mm
++++ b/ui/base/l10n/l10n_util_mac.mm
+@@ -8,6 +8,7 @@
+ 
+ #import "base/apple/bundle_locations.h"
+ #import "base/check.h"
++#import "base/command_line.h"
+ #import "base/lazy_instance.h"
+ #import "base/strings/sys_string_conversions.h"
+ #import "ui/base/l10n/l10n_util.h"
+@@ -42,6 +43,16 @@ void OverrideLocaleWithCocoaLocale() {
+   // NSBundle really should only be called on the main thread.
+   CHECK(NSThread.isMainThread, base::NotFatalUntil::M163);
+ 
++  if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
++    const std::string moltskin_locale =
++        cmd->GetSwitchValueASCII("moltskin-locale");
++    if (!moltskin_locale.empty()) {
++      g_overridden_locale.Get() =
++          l10n_util::CheckAndResolveLocale(moltskin_locale).value_or("en-US");
++      return;
++    }
++  }
++
+   // Chrome really only has one concept of locale, but macOS has locale and
+   // language that can be set independently.  After talking with Chrome UX folks
+   // (Cole), the best path from an experience point of view is to map the macOS

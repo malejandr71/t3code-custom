@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- High-craft porcelain-white macOS squircle (light sibling to dark-emerald Moltskin.app) -->
+    <linearGradient id="bg" x1="160" y1="100" x2="864" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F6FAF8"/>
+      <stop offset="100%" stop-color="#E9F2EE"/>
+    </linearGradient>
+    <radialGradient id="globeFill" cx="42%" cy="34%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="62%" stop-color="#E7F3EE" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#D0E6DD" stop-opacity="0.92"/>
+    </radialGradient>
+    <!-- Signature Moltskin deep forest-jade (#176251) with refined depth -->
+    <linearGradient id="chameleonGrad" x1="20" y1="12" x2="176" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1D7863"/>
+      <stop offset="50%" stop-color="#176251"/>
+      <stop offset="100%" stop-color="#0D4337"/>
+    </linearGradient>
+    <clipPath id="globeClip">
+      <circle cx="520" cy="590" r="218"/>
+    </clipPath>
+    <filter id="chamShadow" x="-12%" y="-12%" width="128%" height="128%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#0A332A" flood-opacity="0.12"/>
+    </filter>
+  </defs>
+
+  <!-- macOS HIG squircle (824x824 centered in 1024x1024, matching panel-icon.svg 1:1) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#176251" stroke-opacity="0.12" stroke-width="6"/>
+
+  <!-- Ultra-clean minimalist line-art browser globe -->
+  <g>
+    <circle cx="520" cy="590" r="218" fill="url(#globeFill)"/>
+    <g clip-path="url(#globeClip)" fill="none" stroke="#176251" stroke-linecap="round">
+      <ellipse cx="520" cy="590" rx="108" ry="218" stroke-opacity="0.28" stroke-width="17"/>
+      <path d="M302 590 H738" stroke-opacity="0.28" stroke-width="17"/>
+      <path d="M332 492 Q520 532 708 492" stroke-opacity="0.18" stroke-width="14"/>
+      <path d="M332 688 Q520 648 708 688" stroke-opacity="0.18" stroke-width="14"/>
+    </g>
+    <circle cx="520" cy="590" r="218" fill="none" stroke="#176251" stroke-opacity="0.92" stroke-width="20"/>
+  </g>
+
+  <!-- Exact Moltskin chameleon silhouette perched & hugging the globe -->
+  <g transform="translate(210, 174) rotate(8 110 75) scale(3.04)" filter="url(#chamShadow)">
+    <!-- Crisp cutout halo so silhouette never collides with globe strokes -->
+    <g fill="#F6FAF8" stroke="#F6FAF8" stroke-width="6.5" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M24 85c-12 2-17 15-12 26 6 15 24 21 40 14 17-7 25-20 29-42l4-14-16-9-6 28c-3 19-14 29-25 29-11 0-19-7-18-16 0-6 4-10 9-10 5 0 7 4 6 7-.6 2-2 3-4 4 7 2 13-2 13-9 0-9-9-12-20-8Z"/>
+      <path d="M61 96c4-14-1-32 10-48 12-18 33-27 54-25l10 1 13-13q3-3 6 0l28 30q4 4 0 8l-2 2q-7 3.8-17 4.2 6 2.9 12 2.1c-9 11.7-21.9 16.7-40 17.7-11 10-24 16-38 17-15 1-22-3-27-6Z"/>
+      <path d="m130 71 5 18 13-1-4 6-15 2q-4 0-6-4l-7-12ZM92 82l12 5-12 13 12-1-5 7-16 1q-5 0-3-5Z"/>
+    </g>
+    <!-- Signature Moltskin deep forest-jade chameleon -->
+    <g fill="url(#chameleonGrad)">
+      <path d="M24 85c-12 2-17 15-12 26 6 15 24 21 40 14 17-7 25-20 29-42l4-14-16-9-6 28c-3 19-14 29-25 29-11 0-19-7-18-16 0-6 4-10 9-10 5 0 7 4 6 7-.6 2-2 3-4 4 7 2 13-2 13-9 0-9-9-12-20-8Z"/>
+      <path d="M61 96c4-14-1-32 10-48 12-18 33-27 54-25l10 1 13-13q3-3 6 0l28 30q4 4 0 8l-2 2q-7 3.8-17 4.2 6 2.9 12 2.1c-9 11.7-21.9 16.7-40 17.7-11 10-24 16-38 17-15 1-22-3-27-6Z"/>
+      <path d="m130 71 5 18 13-1-4 6-15 2q-4 0-6-4l-7-12ZM92 82l12 5-12 13 12-1-5 7-16 1q-5 0-3-5Z"/>
+    </g>
+    <!-- Clean solid white eye (never obscured by globe lines) -->
+    <circle cx="154" cy="38" r="6.5" fill="#FFFFFF"/>
+  </g>
+</svg>

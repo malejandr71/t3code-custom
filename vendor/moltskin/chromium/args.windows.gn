@@ -1,0 +1,17 @@
+# Native Windows x64 release build for the Moltskin browser.
+is_debug = false
+symbol_level = 0
+
+# Release optimizations without Blink's development DCHECKs.
+dcheck_always_on = false
+
+is_component_build = false
+target_cpu = "x64"
+
+# H.264/AAC support so TikTok, Instagram and Amazon behave like Chrome.
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+
+# Compile Widevine key-system registration & component loader without bundling
+# Google's proprietary CDM binary (bundle_widevine_cdm stays false).
+enable_widevine = true

@@ -1,0 +1,41 @@
+Moltskin
+Copyright (c) 2026 Orlando Liu and Moltskin contributors
+Licensed under the MIT License (see LICENSE).
+
+Trademark & Official Distribution:
+  The MIT License applies to the source code only and does not grant rights
+  to the Moltskin name, logos, or official endorsement. See TRADEMARK.md.
+  Official releases: https://github.com/yushui2022/Moltskin-Browser/releases
+
+Browser Engine:
+Moltskin Chromium (10 orthogonal C++ subsystem patches 0001..0010 applied to upstream Chromium 159.0.8154.113)
+  https://www.chromium.org/
+  BSD-3-Clause License and third-party licenses bundled in Chromium's
+  `about:credits` (`chrome://credits`).
+
+Offline GeoIP Database Support:
+  Moltskin can read local MaxMind DB (`.mmdb`) files via `maxminddb`
+  (Apache-2.0). Any GeoLite2 data downloaded or supplied by the user is
+  subject to MaxMind GeoLite2 terms (CC BY-SA 4.0).
+
+Python Runtime Dependencies:
+  FastAPI             MIT
+  Uvicorn             BSD-3-Clause
+  HTTPX               BSD-3-Clause
+  Cryptography        Apache-2.0 / BSD-3-Clause
+  MaxMindDB           Apache-2.0
+  Platformdirs        MIT
+  MCP Python SDK      MIT
+  Pydantic            MIT
+
+Development & Test Dependencies:
+  Pytest              MIT
+  Playwright          Apache-2.0
+
+Bundled Web Fonts:
+  Noto Sans SC        SIL Open Font License 1.1 (see web/fonts/OFL.txt)
+  Inter               SIL Open Font License 1.1 (see web/fonts/OFL-Inter.txt)
+
+Design Inspiration:
+  Parts of the management table layout take visual inspiration from Twenty
+  (https://github.com/twentyhq/twenty); no Twenty source code is included.

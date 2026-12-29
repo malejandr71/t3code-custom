@@ -1,0 +1,1184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] Canvas 2D/Offscreen/Blob noise & DOM ClientRects/TextMetrics parity
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
+index 96ffb8b113..955dae5a02 100644
+--- a/third_party/blink/renderer/core/dom/element.cc
++++ b/third_party/blink/renderer/core/dom/element.cc
+@@ -37,6 +37,7 @@
+ #include "cc/input/snap_selection_strategy.h"
+ #include "components/viz/common/surfaces/tracked_element_rects.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_client_rects.h"
+ #include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-blink.h"
+ #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
+ #include "third_party/blink/public/web/web_autofill_state.h"
+@@ -3507,6 +3508,14 @@ void Element::ClientQuads(Vector<gfx::QuadF>& quads) const {
+   }
+ }
+ 
++static bool MoltskinElementEligibleForClientRectNoise(const LayoutObject* obj) {
++  // Only perturb inline/text-shaping elements; explicit CSS block boxes
++  // (e.g. adjacent 33.33px inline-block probes) are deterministic fixed-point
++  // LayoutUnit math across all GPUs/OSes and must preserve exact seams.
++  return obj && GetMoltskinClientRectsSeed() != 0 &&
++         (obj->IsLayoutInline() || obj->IsText());
++}
++
+ DOMRectList* Element::getClientRects() {
+   Vector<gfx::RectF> rects = GetClientRectsNoAdjustment();
+   if (rects.empty()) {
+@@ -3514,9 +3523,14 @@ DOMRectList* Element::getClientRects() {
+   }
+   LayoutObject* element_layout_object = GetLayoutObject();
+   DCHECK(element_layout_object);
++  const bool apply_noise =
++      MoltskinElementEligibleForClientRectNoise(element_layout_object);
+   for (auto& rect : rects) {
+     GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
+                                                      *element_layout_object);
++    if (apply_noise) {
++      ApplyMoltskinClientRectNoise(&rect);
++    }
+   }
+   return MakeGarbageCollected<DOMRectList>(rects);
+ }
+@@ -3614,6 +3628,29 @@ DOMRect* Element::GetBoundingClientRectForBinding() {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
++  if (GetMoltskinClientRectsSeed() != 0) {
++    Vector<gfx::RectF> rects = GetClientRectsNoAdjustment();
++    if (rects.empty()) {
++      return DOMRect::FromRectF(gfx::RectF());
++    }
++    LayoutObject* element_layout_object = GetLayoutObject();
++    DCHECK(element_layout_object);
++    const bool apply_noise =
++        MoltskinElementEligibleForClientRectNoise(element_layout_object);
++    gfx::RectF union_rect;
++    for (auto& rect : rects) {
++      GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
++                                                       *element_layout_object);
++      if (apply_noise) {
++        ApplyMoltskinClientRectNoise(&rect);
++      }
++      union_rect.Union(rect);
++    }
++    if (union_rect.IsEmpty()) {
++      return DOMRect::FromRectF(rects.front());
++    }
++    return DOMRect::FromRectF(union_rect);
++  }
+   return GetBoundingClientRect();
+ }
+ 
+diff --git a/third_party/blink/renderer/core/dom/range.cc b/third_party/blink/renderer/core/dom/range.cc
+index 4b6baabc2a..1703dda8cc 100644
+--- a/third_party/blink/renderer/core/dom/range.cc
++++ b/third_party/blink/renderer/core/dom/range.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/core/dom/range.h"
+ 
+ #include "base/check.h"
++#include "third_party/blink/public/common/moltskin_client_rects.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_document_state.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
+ #include "third_party/blink/renderer/core/dom/character_data.h"
+@@ -1668,6 +1669,17 @@ DOMRectList* Range::getClientRects() const {
+   Vector<gfx::QuadF> quads;
+   GetBorderAndTextQuads(quads);
+ 
++  if (GetMoltskinClientRectsSeed() != 0) {
++    Vector<gfx::RectF> rects;
++    rects.reserve(quads.size());
++    for (const gfx::QuadF& quad : quads) {
++      gfx::RectF rect = quad.BoundingBox();
++      ApplyMoltskinClientRectNoise(&rect);
++      rects.push_back(rect);
++    }
++    return MakeGarbageCollected<DOMRectList>(rects);
++  }
++
+   return MakeGarbageCollected<DOMRectList>(quads);
+ }
+ 
+@@ -1675,6 +1687,20 @@ DOMRect* Range::getBoundingClientRect() const {
+   // TODO(crbug.com/1499981): This should be removed once synchronized scrolling
+   // impact is understood.
+   SyncScrollAttemptHeuristic::DidAccessScrollOffset();
++  if (GetMoltskinClientRectsSeed() != 0 && !collapsed()) {
++    DOMRectList* rect_list = getClientRects();
++    gfx::RectF result;
++    for (unsigned i = 0; i < rect_list->length(); ++i) {
++      DOMRect* item = rect_list->item(i);
++      result.Union(gfx::RectF(
++          static_cast<float>(item->x()), static_cast<float>(item->y()),
++          static_cast<float>(item->width()),
++          static_cast<float>(item->height())));
++    }
++    if (!result.IsEmpty()) {
++      return DOMRect::FromRectF(result);
++    }
++  }
+   return DOMRect::FromRectF(BoundingRect());
+ }
+ 
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+index b291deceaa..1cbfa18e89 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -18,6 +18,7 @@
+ #include "third_party/blink/renderer/core/fileapi/blob.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
+ #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
++#include "third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h"
+ #include "third_party/blink/renderer/platform/graphics/skia/skia_utils.h"
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+@@ -304,6 +305,7 @@ void CanvasAsyncBlobCreator::ScheduleAsyncBlobCreation(const double& quality) {
+   // is not busy.
+   bool use_idle_encoding =
+       IsMainThread() && (mime_type_ != kMimeTypeWebp) &&
++      GetMoltskinCanvasNoiseSeed() == 0 && !moltskin_canvas_noise_enabled_ &&
+       (enforce_idle_encoding_for_test_ ||
+        !RuntimeEnabledFeatures::NoIdleEncodingForWebTestsEnabled());
+ 
+@@ -316,9 +318,13 @@ void CanvasAsyncBlobCreator::ScheduleAsyncBlobCreation(const double& quality) {
+       // we do not need to use background task runner to reduce load on main.
+       // So we just directly encode images on the worker thread.
+       Vector<unsigned char> encoded_image;
+-      if (!EncodeImage(
+-              ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata()),
+-              mime_type_, quality, &encoded_image)) {
++      std::unique_ptr<ImageDataBuffer> buffer =
++          ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata());
++      if (buffer && moltskin_canvas_noise_enabled_) {
++        buffer->ApplyCanvasNoise(&moltskin_excluded_region_);
++      }
++      if (!EncodeImage(std::move(buffer), mime_type_, quality,
++                       &encoded_image)) {
+         context_->GetTaskRunner(TaskType::kCanvasBlobSerialization)
+             ->PostTask(
+                 FROM_HERE,
+@@ -336,14 +342,16 @@ void CanvasAsyncBlobCreator::ScheduleAsyncBlobCreation(const double& quality) {
+     } else {
+       // Off-thread case, see (2a) in function comment.
+ 
++      std::unique_ptr<ImageDataBuffer> buffer =
++          ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata());
++      if (buffer && moltskin_canvas_noise_enabled_) {
++        buffer->ApplyCanvasNoise(&moltskin_excluded_region_);
++      }
+       worker_pool::PostTask(
+-          FROM_HERE,
+-          CrossThreadBindOnce(
+-              &CanvasAsyncBlobCreator::EncodeImageOnEncoderThread,
+-              MakeCrossThreadHandle(this), parent_frame_task_runner_,
+-              skia_image_,
+-              ImageDataBuffer::Create(src_data_, image_->GetHdrMetadata()),
+-              mime_type_, quality));
++          FROM_HERE, CrossThreadBindOnce(
++                         &CanvasAsyncBlobCreator::EncodeImageOnEncoderThread,
++                         MakeCrossThreadHandle(this), parent_frame_task_runner_,
++                         skia_image_, std::move(buffer), mime_type_, quality));
+     }
+   } else {
+     // Progressive encoding case, see (1) in function comment.
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
+index 625c3204a0..e4d85cd822 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h
+@@ -21,6 +21,7 @@
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
++#include "third_party/skia/include/core/SkRegion.h"
+ 
+ namespace blink {
+ 
+@@ -48,6 +49,12 @@ class CORE_EXPORT CanvasAsyncBlobCreator
+ 
+   void ScheduleAsyncBlobCreation(const double& quality);
+ 
++  // Applies first, then encodes, so toBlob/toDataURL match getImageData.
++  void SetMoltskinCanvasNoise(bool enabled, const SkRegion& excluded_region) {
++    moltskin_canvas_noise_enabled_ = enabled;
++    moltskin_excluded_region_ = excluded_region;
++  }
++
+   CanvasAsyncBlobCreator(scoped_refptr<StaticBitmapImage>,
+                          const ImageEncodeOptions* options,
+                          ToBlobFunctionType function_type,
+@@ -107,6 +114,8 @@ class CORE_EXPORT CanvasAsyncBlobCreator
+ 
+   ImageEncodingMimeType mime_type_;
+   ToBlobFunctionType function_type_;
++  bool moltskin_canvas_noise_enabled_ = false;
++  SkRegion moltskin_excluded_region_;
+ 
+   // Chrome metrics use
+   base::TimeTicks start_time_;
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc
+index f00af7d9fa..10a3527c27 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc
+@@ -356,12 +356,44 @@ scoped_refptr<StaticBitmapImage> CanvasRenderingContext::GetElementImage(
+       drawable_paint_record->paint_state.animated_image_frame_index_map);
+ }
+ 
++void CanvasRenderingContext::RecordMoltskinRawPutRect(const gfx::Rect& rect) {
++  if (rect.IsEmpty()) {
++    return;
++  }
++  moltskin_raw_put_region_.op(
++      SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()),
++      SkRegion::kUnion_Op);
++}
++
++void CanvasRenderingContext::ClearMoltskinRawPutRect(const gfx::Rect& rect) {
++  if (rect.IsEmpty() || moltskin_raw_put_region_.isEmpty()) {
++    return;
++  }
++  moltskin_raw_put_region_.op(
++      SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()),
++      SkRegion::kDifference_Op);
++}
++
+ void CanvasRenderingContext::DidDraw(
+     const gfx::Rect& dirty_rect,
+     CanvasPerformanceMonitor::DrawType draw_type) {
+   CanvasRenderingContextHost* const host = Host();
+   host->DidDraw(dirty_rect);
+ 
++  if (draw_type == CanvasPerformanceMonitor::DrawType::kImageData) {
++    RecordMoltskinRawPutRect(dirty_rect);
++  } else {
++    // A later organic draw covers the raw put area and may be perturbed again.
++    ClearMoltskinRawPutRect(dirty_rect);
++  }
++  if (draw_type == CanvasPerformanceMonitor::DrawType::kText ||
++      draw_type == CanvasPerformanceMonitor::DrawType::kPath ||
++      draw_type == CanvasPerformanceMonitor::DrawType::kElement ||
++      draw_type == CanvasPerformanceMonitor::DrawType::kDrawArrays ||
++      draw_type == CanvasPerformanceMonitor::DrawType::kDrawElements) {
++    moltskin_noise_eligible_ = true;
++  }
++
+   did_draw_text_ |= (draw_type == CanvasPerformanceMonitor::DrawType::kText);
+ 
+   auto& monitor = GetCanvasPerformanceMonitor();
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h
+index ef273796db..2225e0aec2 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h
++++ b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h
+@@ -48,6 +48,7 @@
+ #include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
+ #include "third_party/skia/include/core/SkRect.h"
++#include "third_party/skia/include/core/SkRegion.h"
+ #include "third_party/skia/include/core/SkRefCnt.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -199,6 +200,25 @@ class CORE_EXPORT CanvasRenderingContext
+   }
+   void DidDraw(const gfx::Rect& dirty_rect, CanvasPerformanceMonitor::DrawType);
+ 
++  // Canvas noise is only applied after content that real renderers rasterize
++  // differently across GPUs. Flat fillRect probes, putImageData writes and
++  // gl.clear() stay byte-exact.
++  bool ShouldApplyMoltskinCanvasNoise() const {
++    return moltskin_noise_eligible_;
++  }
++  const SkRegion& MoltskinRawPutRegion() const {
++    return moltskin_raw_put_region_;
++  }
++  void SetMoltskinNoiseEligible(bool eligible) {
++    moltskin_noise_eligible_ = eligible;
++  }
++  void ResetMoltskinNoiseState() {
++    moltskin_noise_eligible_ = false;
++    moltskin_raw_put_region_.setEmpty();
++  }
++  void RecordMoltskinRawPutRect(const gfx::Rect& rect);
++  void ClearMoltskinRawPutRect(const gfx::Rect& rect);
++
+   // Returns a StaticBitmapImage containing the current content, or nullptr if
+   // it was not possible to obtain that content.
+   virtual scoped_refptr<StaticBitmapImage> PaintRenderingResultsToSnapshot(
+@@ -380,6 +400,9 @@ class CORE_EXPORT CanvasRenderingContext
+ 
+   bool is_context_being_restored_ = false;
+ 
++  bool moltskin_noise_eligible_ = false;
++  SkRegion moltskin_raw_put_region_;
++
+   void RecordUKMCanvasAccessibility();
+ };
+ 
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+index 31dc363472..5e13fce8a3 100644
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -34,6 +34,7 @@
+ #include <utility>
+ 
+ #include "base/auto_reset.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+@@ -50,6 +51,7 @@
+ #include "services/metrics/public/cpp/ukm_recorder.h"
+ #include "services/metrics/public/cpp/ukm_source_id.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/mojom/gpu/gpu.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -1487,6 +1489,9 @@ String HTMLCanvasElement::ToDataURLInternal(
+     if (!data_buffer)
+       return String("data:,");
+ 
++    if (context_ && context_->ShouldApplyMoltskinCanvasNoise()) {
++      data_buffer->ApplyCanvasNoise(&context_->MoltskinRawPutRegion());
++    }
+     String data_url = data_buffer->ToDataURL(encoding_mime_type, quality);
+     base::TimeDelta elapsed_time = base::TimeTicks::Now() - start_time;
+     float sqrt_pixels =
+@@ -1595,6 +1600,10 @@ void HTMLCanvasElement::toBlob(V8BlobCallback* callback,
+   }
+ 
+   if (async_creator) {
++    if (context_ && context_->ShouldApplyMoltskinCanvasNoise()) {
++      async_creator->SetMoltskinCanvasNoise(true,
++                                           context_->MoltskinRawPutRegion());
++    }
+     async_creator->ScheduleAsyncBlobCreation(quality);
+   } else {
+     GetDocument()
+@@ -1641,6 +1650,11 @@ void HTMLCanvasElement::RemoveListener(CanvasDrawListener* listener) {
+ }
+ 
+ bool HTMLCanvasElement::OriginClean() const {
++  if (IsRenderingContext2D() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinBlockCanvasReadback)) {
++    return false;
++  }
+   if (GetDocument().GetSettings() &&
+       GetDocument().GetSettings()->GetDisableReadingFromCanvas()) {
+     return false;
+diff --git a/third_party/blink/renderer/core/html/canvas/text_metrics.cc b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+index 83a423242b..c7889e5a34 100644
+--- a/third_party/blink/renderer/core/html/canvas/text_metrics.cc
++++ b/third_party/blink/renderer/core/html/canvas/text_metrics.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/text_metrics.h"
+ 
++#include <bit>
++
++#include "third_party/blink/public/common/moltskin_client_rects.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_align.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_canvas_text_baseline.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_text_cluster_options.h"
+@@ -91,6 +94,21 @@ TextMetrics::TextMetrics(ShapedText& shaped_text,
+       static_cast<float>(run_x) + shaped_text_->TextAlignDx();
+   glyph_bounds.Offset(-run_visual_left, 0.0f);
+ 
++  float xpos = static_cast<float>(run_width);
++  if (GetMoltskinClientRectsSeed() != 0 && font && xpos > 0.0f) {
++    uint32_t fnv = 2166136261U;
++    // Hash the resolved platform typeface family name rather than the raw CSS
++    // request string so missing/filtered fonts that fall back to the same
++    // generic font receive identical sub-pixel metrics (no false font detections).
++    const String resolved_fam =
++        effective_font_data->PlatformData().FontFamilyName();
++    for (unsigned i = 0; i < resolved_fam.length(); ++i) {
++      fnv = (fnv ^ static_cast<uint32_t>(resolved_fam[i])) * 16777619U;
++    }
++    fnv ^= std::bit_cast<uint32_t>(font->GetFontDescription().ComputedSize());
++    ApplyMoltskinTextMetricsNoise(&xpos, &glyph_bounds, fnv);
++    width_ = xpos;
++  }
+   actual_bounding_box_left_ = -glyph_bounds.x();
+   actual_bounding_box_right_ = glyph_bounds.right();
+ 
+@@ -106,8 +124,19 @@ void TextMetrics::InitFromShapedText() {
+     return;
+   }
+ 
+-  width_ = shaped_text_->width();
+-  const gfx::RectF& glyph_bounds = shaped_text_->GlyphBounds();
++  float xpos = static_cast<float>(shaped_text_->width());
++  gfx::RectF glyph_bounds = shaped_text_->GlyphBounds();
++  if (GetMoltskinClientRectsSeed() != 0 && xpos > 0.0f) {
++    const Font* font = shaped_text_->GetFont();
++    uint32_t fnv = 2166136261U;
++    const String resolved_fam = font_data->PlatformData().FontFamilyName();
++    for (unsigned i = 0; i < resolved_fam.length(); ++i) {
++      fnv = (fnv ^ static_cast<uint32_t>(resolved_fam[i])) * 16777619U;
++    }
++    fnv ^= std::bit_cast<uint32_t>(font->GetFontDescription().ComputedSize());
++    ApplyMoltskinTextMetricsNoise(&xpos, &glyph_bounds, fnv);
++  }
++  width_ = xpos;
+   const float text_align_dx = shaped_text_->TextAlignDx();
+ 
+   actual_bounding_box_left_ = -glyph_bounds.x() + text_align_dx;
+diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+index 5f1c6f5ed3..502143a8d1 100644
+--- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
++++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
+@@ -613,6 +613,10 @@ ScriptPromise<Blob> OffscreenCanvas::convertToBlob(
+     auto* async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
+         image_bitmap, options, function_type, start_time, execution_context,
+         resolver);
++    if (context_->ShouldApplyMoltskinCanvasNoise()) {
++      async_creator->SetMoltskinCanvasNoise(true,
++                                           context_->MoltskinRawPutRegion());
++    }
+     async_creator->ScheduleAsyncBlobCreation(options->quality());
+     return resolver->Promise();
+   }
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index aa563c4ad3..98bd734fca 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -118,6 +118,7 @@
+ #include "third_party/blink/renderer/platform/graphics/image.h"
+ #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
+ #include "third_party/blink/renderer/platform/graphics/memory_managed_paint_canvas.h"
++#include "third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h"
+ #include "third_party/blink/renderer/platform/graphics/paint/float_clip_rect.h"
+ #include "third_party/blink/renderer/platform/graphics/paint/paint_image.h"
+ #include "third_party/blink/renderer/platform/graphics/scoped_raster_timer.h"
+@@ -142,6 +143,7 @@
+ #include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkColorSpace.h"
++#include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+@@ -1152,6 +1154,7 @@ void BaseRenderingContext2D::UpdateRecordingLimits(bool is_graphite) {
+ 
+ void BaseRenderingContext2D::ResetInternal() {
+   Canvas2DRecorderContext::ResetInternal();
++  ResetMoltskinNoiseState();
+   clear_frame_ = true;
+   if (!OriginClean()) {
+     // Flush the clear canvas immediately if canvas is tainted to
+@@ -1516,6 +1519,60 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
++    } else if (ShouldApplyMoltskinCanvasNoise() &&
++               GetMoltskinCanvasNoiseSeed() != 0) {
++      MoltskinCanvasNoiseOptions options;
++      options.origin_x = sx;
++      options.origin_y = sy;
++      options.excluded_region = &MoltskinRawPutRegion();
++
++      // Include a one-pixel halo so edge detection on a cropped readback
++      // matches the same pixels in a full-canvas readback.
++      const gfx::Size snapshot_size = snapshot->Size();
++      const int64_t sx64 = static_cast<int64_t>(sx);
++      const int64_t sy64 = static_cast<int64_t>(sy);
++      const int64_t sw64 = static_cast<int64_t>(sw);
++      const int64_t sh64 = static_cast<int64_t>(sh);
++      const int64_t halo_x = std::max<int64_t>(0, sx64 - 1);
++      const int64_t halo_y = std::max<int64_t>(0, sy64 - 1);
++      const int64_t halo_right =
++          std::min<int64_t>(snapshot_size.width(), sx64 + sw64 + 1);
++      const int64_t halo_bottom =
++          std::min<int64_t>(snapshot_size.height(), sy64 + sh64 + 1);
++      const int64_t halo_w = halo_right - halo_x;
++      const int64_t halo_h = halo_bottom - halo_y;
++      if ((halo_x != sx64 || halo_y != sy64 ||
++           halo_right != sx64 + sw64 || halo_bottom != sy64 + sh64) &&
++          halo_w > 0 && halo_h > 0 &&
++          halo_w <= std::numeric_limits<int>::max() &&
++          halo_h <= std::numeric_limits<int>::max()) {
++        const SkImageInfo reference_info = image_data_pixmap.info().makeWH(
++            static_cast<int>(halo_w), static_cast<int>(halo_h));
++        const size_t reference_row_bytes = reference_info.minRowBytes();
++        const size_t reference_size =
++            reference_info.computeByteSize(reference_row_bytes);
++        if (reference_row_bytes > 0 && reference_size > 0 &&
++            !SkImageInfo::ByteSizeOverflowed(reference_size)) {
++          sk_sp<SkData> reference_data =
++              SkData::MakeUninitialized(reference_size);
++          if (reference_data) {
++            SkPixmap reference_pixmap(reference_info,
++                                      reference_data->writable_data(),
++                                      reference_row_bytes);
++            if (snapshot->PaintImageForCurrentFrame().readPixels(
++                    reference_info, reference_pixmap.writable_addr(),
++                    reference_row_bytes, static_cast<int>(halo_x),
++                    static_cast<int>(halo_y))) {
++              options.reference = &reference_pixmap;
++              options.ref_offset_x = static_cast<int>(sx64 - halo_x);
++              options.ref_offset_y = static_cast<int>(sy64 - halo_y);
++              ApplyMoltskinCanvasNoise(&image_data_pixmap, options);
++              return image_data;
++            }
++          }
++        }
++      }
++      ApplyMoltskinCanvasNoise(&image_data_pixmap, options);
+     }
+   }
+ 
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
+index 04f229e36d..253240bbba 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
+@@ -1601,6 +1601,10 @@ void Canvas2DRecorderContext::beginPath() {
+   Clear();
+ }
+ 
++static bool MoltskinFillRectIsUniform(
++    const CanvasRenderingContext2DState& state,
++    const gfx::RectF& rect);
++
+ void Canvas2DRecorderContext::DrawPathInternal(
+     const CanvasPath& path,
+     CanvasRenderingContext2DState::PaintType paint_type,
+@@ -1678,6 +1682,14 @@ void Canvas2DRecorderContext::DrawPathInternal(
+   SkPath sk_path = path.GetPath().GetSkPath();
+   sk_path.setFillType(fill_type);
+ 
++  SkRect sk_rect;
++  const bool is_uniform_rect =
++      paint_type == CanvasRenderingContext2DState::kFillPaintType &&
++      sk_path.isRect(&sk_rect) &&
++      MoltskinFillRectIsUniform(
++          GetState(), gfx::RectF(sk_rect.x(), sk_rect.y(), sk_rect.width(),
++                                 sk_rect.height()));
++
+   Draw<OverdrawOp::kNone>(
+       /*draw_func=*/
+       [sk_path, use_paint_cache](MemoryManagedPaintCanvas* c,
+@@ -1688,7 +1700,9 @@ void Canvas2DRecorderContext::DrawPathInternal(
+       GetState().HasPattern(paint_type)
+           ? CanvasRenderingContext2DState::kNonOpaqueImage
+           : CanvasRenderingContext2DState::kNoImage,
+-      CanvasPerformanceMonitor::DrawType::kPath, /*resolve_filter=*/true);
++      is_uniform_rect ? CanvasPerformanceMonitor::DrawType::kRectangle
++                      : CanvasPerformanceMonitor::DrawType::kPath,
++      /*resolve_filter=*/true);
+ }
+ 
+ static SkPathFillType CanvasFillRuleToSkiaFillType(
+@@ -1740,6 +1754,43 @@ void Canvas2DRecorderContext::stroke(Path2D* dom_path) {
+                    SkPathFillType::kWinding, path2d_use_paint_cache_);
+ }
+ 
++void Canvas2DRecorderContext::SetMoltskinNoiseEligibleForCanvas() {
++  if (CanvasRenderingContextHost* host = GetCanvasRenderingContextHost()) {
++    if (CanvasRenderingContext* context = host->RenderingContext()) {
++      context->SetMoltskinNoiseEligible(true);
++    }
++  }
++}
++
++static bool MoltskinFillRectIsUniform(
++    const CanvasRenderingContext2DState& state,
++    const gfx::RectF& rect) {
++  // Known-pixel probes use an opaque solid colour, the default composite and
++  // an axis-aligned integer rectangle. Leave those pixels untouched so the
++  // readback still equals a clean browser's readback.
++  if (!state.FillStyle().IsOpaqueColor() ||
++      state.FillStyle().GetCanvasGradient() != nullptr ||
++      state.FillStyle().GetCanvasPattern() != nullptr) {
++    return false;
++  }
++  if (state.HasClip() || state.ShadowBlur() > 0 || !state.ShadowOffset().IsZero() ||
++      state.IsFilterResolved() || state.IsFilterUnresolved() ||
++      state.GlobalAlpha() < 1.0 ||
++      state.GlobalComposite() != SkBlendMode::kSrcOver) {
++    return false;
++  }
++  const AffineTransform& transform = state.GetTransform();
++  if (transform.B() != 0 || transform.C() != 0 ||
++      std::floor(transform.A()) != transform.A() ||
++      std::floor(transform.D()) != transform.D()) {
++    return false;
++  }
++  const gfx::RectF mapped = transform.MapRect(rect);
++  auto is_integral = [](float value) { return std::floor(value) == value; };
++  return is_integral(mapped.x()) && is_integral(mapped.y()) &&
++         is_integral(mapped.width()) && is_integral(mapped.height());
++}
++
+ void Canvas2DRecorderContext::fillRect(double x,
+                                        double y,
+                                        double width,
+@@ -1774,6 +1825,9 @@ void Canvas2DRecorderContext::fillRect(double x,
+   CanvasRenderingContext::AdjustRectForCanvas(x, y, width, height);
+   gfx::RectF rect(ClampTo<float>(x), ClampTo<float>(y), ClampTo<float>(width),
+                   ClampTo<float>(height));
++  if (!MoltskinFillRectIsUniform(GetState(), rect)) {
++    SetMoltskinNoiseEligibleForCanvas();
++  }
+   Draw<OverdrawOp::kNone>(
+       /*draw_func=*/
+       [rect](MemoryManagedPaintCanvas* c, const cc::PaintFlags* flags) {
+@@ -1831,6 +1885,7 @@ void Canvas2DRecorderContext::strokeRect(double x,
+     return;
+   }
+ 
++  SetMoltskinNoiseEligibleForCanvas();
+   Draw<OverdrawOp::kNone>(
+       /*draw_func=*/
+       [rect](MemoryManagedPaintCanvas* c, const cc::PaintFlags* flags) {
+@@ -2279,6 +2334,20 @@ void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
+     return;
+   }
+ 
++  // A canvas that already received organic drawing keeps its noise when it is
++  // copied through drawImage. Decoded images are not perturbed a second time.
++  CanvasRenderingContext* source_context = nullptr;
++  if (image_source->IsCanvasElement()) {
++    source_context =
++        static_cast<HTMLCanvasElement*>(image_source)->RenderingContext();
++  } else if (image_source->IsOffscreenCanvas()) {
++    source_context =
++        static_cast<OffscreenCanvas*>(image_source)->RenderingContext();
++  }
++  if (source_context && source_context->ShouldApplyMoltskinCanvasNoise()) {
++    SetMoltskinNoiseEligibleForCanvas();
++  }
++
+   if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dw) ||
+       !std::isfinite(dh) || !std::isfinite(sx) || !std::isfinite(sy) ||
+       !std::isfinite(sw) || !std::isfinite(sh)) {
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h
+index 7b6c76eb82..79dfc8dccb 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.h
+@@ -503,6 +503,8 @@ class MODULES_EXPORT Canvas2DRecorderContext : public CanvasPath {
+     return nullptr;
+   }
+ 
++  void SetMoltskinNoiseEligibleForCanvas();
++
+   virtual bool HasAlpha() const = 0;
+ 
+   virtual bool IsDesynchronized() const { NOTREACHED(); }
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_style.h b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_style.h
+index 57b6d1ffb5..97b877bd45 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_style.h
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_style.h
+@@ -81,6 +81,8 @@ class CanvasStyle final {
+     return type_ == kColor && color_ == color;
+   }
+ 
++  bool IsOpaqueColor() const { return type_ == kColor && color_.IsOpaque(); }
++
+   bool SetColor(Color color) {
+     if (type_ == kColor) [[likely]] {
+       if (color == color_) {
+diff --git a/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
+index 574e2864c8..455162785f 100644
+--- a/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
+@@ -7,11 +7,13 @@
+ #include <optional>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/rand_util.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_font_stretch.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_canvas_text_rendering.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_union_offscreen_rendering_context.h"
+@@ -114,6 +116,12 @@ OffscreenCanvasRenderingContext2D::OffscreenCanvasRenderingContext2D(
+                              canvas->GetTopExecutionContext()->GetTaskRunner(
+                                  TaskType::kInternalDefault)) {
+   FlushForImageListener::Get()->AddObserver(this);
++  // This process policy also applies to workers without document settings.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinBlockCanvasReadback)) {
++    canvas->SetDisableReadingFromCanvasTrue();
++    return;
++  }
+   ExecutionContext* execution_context = canvas->GetTopExecutionContext();
+   if (auto* window = DynamicTo<LocalDOMWindow>(execution_context)) {
+     if (window->GetFrame() && window->GetFrame()->GetSettings() &&
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+index 8f1c0282af..dec121e92f 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -36,6 +36,7 @@
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/types/optional_util.h"
++#include "third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h"
+ #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
+@@ -146,6 +147,56 @@ base::span<const uint8_t> ImageDataBuffer::PixelData() const {
+   return gfx::SkPixmapToSpan(pixmap_);
+ }
+ 
++void ImageDataBuffer::ApplyCanvasNoise(const SkRegion* excluded_region) {
++  if (!is_valid_ || GetMoltskinCanvasNoiseSeed() == 0) {
++    return;
++  }
++  const SkImageInfo& info = pixmap_.info();
++  if ((info.colorType() != kRGBA_8888_SkColorType &&
++       info.colorType() != kBGRA_8888_SkColorType) ||
++      info.bytesPerPixel() != 4 || info.isEmpty()) {
++    return;
++  }
++
++  // toDataURL and toBlob previously encoded different alpha types. Encoders
++  // consume unpremultiplied pixels, and getImageData is unpremultiplied too,
++  // so normalize here before perturbing any channel.
++  const SkImageInfo noise_info = info.makeAlphaType(kUnpremul_SkAlphaType);
++  const size_t row_bytes = noise_info.minRowBytes();
++  const size_t size = noise_info.computeByteSize(row_bytes);
++  if (row_bytes == 0 || size == 0 || SkImageInfo::ByteSizeOverflowed(size)) {
++    return;
++  }
++  sk_sp<SkData> data = SkData::MakeUninitialized(size);
++  sk_sp<SkData> reference_data = SkData::MakeUninitialized(size);
++  if (!data || !reference_data) {
++    return;
++  }
++  SkPixmap noisy(noise_info, data->writable_data(), row_bytes);
++  if (!pixmap_.readPixels(noise_info, noisy.writable_addr(), row_bytes, 0, 0)) {
++    return;
++  }
++  base::span<uint8_t> reference_bytes = UNSAFE_BUFFERS(base::span(
++      static_cast<uint8_t*>(reference_data->writable_data()), size));
++  base::span<const uint8_t> noisy_bytes = UNSAFE_BUFFERS(base::span(
++      static_cast<const uint8_t*>(noisy.addr()), size));
++  reference_bytes.copy_from(noisy_bytes);
++  SkPixmap reference(noise_info, reference_data->writable_data(), row_bytes);
++
++  MoltskinCanvasNoiseOptions options;
++  options.reference = &reference;
++  options.excluded_region = excluded_region;
++  ApplyMoltskinCanvasNoise(&noisy, options);
++
++  sk_sp<SkImage> image =
++      SkImages::RasterFromData(noise_info, std::move(data), row_bytes);
++  if (!image || !image->peekPixels(&pixmap_)) {
++    is_valid_ = false;
++    return;
++  }
++  retained_image_ = std::move(image);
++}
++
+ bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
+                                   const double& quality,
+                                   Vector<unsigned char>* encoded_image) const {
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.h b/third_party/blink/renderer/platform/graphics/image_data_buffer.h
+index 8bcc28380b..536727dd77 100644
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.h
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.h
+@@ -40,6 +40,7 @@
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
+ #include "third_party/skia/include/core/SkPixmap.h"
+ #include "third_party/skia/include/core/SkRefCnt.h"
++#include "third_party/skia/include/core/SkRegion.h"
+ #include "ui/gfx/hdr_metadata.h"
+ 
+ namespace blink {
+@@ -62,6 +63,12 @@ class PLATFORM_EXPORT ImageDataBuffer {
+ 
+   base::span<const uint8_t> PixelData() const;
+ 
++  // Replaces the retained pixels with a deterministic noised copy when the
++  // profile enables canvas noise. Pixels in `excluded_region` keep their exact
++  // values. The buffer is converted to unpremultiplied alpha first so
++  // toDataURL, toBlob and getImageData perturb identical bytes.
++  void ApplyCanvasNoise(const SkRegion* excluded_region = nullptr);
++
+  private:
+   ImageDataBuffer(const SkPixmap&, const gfx::HDRMetadata&);
+   ImageDataBuffer(scoped_refptr<StaticBitmapImage>);
+diff --git a/third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h b/third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h
+new file mode 100644
+index 0000000000..cf6750ed49
+--- /dev/null
++++ b/third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h
+@@ -0,0 +1,366 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_MOLTSKIN_CANVAS_NOISE_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_MOLTSKIN_CANVAS_NOISE_H_
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "base/strings/string_number_conversions.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++#include "third_party/skia/include/core/SkPixmap.h"
++#include "third_party/skia/include/core/SkRegion.h"
++
++namespace blink {
++
++inline uint32_t GetMoltskinCanvasNoiseSeed() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinCanvasNoise)) {
++    return 0;
++  }
++  uint32_t seed = 0;
++  if (!base::StringToUint(
++          command_line->GetSwitchValueASCII(switches::kMoltskinCanvasNoise),
++          &seed)) {
++    return 0;
++  }
++  return seed;
++}
++
++inline uint32_t MoltskinCanvasNoiseMix(uint32_t value) {
++  value ^= value >> 16;
++  value *= 0x7feb352dU;
++  value ^= value >> 15;
++  value *= 0x846ca68bU;
++  value ^= value >> 16;
++  return value;
++}
++
++struct MoltskinPixel {
++  uint8_t r = 0;
++  uint8_t g = 0;
++  uint8_t b = 0;
++  uint8_t a = 0;
++};
++
++struct MoltskinCanvasNoiseOptions {
++  // Top-left pixel of the pixmap in canvas coordinates.
++  int origin_x = 0;
++  // Top-down canvas coordinate. WebGL passes the bottom-up readPixels origin.
++  int origin_y = 0;
++  // WebGL readPixels is bottom-up; convert rows to canvas coordinates.
++  bool flip_y = false;
++  int surface_height = 0;
++  // Unnoised pixels used for the four-neighbour edge test. When null, a
++  // snapshot of the pixmap itself is used.
++  RAW_PTR_EXCLUSION const SkPixmap* reference = nullptr;
++  // Position of the pixmap's (0,0) pixel in `reference`.
++  int ref_offset_x = 0;
++  int ref_offset_y = 0;
++  // Pixels written by putImageData must stay byte-exact.
++  RAW_PTR_EXCLUSION const SkRegion* excluded_region = nullptr;
++};
++
++namespace moltskin_canvas_noise_internal {
++
++inline bool IsSupportedColorType(SkColorType color_type) {
++  return color_type == kRGBA_8888_SkColorType ||
++         color_type == kBGRA_8888_SkColorType;
++}
++
++// macOS canvas readbacks are BGRA while getImageData is RGBA. All comparisons
++// and writes use logical RGB order so both APIs perturb the same channel.
++inline MoltskinPixel ReadPixel(const SkPixmap& pixmap, int x, int y) {
++  const bool bgra = pixmap.colorType() == kBGRA_8888_SkColorType;
++  const uint8_t* row = UNSAFE_BUFFERS(
++      static_cast<const uint8_t*>(pixmap.addr()) +
++      static_cast<size_t>(y) * pixmap.rowBytes());
++  base::span<const uint8_t> pixel = UNSAFE_BUFFERS(
++      base::span(row + static_cast<size_t>(x) * 4, size_t{4}));
++  MoltskinPixel result;
++  result.r = pixel[bgra ? 2 : 0];
++  result.g = pixel[1];
++  result.b = pixel[bgra ? 0 : 2];
++  result.a = pixel[3];
++  return result;
++}
++
++inline void WritePixel(SkPixmap& pixmap, int x, int y, MoltskinPixel pixel) {
++  const bool bgra = pixmap.colorType() == kBGRA_8888_SkColorType;
++  uint8_t* row = UNSAFE_BUFFERS(static_cast<uint8_t*>(pixmap.writable_addr()) +
++                                static_cast<size_t>(y) * pixmap.rowBytes());
++  base::span<uint8_t> target = UNSAFE_BUFFERS(
++      base::span(row + static_cast<size_t>(x) * 4, size_t{4}));
++  target[bgra ? 2 : 0] = pixel.r;
++  target[1] = pixel.g;
++  target[bgra ? 0 : 2] = pixel.b;
++  target[3] = pixel.a;
++}
++
++inline bool SamePixel(const MoltskinPixel& a, const MoltskinPixel& b) {
++  return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
++}
++
++}  // namespace moltskin_canvas_noise_internal
++
++// Adds deterministic one-channel +/-1 noise to pixels that sit on an edge or
++// gradient. Flat colour interiors, transparent pixels and putImageData regions
++// are left byte-exact. The four-neighbour test reads from an unnoised
++// reference so noise never cascades across pixels.
++inline void ApplyMoltskinCanvasNoise(
++    SkPixmap* pixmap,
++    const MoltskinCanvasNoiseOptions& options = {}) {
++  using namespace moltskin_canvas_noise_internal;
++
++  const uint32_t seed = GetMoltskinCanvasNoiseSeed();
++  if (seed == 0 || pixmap == nullptr) {
++    return;
++  }
++  if (!IsSupportedColorType(pixmap->colorType()) ||
++      pixmap->info().bytesPerPixel() != 4 || pixmap->rowBytes() < 4 ||
++      pixmap->width() <= 0 || pixmap->height() <= 0) {
++    return;
++  }
++  uint8_t* pixels = static_cast<uint8_t*>(pixmap->writable_addr());
++  if (pixels == nullptr) {
++    return;
++  }
++
++  const SkPixmap* reference = options.reference;
++  std::vector<uint8_t> reference_storage;
++  SkPixmap reference_pixmap;
++  if (reference == nullptr) {
++    const size_t size = pixmap->computeByteSize();
++    reference_storage.resize(size);
++    reference_pixmap = SkPixmap(pixmap->info(), reference_storage.data(),
++                                pixmap->rowBytes());
++    base::span<uint8_t> destination = UNSAFE_BUFFERS(
++        base::span(reference_storage.data(), reference_storage.size()));
++    base::span<const uint8_t> source = UNSAFE_BUFFERS(base::span(
++        static_cast<const uint8_t*>(pixmap->addr()), size));
++    destination.copy_from(source);
++    reference = &reference_pixmap;
++  }
++
++  const bool premultiplied = pixmap->alphaType() == kPremul_SkAlphaType;
++  const int reference_width = reference->width();
++  const int reference_height = reference->height();
++
++  for (int y = 0; y < pixmap->height(); ++y) {
++    const int canvas_y =
++        options.flip_y
++            ? options.surface_height - 1 - (options.origin_y + y)
++            : options.origin_y + y;
++    const int reference_y = options.ref_offset_y + y;
++    for (int x = 0; x < pixmap->width(); ++x) {
++      const int canvas_x = options.origin_x + x;
++      if (options.excluded_region &&
++          options.excluded_region->contains(canvas_x, canvas_y)) {
++        continue;
++      }
++      MoltskinPixel pixel = ReadPixel(*pixmap, x, y);
++      // Semi-transparent pixels cannot round-trip byte-exactly through a
++      // premultiplied canvas and PNG decoding on every GPU backend. Keep them
++      // untouched so getImageData, toDataURL and toBlob stay identical.
++      if (pixel.a < 255) {
++        continue;
++      }
++
++      const int reference_x = options.ref_offset_x + x;
++      // Inspect 4-connected neighbours in the unnoised reference surface.
++      // Only perturb genuine anti-aliased transition pixels whose channel
++      // values lie strictly inside their local neighbour range:
++      //  - flat regions, integer fillRect borders, and crisp 2-colour step
++      //    edges stay byte-exact;
++      //  - unused or saturated channels (e.g. R=0 in a green-blue gradient or
++      //    R=255 on a red-on-white stroke) are never mutated;
++      //  - smooth low-contrast linear gradient interiors remain monotonic;
++      //  - neutral/grayscale anti-aliased pixels shift luminance uniformly
++      //    across R=G=B so chromatic tint is never injected into grayscale AA.
++      uint8_t min_r = pixel.r;
++      uint8_t max_r = pixel.r;
++      uint8_t min_g = pixel.g;
++      uint8_t max_g = pixel.g;
++      uint8_t min_b = pixel.b;
++      uint8_t max_b = pixel.b;
++      bool has_left = false;
++      bool has_right = false;
++      bool has_up = false;
++      bool has_down = false;
++      MoltskinPixel left_px;
++      MoltskinPixel right_px;
++      MoltskinPixel up_px;
++      MoltskinPixel down_px;
++
++      if (reference_x > 0) {
++        has_left = true;
++        left_px = ReadPixel(*reference, reference_x - 1, reference_y);
++        min_r = std::min(min_r, left_px.r);
++        max_r = std::max(max_r, left_px.r);
++        min_g = std::min(min_g, left_px.g);
++        max_g = std::max(max_g, left_px.g);
++        min_b = std::min(min_b, left_px.b);
++        max_b = std::max(max_b, left_px.b);
++      }
++      if (reference_x + 1 < reference_width) {
++        has_right = true;
++        right_px = ReadPixel(*reference, reference_x + 1, reference_y);
++        min_r = std::min(min_r, right_px.r);
++        max_r = std::max(max_r, right_px.r);
++        min_g = std::min(min_g, right_px.g);
++        max_g = std::max(max_g, right_px.g);
++        min_b = std::min(min_b, right_px.b);
++        max_b = std::max(max_b, right_px.b);
++      }
++      if (reference_y > 0) {
++        has_up = true;
++        up_px = ReadPixel(*reference, reference_x, reference_y - 1);
++        min_r = std::min(min_r, up_px.r);
++        max_r = std::max(max_r, up_px.r);
++        min_g = std::min(min_g, up_px.g);
++        max_g = std::max(max_g, up_px.g);
++        min_b = std::min(min_b, up_px.b);
++        max_b = std::max(max_b, up_px.b);
++      }
++      if (reference_y + 1 < reference_height) {
++        has_down = true;
++        down_px = ReadPixel(*reference, reference_x, reference_y + 1);
++        min_r = std::min(min_r, down_px.r);
++        max_r = std::max(max_r, down_px.r);
++        min_g = std::min(min_g, down_px.g);
++        max_g = std::max(max_g, down_px.g);
++        min_b = std::min(min_b, down_px.b);
++        max_b = std::max(max_b, down_px.b);
++      }
++
++      // Check each axis (horizontal and vertical) independently: a channel is
++      // a genuine anti-aliased transition only if it lies strictly between its
++      // opposite neighbours along the same axis AND is not a smooth
++      // low-contrast linear ramp (span <= 10 and |2*c - (a+b)| <= 2).
++      auto is_aa_channel = [](int c, bool has_a, int a, bool has_b, int b) {
++        if (!has_a || !has_b) {
++          return false;
++        }
++        const int lo = std::min(a, b);
++        const int hi = std::max(a, b);
++        // Require a genuine interior step (at least 3 levels away from both
++        // opposite neighbours) so 1-2 level Skia gradient dithering next to a
++        // sharp boundary is never mistaken for an anti-aliased transition.
++        if (c - lo < 3 || hi - c < 3) {
++          return false;
++        }
++        const int span = hi - lo;
++        const bool is_smooth_ramp =
++            span <= 10 && std::abs(2 * c - (a + b)) <= 2;
++        return !is_smooth_ramp;
++      };
++
++      const bool r_interior =
++          is_aa_channel(pixel.r, has_left, left_px.r, has_right, right_px.r) ||
++          is_aa_channel(pixel.r, has_up, up_px.r, has_down, down_px.r);
++      const bool g_interior =
++          is_aa_channel(pixel.g, has_left, left_px.g, has_right, right_px.g) ||
++          is_aa_channel(pixel.g, has_up, up_px.g, has_down, down_px.g);
++      const bool b_interior =
++          is_aa_channel(pixel.b, has_left, left_px.b, has_right, right_px.b) ||
++          is_aa_channel(pixel.b, has_up, up_px.b, has_down, down_px.b);
++      if (!r_interior && !g_interior && !b_interior) {
++        continue;
++      }
++
++      const uint32_t rgba =
++          static_cast<uint32_t>(pixel.r) |
++          (static_cast<uint32_t>(pixel.g) << 8) |
++          (static_cast<uint32_t>(pixel.b) << 16) |
++          (static_cast<uint32_t>(pixel.a) << 24);
++      const uint32_t hash = MoltskinCanvasNoiseMix(
++          seed ^ (static_cast<uint32_t>(canvas_x) * 0x9e3779b1U) ^
++          (static_cast<uint32_t>(canvas_y) * 0x85ebca77U) ^
++          (rgba * 0xc2b2ae35U));
++
++      // Perturb about one quarter of eligible anti-aliased edge pixels.
++      if ((hash & 3U) != 0U) {
++        continue;
++      }
++
++      const int max_value = premultiplied ? pixel.a : 255;
++      int delta = ((hash >> 4) & 1U) ? 1 : -1;
++
++      const bool is_neutral =
++          std::abs(static_cast<int>(pixel.r) - static_cast<int>(pixel.g)) <= 2 &&
++          std::abs(static_cast<int>(pixel.g) - static_cast<int>(pixel.b)) <= 2 &&
++          std::abs(static_cast<int>(pixel.r) - static_cast<int>(pixel.b)) <= 2;
++      if (is_neutral) {
++        if (!r_interior || !g_interior || !b_interior) {
++          continue;
++        }
++        auto in_bounds = [&](int d) {
++          const int nr = static_cast<int>(pixel.r) + d;
++          const int ng = static_cast<int>(pixel.g) + d;
++          const int nb = static_cast<int>(pixel.b) + d;
++          return nr >= min_r && nr <= max_r && nr <= max_value &&
++                 ng >= min_g && ng <= max_g && ng <= max_value &&
++                 nb >= min_b && nb <= max_b && nb <= max_value;
++        };
++        if (!in_bounds(delta)) {
++          delta = -delta;
++          if (!in_bounds(delta)) {
++            continue;
++          }
++        }
++        pixel.r = static_cast<uint8_t>(static_cast<int>(pixel.r) + delta);
++        pixel.g = static_cast<uint8_t>(static_cast<int>(pixel.g) + delta);
++        pixel.b = static_cast<uint8_t>(static_cast<int>(pixel.b) + delta);
++        WritePixel(*pixmap, x, y, pixel);
++        continue;
++      }
++
++      std::array<uint8_t, 3> eligible = {};
++      size_t eligible_count = 0;
++      if (r_interior) {
++        eligible[eligible_count++] = 0;
++      }
++      if (g_interior) {
++        eligible[eligible_count++] = 1;
++      }
++      if (b_interior) {
++        eligible[eligible_count++] = 2;
++      }
++      if (eligible_count == 0) {
++        continue;
++      }
++      const uint8_t channel =
++          eligible[(hash >> 2) % static_cast<uint32_t>(eligible_count)];
++      uint8_t* value = channel == 0 ? &pixel.r : channel == 1 ? &pixel.g
++                                                              : &pixel.b;
++      const int ch_min = channel == 0 ? min_r : channel == 1 ? min_g : min_b;
++      const int ch_max = std::min(
++          max_value,
++          static_cast<int>(channel == 0 ? max_r : channel == 1 ? max_g : max_b));
++      int candidate = static_cast<int>(*value) + delta;
++      if (candidate < ch_min || candidate > ch_max) {
++        delta = -delta;
++        candidate = static_cast<int>(*value) + delta;
++      }
++      if (candidate < ch_min || candidate > ch_max) {
++        continue;
++      }
++      *value = static_cast<uint8_t>(candidate);
++      WritePixel(*pixmap, x, y, pixel);
++    }
++  }
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_MOLTSKIN_CANVAS_NOISE_H_
