@@ -117,7 +117,7 @@
       .replace(/⌘/g, "Ctrl");
   }
 
-  let currentLang = "zh-CN";
+  let currentLang = "ar";
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved && SUPPORTED_CODES.has(saved)) currentLang = saved;

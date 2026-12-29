@@ -278,6 +278,8 @@ export const lintIgnorePatterns = [
   ".repos",
   ".repos/**",
   "infra/task-cache/vendor/**",
+  // Third-party sources vendored as-is (Moltskin Browser); linted upstream.
+  "vendor/**",
   "dist",
   "dist-electron",
   "node_modules",
@@ -394,6 +396,8 @@ export default defineConfig({
     ignorePatterns: [
       ".repos/**",
       "infra/task-cache/vendor/**",
+      // Third-party sources vendored as-is (Moltskin Browser); formatted upstream.
+      "vendor/**",
       // Macroscope requires one glob per line; Markdown formatting corrupts it.
       ".macroscope/ignore.md",
       ".alchemy",
