@@ -1,0 +1,378 @@
+[project]
+name = "decepticon-workspace"
+# Workspace umbrella — never published. Dev version is <VERSION>.dev0;
+# per-package versions are stamped from the git tag at Docker build time. This root carries only the
+# shared tooling config (ruff/basedpyright/pytest/coverage) so the dev
+# workflow runs uniformly across the three published packages under
+# ``packages/``.
+version = "2.2.2.dev0"
+description = "Decepticon monorepo workspace (core / framework / sdk split)"
+requires-python = ">=3.13"
+dependencies = [
+    "decepticon",
+    "decepticon-core",
+    "decepticon-sdk",
+    # Temporary maintained orjson-compatible shim for transitive LangGraph imports.
+    "meteorjson[orjson]>=3.13.0,<4",
+]
+
+[project.optional-dependencies]
+# Passthrough extras so ``uv sync --extra neo4j`` from the workspace
+# root activates the framework's neo4j driver. Without this, the extra
+# is invisible at root because uv treats extras as per-project.
+neo4j = ["decepticon[neo4j]"]
+mcp = ["decepticon[mcp]"]
+openshell = ["decepticon[openshell]"]
+
+[tool.uv]
+# Virtual root — no wheel built from the workspace umbrella. Real
+# packages live under ``packages/*`` and are built per their own
+# ``[tool.hatch.build.targets.wheel]`` configs.
+package = false
+required-version = ">=0.13.14"
+# LangGraph packages still declare orjson. Use the maintained compatibility
+# shim until the Python runtime is retired and no transitive import needs it.
+exclude-dependencies = ["orjson"]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+decepticon = { workspace = true }
+decepticon-core = { workspace = true }
+decepticon-sdk = { workspace = true }
+
+# Project-level plugin activation, read by ``decepticon.plugin_loader``
+# from the CWD's pyproject.toml. Kept at the workspace root so the
+# in-checkout dev workflow (``make dev``, ``langgraph dev``,
+# ``make benchmark``) automatically activates both OSS bundles
+# without forcing every contributor to remember the env var.
+# OSS end-user installs that don't clone this repo fall back to the
+# hardcoded ``["standard"]`` default; downstream Docker images override via
+# ``ENV DECEPTICON_PLUGINS=standard,vendor``.
+
+[tool.decepticon.plugins]
+enabled = ["standard", "plugins"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=4.0.0",
+    "pytest-xdist>=3.6.0",
+    "ruff>=0.4.0",
+    "basedpyright>=1.37.0",
+    # The sandbox transport is dev-only for real loopback web tests in CI.
+    "curl-cffi==0.15.0",
+    "harbor>=0.17.1,<0.18",
+]
+lint = [
+    "bandit[toml]>=1.7.10",
+    "deptry>=0.20.0",
+    "vulture>=2.13",
+    "refurb>=2.0.0",
+    "radon>=6.0.1",
+    "xenon>=0.9.1",
+    "mypy>=1.13.0",
+    "yamllint>=1.35.1",
+]
+
+# ─────────────────────────────────────────────────────────────────────
+# Shared tooling — workspace-wide. Per-package overrides intentionally
+# absent: the three packages share a single Ruff + basedpyright +
+# pytest contract so contributors don't have to remember per-package
+# variations.
+# ─────────────────────────────────────────────────────────────────────
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = [
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    "benchmark/results",
+]
+
+[tool.ruff.lint]
+# TID251 = flake8-tidy-imports banned-api. Enables the
+# decepticon-core langchain-free guarantee at lint time
+# (complements the runtime test_no_runtime_deps subprocess check).
+select = ["E", "F", "I", "W", "TID251"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+# Mark all three workspace packages as first-party so isort groups
+# them together instead of treating ``decepticon_core`` /
+# ``decepticon_sdk`` as third-party.
+known-first-party = ["decepticon", "decepticon_core", "decepticon_sdk"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Spec §11.4: ``decepticon-core`` must never import these. The
+# per-file-ignores section below scopes the rule to the core layer
+# only — the framework + SDK packages legitimately use them.
+"langchain".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"langchain_core".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"langchain_anthropic".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"langchain_openai".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"langgraph".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"deepagents".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"httpx".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"fastapi".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+"uvicorn".msg = "decepticon-core must stay langchain-free (spec §11.4)"
+
+[tool.ruff.lint.per-file-ignores]
+# Scope banned-api to decepticon-core: the framework, SDK, LiteLLM
+# config handlers, benchmark harness, and clients legitimately depend
+# on langchain / langgraph / deepagents / httpx / fastapi.
+"packages/decepticon/**" = ["TID251"]
+"packages/decepticon-sdk/**" = ["TID251"]
+"benchmark/**" = ["TID251"]
+"clients/**" = ["TID251"]
+"scripts/**" = ["TID251"]
+"config/**" = ["TID251"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# Explicit sys.path entries (rootdir-relative) so test collection
+# resolves the three workspace packages from their src trees plus the
+# repo-root ``benchmark`` package — independent of whether the editable
+# install's .pth is active in the pytest process. CI's fresh runner
+# env doesn't reliably surface uv's editable finder to the pytest
+# subprocess, so this is the deterministic path.
+pythonpath = [
+    ".",
+    "packages/decepticon-core",
+    "packages/decepticon",
+    "packages/decepticon-sdk",
+]
+testpaths = [
+    "packages/decepticon-core/tests",
+    "packages/decepticon/tests",
+    "packages/decepticon-sdk/tests",
+]
+markers = [
+    "asyncio: mark test as async (pytest-asyncio)",
+    "live: explicitly enabled tests against externally provisioned services",
+    "integration: tests using owned local processes or HTTP fixtures",
+    "slow: integration-style tests that hit wall-clock timeouts or otherwise take seconds; deselected from the PR fast lane",
+]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+    "-ra",
+]
+
+[tool.coverage.run]
+source = [
+    "packages/decepticon/decepticon",
+    "packages/decepticon-core/decepticon_core",
+    "packages/decepticon-sdk/decepticon_sdk",
+]
+branch = true
+omit = [
+    "packages/decepticon/decepticon/__main__.py",
+    "packages/decepticon/decepticon/auth/providers/*",
+]
+
+[tool.coverage.html]
+directory = "htmlcov"
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "raise NotImplementedError",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "\\.\\.\\.",
+]
+show_missing = true
+skip_covered = false
+
+[tool.basedpyright]
+pythonVersion = "3.13"
+include = [
+    "packages/decepticon-core",
+    "packages/decepticon-core/tests",
+    "packages/decepticon",
+    "packages/decepticon/tests",
+    "packages/decepticon-sdk",
+    "packages/decepticon-sdk/tests",
+    "benchmark",
+]
+exclude = [
+    "**/__pycache__",
+    "**/node_modules",
+    "reference",
+    "packages/decepticon/decepticon/auth/providers",
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    "benchmark/results",
+]
+# Use pyright "standard" semantics rather than the basedpyright "all" default —
+# the existing codebase predates basedpyright's stricter rules. As code is
+# annotated over time, individual reports can be ratcheted back to "error".
+typeCheckingMode = "standard"
+reportMissingImports = "warning"
+reportMissingTypeStubs = "none"
+# Unknown types — common with langchain/langgraph dynamic interfaces
+reportUnknownMemberType = "none"
+reportUnknownArgumentType = "none"
+reportUnknownVariableType = "none"
+reportUnknownParameterType = "none"
+reportUnknownLambdaType = "none"
+reportMissingTypeArgument = "none"
+# basedpyright extras that fire on idiomatic Python
+reportAny = "none"
+reportExplicitAny = "none"
+reportImplicitOverride = "none"
+reportUnusedCallResult = "none"
+reportUnannotatedClassAttribute = "none"
+reportUninitializedInstanceVariable = "none"
+reportImplicitStringConcatenation = "none"
+reportPrivateUsage = "none"
+reportImportCycles = "none"
+reportPropertyTypeMismatch = "none"
+reportIgnoreCommentWithoutRule = "none"
+# Demote pre-existing issues to warnings (still surfaced, but non-blocking).
+# Real attribute-access bugs in newly-written code should still be caught:
+# add a # pyright: ignore[reportAttributeAccessIssue] comment at the call site
+# instead of escalating this back to "error" wholesale.
+reportAttributeAccessIssue = "warning"
+reportOperatorIssue = "warning"
+reportArgumentType = "warning"
+reportCallIssue = "warning"
+reportAssignmentType = "warning"
+reportReturnType = "warning"
+reportGeneralTypeIssues = "warning"
+# Phase 5 added ``py.typed`` markers to all three packages, which
+# flips pyright into strict re-export checking — re-exported imports
+# without an explicit ``__all__`` count as private. The existing
+# framework codebase predates this convention; demote to warning so
+# the migration list surfaces over time without blocking new work.
+reportPrivateImportUsage = "warning"
+
+[tool.bandit]
+exclude_dirs = [
+    "tests",
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    "node_modules",
+    ".venv",
+]
+skips = ["B101", "B404", "B603"]
+
+[tool.mypy]
+python_version = "3.13"
+files = [
+    "packages/decepticon-core/decepticon_core",
+    "packages/decepticon/decepticon",
+    "packages/decepticon-sdk/decepticon_sdk",
+]
+exclude = [
+    "tests/",
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    "node_modules",
+    ".venv",
+]
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = true
+warn_unused_ignores = false
+warn_redundant_casts = true
+warn_unreachable = false
+no_implicit_optional = true
+strict_equality = true
+show_error_codes = true
+show_column_numbers = true
+disable_error_code = [
+    "import-untyped",
+    "no-untyped-call",
+    "var-annotated",
+    "type-arg",
+    "assignment",
+    "arg-type",
+    "return-value",
+    "call-arg",
+    "attr-defined",
+    "operator",
+    "union-attr",
+    "index",
+    "no-redef",
+    "valid-type",
+    "misc",
+    "func-returns-value",
+    "unused-coroutine",
+    "type-var",
+    "override",
+    "call-overload",
+    "name-defined",
+    "abstract",
+    "list-item",
+    "return",
+    "dict-item",
+    "annotation-unchecked",
+]
+
+[tool.refurb]
+ignore = [
+    "FURB101",
+    "FURB103",
+    "FURB113",
+    "FURB118",
+    "FURB129",
+    "FURB144",
+    "FURB148",
+    "FURB152",
+    "FURB154",
+]
+
+[tool.vulture]
+paths = [
+    "packages/decepticon-core/decepticon_core",
+    "packages/decepticon/decepticon",
+    "packages/decepticon-sdk/decepticon_sdk",
+]
+exclude = [
+    "tests/",
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    ".venv/",
+    "node_modules/",
+]
+min_confidence = 80
+ignore_decorators = [
+    "@app.route",
+    "@router.*",
+    "@*.command",
+    "@pytest.fixture",
+    "@tool",
+    "@plugin",
+    "@cached_property",
+]
+ignore_names = [
+    "graph",
+    "SUBAGENT_SPEC",
+    "_*",
+    "test_*",
+    "Test*",
+    "Meta",
+    "Config",
+    "model_*",
+]
+
+[tool.deptry]
+extend_exclude = [
+    "tests",
+    "benchmark/xbow-validation-benchmarks",
+    "benchmark/MHBench",
+    "scripts",
+    ".venv",
+    "node_modules",
+]
+ignore = [
+    "DEP002",
+    "DEP004",
+    "DEP003",
+    "DEP001",
+]

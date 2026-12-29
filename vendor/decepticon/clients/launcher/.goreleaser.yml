@@ -1,0 +1,53 @@
+version: 2
+
+project_name: decepticon
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: decepticon
+    dir: .
+    main: ./main.go
+    binary: decepticon
+    env:
+      - CGO_ENABLED=0
+    # One artifact per OS/arch: Linux, macOS and Windows on amd64 + arm64.
+    # arm64 covers Apple Silicon and 64-bit Raspberry Pi OS (Pi 3/4/5).
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/BitterSecurity/Decepticon/clients/launcher/cmd.version={{.Version}}
+
+archives:
+  - id: binaries
+    format: binary
+    name_template: "decepticon-{{ .Os }}-{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  github:
+    owner: BitterSecurity
+    name: Decepticon
+  # The candidate is invisible to update checks until an operator qualifies
+  # its artifacts and dispatches publication for the exact tag.
+  draft: true
+  prerelease: auto
+  name_template: "v{{.Version}}"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

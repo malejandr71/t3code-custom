@@ -1,0 +1,38 @@
+# docker-compose.watch.yml: rebuild overrides for development
+#
+# Requires Docker Compose 2.22+ (introduces the `develop.watch` key).
+# Kept separate from docker-compose.yml so OSS users on older Compose
+# versions don't hit "Additional property develop is not allowed".
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.watch.yml watch
+#   # or via make:
+#   make dev
+#
+# Service `langgraph` is the historical Compose name for the Quantum
+# server. Rebuild the Quantum image inputs. Do not sync the old Python
+# package trees or rebuild containers/langgraph.Dockerfile.
+services:
+  langgraph:
+    develop:
+      watch:
+        - action: rebuild
+          path: ./runtime/quantum-agent
+        - action: rebuild
+          # Skills are copied into the Quantum image at /app/skills and
+          # loaded when the process starts. Rebuild so the image stays
+          # the source of those files.
+          path: ./packages/decepticon/decepticon/skills
+        - action: rebuild
+          path: ./containers/quantum-agent.Dockerfile
+
+  cli:
+    develop:
+      watch:
+        - action: sync
+          path: ./clients/tui/src
+          target: /app/src
+        - action: rebuild
+          path: ./clients/tui/package.json
+        - action: rebuild
+          path: ./containers/cli.Dockerfile

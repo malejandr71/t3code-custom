@@ -1,0 +1,208 @@
+name: Vouch Command
+
+on:
+  discussion_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  discussions: write
+
+jobs:
+  process-vouch:
+    if: >-
+      github.repository_owner == 'BitterSecurity' &&
+      github.event.comment.body == '/vouch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Process /vouch command
+        id: vouch
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const commenter = context.payload.comment.user.login;
+            const discussionAuthor = context.payload.discussion.user.login;
+            const discussionNumber = context.payload.discussion.number;
+
+            // --- Helpers ---
+
+            async function getDiscussionId() {
+              const query = `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  discussion(number: $number) { id }
+                }
+              }`;
+              const { repository } = await github.graphql(query, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                number: discussionNumber,
+              });
+              return repository.discussion.id;
+            }
+
+            async function postDiscussionComment(body) {
+              const discussionId = await getDiscussionId();
+              const mutation = `mutation($discussionId: ID!, $body: String!) {
+                addDiscussionComment(input: {discussionId: $discussionId, body: $body}) {
+                  comment { id }
+                }
+              }`;
+              await github.graphql(mutation, { discussionId, body });
+            }
+
+            async function closeDiscussion() {
+              const discussionId = await getDiscussionId();
+              const mutation = `mutation($discussionId: ID!) {
+                closeDiscussion(input: {discussionId: $discussionId}) {
+                  discussion { id }
+                }
+              }`;
+              await github.graphql(mutation, { discussionId });
+            }
+
+            // --- Authorization ---
+
+            let isMaintainer = false;
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username: commenter,
+              });
+              isMaintainer = ['admin', 'maintain', 'write'].includes(data.permission);
+            } catch (e) {
+              console.log(`Permission check failed: ${e.message}`);
+            }
+
+            if (!isMaintainer) {
+              console.log(`${commenter} does not have maintainer permissions. Ignoring.`);
+              core.setOutput('newly_vouched', 'false');
+              return;
+            }
+
+            // --- Read VOUCHED.td ---
+
+            const filePath = '.github/VOUCHED.td';
+            const branch = 'vouched';
+
+            // Ensure the "vouched" branch exists. If not, create it from main.
+            try {
+              await github.rest.repos.getBranch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                branch,
+              });
+            } catch (e) {
+              if (e.status === 404) {
+                console.log('Creating "vouched" branch from main.');
+                const { data: mainRef } = await github.rest.git.getRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: `heads/${context.payload.repository.default_branch}`,
+                });
+                await github.rest.git.createRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: 'refs/heads/vouched',
+                  sha: mainRef.object.sha,
+                });
+              } else {
+                throw e;
+              }
+            }
+
+            // --- Parse .td format ---
+
+            function isVouched(content, username) {
+              return content
+                .split('\n')
+                .map(line => line.trim())
+                .filter(line => line && !line.startsWith('#') && !line.startsWith('-'))
+                .some(name => name.toLowerCase() === username.toLowerCase());
+            }
+
+            async function readVouched() {
+              const { data } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: filePath,
+                ref: branch,
+              });
+              return { content: Buffer.from(data.content, 'base64').toString('utf-8'), sha: data.sha };
+            }
+
+            // --- Append username and commit ---
+
+            // The file sha rejects a stale write with 409, so concurrent /vouch
+            // runs re-read and retry instead of serializing through a
+            // concurrency group, which cancels queued runs.
+            let added = false;
+            for (let attempt = 1; !added; attempt++) {
+              const current = await readVouched();
+              if (isVouched(current.content, discussionAuthor)) break;
+              try {
+                await github.rest.repos.createOrUpdateFileContents({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  path: filePath,
+                  message: `chore: vouch ${discussionAuthor}`,
+                  content: Buffer.from(current.content.trimEnd() + '\n' + discussionAuthor + '\n').toString('base64'),
+                  sha: current.sha,
+                  branch,
+                });
+                added = true;
+              } catch (e) {
+                if (e.status !== 409 || attempt === 5) throw e;
+                console.log(`VOUCHED.td changed during attempt ${attempt}. Re-reading.`);
+              }
+            }
+
+            if (!added) {
+              console.log(`${discussionAuthor} is already vouched.`);
+              core.setOutput('newly_vouched', 'false');
+              await postDiscussionComment(
+                `@${discussionAuthor} is already vouched. They can submit pull requests.`
+              );
+              await closeDiscussion();
+              return;
+            }
+
+            // --- Confirm ---
+
+            await postDiscussionComment([
+              `@${discussionAuthor} has been vouched by @${commenter}.`,
+              '',
+              'You can now submit pull requests to Decepticon. Welcome aboard.',
+              '',
+              'Please read [CONTRIBUTING.md](https://github.com/BitterSecurity/Decepticon/blob/main/CONTRIBUTING.md) before submitting.',
+            ].join('\n'));
+
+            await closeDiscussion();
+
+            core.setOutput('newly_vouched', 'true');
+            core.setOutput('handle', discussionAuthor);
+            core.setOutput('voucher', commenter);
+            core.setOutput('discussion_url', context.payload.discussion.html_url || '');
+
+            console.log(`Vouched ${discussionAuthor} (approved by ${commenter}) and closed the discussion.`);
+
+      # VOUCHED.td lives on the dedicated "vouched" branch and is updated
+      # with GITHUB_TOKEN, so a push workflow would not run. Notify here
+      # only after a newly added handle. continue-on-error keeps a Discord
+      # outage from failing the vouch itself.
+      - name: Check out notification helper
+        if: steps.vouch.outputs.newly_vouched == 'true'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Notify Discord of new vouch
+        if: steps.vouch.outputs.newly_vouched == 'true'
+        continue-on-error: true
+        env:
+          DISCORD_CONTRIBUTE_WEBHOOK: ${{ secrets.DISCORD_CONTRIBUTE_WEBHOOK }}
+          VOUCH_HANDLE: ${{ steps.vouch.outputs.handle }}
+          VOUCH_BY: ${{ steps.vouch.outputs.voucher }}
+          VOUCH_DISCUSSION_URL: ${{ steps.vouch.outputs.discussion_url }}
+        run: python3 .github/scripts/discord_notify.py vouch
