@@ -1,0 +1,10 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+httpx[socks]>=0.27,<1
+cryptography>=50,<51
+maxminddb>=2.6,<3
+platformdirs>=4.0,<5
+psutil>=6.1,<8
+pillow>=10.4
+mcp>=2.0,<3
+tzdata>=2024.1; sys_platform == "win32"

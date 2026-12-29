@@ -1,0 +1,509 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] WebAudio buffer, analyser & destination channel fingerprint protection
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_buffer.cc b/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
+index 9a66186d8e..173aadfaa0 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_buffer.cc
+@@ -35,6 +35,7 @@
+ #include "base/containers/span.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_audio_buffer_options.h"
+ #include "third_party/blink/renderer/modules/webaudio/base_audio_context.h"
++#include "third_party/blink/renderer/modules/webaudio/moltskin_audio_noise.h"
+ #include "third_party/blink/renderer/platform/audio/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_messages.h"
+@@ -199,6 +200,7 @@ AudioBuffer::AudioBuffer(AudioBus* bus)
+     channel_data_array->AsSpan().copy_from(bus->Channel(i)->Span());
+     channels_.push_back(channel_data_array);
+   }
++  ApplyMoltskinAudioNoise();
+ }
+ 
+ NotShared<DOMFloat32Array> AudioBuffer::getChannelData(
+@@ -312,6 +314,16 @@ void AudioBuffer::copyToChannel(NotShared<DOMFloat32Array> source,
+   dst.subspan(buffer_offset, count).copy_from(src.first(count));
+ }
+ 
++void AudioBuffer::ApplyMoltskinAudioNoise() {
++  if (moltskin_noise_applied_ || GetMoltskinAudioNoiseSeed() == 0) {
++    return;
++  }
++  moltskin_noise_applied_ = true;
++  for (unsigned channel = 0; channel < channels_.size(); ++channel) {
++    AddMoltskinAudioNoise(channels_[channel]->AsSpan(), channel);
++  }
++}
++
+ void AudioBuffer::Zero() {
+   for (unsigned i = 0; i < channels_.size(); ++i) {
+     if (NotShared<DOMFloat32Array> array = getChannelData(i)) {
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_buffer.h b/third_party/blink/renderer/modules/webaudio/audio_buffer.h
+index 0dd11f830e..005bab64b0 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_buffer.h
++++ b/third_party/blink/renderer/modules/webaudio/audio_buffer.h
+@@ -108,6 +108,7 @@ class MODULES_EXPORT AudioBuffer final : public ScriptWrappable {
+                      ExceptionState&);
+ 
+   void Zero();
++  void ApplyMoltskinAudioNoise();
+ 
+   void Trace(Visitor* visitor) const override {
+     visitor->Trace(channels_);
+@@ -123,6 +124,7 @@ class MODULES_EXPORT AudioBuffer final : public ScriptWrappable {
+   uint32_t length_;
+ 
+   HeapVector<Member<DOMFloat32Array>> channels_;
++  bool moltskin_noise_applied_ = false;
+ };
+ 
+ // Shared data that audio threads can hold onto.
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_context.cc b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+index 2640cbbe2d..f09c174642 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_context.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "third_party/blink/renderer/modules/webaudio/audio_context.h"
+ 
++#include "third_party/blink/public/common/moltskin_hardware.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
++
+ #include <algorithm>
+ #include <atomic>
+ 
+@@ -1415,6 +1418,32 @@ double AudioContext::baseLatency() const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
+   DCHECK(destinationNode());
+ 
++  if (const uint32_t seed = GetMoltskinHardwareSeed();
++      seed != 0 && sampleRate() > 0.0f) {
++    const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++    const uint32_t pick = MoltskinHardwareMix(seed ^ 0x41554431U) % 100U;
++    double frames = 256.0;
++    if (platform && platform->platform == "windows") {
++      if (pick < 45U) {
++        frames = 480.0;
++      } else if (pick < 70U) {
++        frames = 512.0;
++      } else if (pick < 85U) {
++        frames = 448.0;
++      } else {
++        frames = 960.0;
++      }
++    } else {
++      if (pick < 50U) {
++        frames = 256.0;
++      } else if (pick < 75U) {
++        frames = 128.0;
++      } else {
++        frames = 512.0;
++      }
++    }
++    return frames / static_cast<double>(sampleRate());
++  }
+   return base_latency_;
+ }
+ 
+@@ -1422,6 +1451,29 @@ double AudioContext::outputLatency() const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_thread_sequence_checker_);
+   DCHECK(destinationNode());
+ 
++  if (const uint32_t seed = GetMoltskinHardwareSeed(); seed != 0) {
++    if (ContextState() == V8AudioContextState::Enum::kSuspended) {
++      return 0.0;
++    }
++    const double base = baseLatency();
++    const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++    const uint32_t bucket = MoltskinHardwareMix(seed ^ 0x41554432U) & 3U;
++    double extra = 0.008;
++    if (platform && platform->platform == "windows") {
++      constexpr std::array<double, 4> kWinExtra = {0.010, 0.016, 0.020, 0.030};
++      extra = kWinExtra[bucket];
++    } else {
++      constexpr std::array<double, 4> kPosixExtra = {0.004, 0.008, 0.012, 0.016};
++      extra = kPosixExtra[bucket];
++    }
++    const double factor = GetOutputLatencyQuantizingFactor();
++    const double raw = base + extra;
++    if (factor > 0.0) {
++      const double quantized = std::ceil(raw / factor) * factor;
++      return std::max(base, quantized);
++    }
++    return raw;
++  }
+   DeferredTaskHandler::GraphAutoLocker locker(GetDeferredTaskHandler());
+ 
+   double factor = GetOutputLatencyQuantizingFactor();
+diff --git a/third_party/blink/renderer/modules/webaudio/audio_node.cc b/third_party/blink/renderer/modules/webaudio/audio_node.cc
+index c3b048e65a..0ba083f0de 100644
+--- a/third_party/blink/renderer/modules/webaudio/audio_node.cc
++++ b/third_party/blink/renderer/modules/webaudio/audio_node.cc
+@@ -101,6 +101,22 @@ void AudioNode::SetHandler(scoped_refptr<AudioHandler> handler) {
+   if (handler_->GetNodeType() != AudioHandler::NodeType::kNodeTypeDestination) {
+     ReportDidCreate();
+   }
++  switch (handler_->GetNodeType()) {
++    case AudioHandler::NodeType::kNodeTypeOscillator:
++    case AudioHandler::NodeType::kNodeTypeDynamicsCompressor:
++    case AudioHandler::NodeType::kNodeTypeBiquadFilter:
++    case AudioHandler::NodeType::kNodeTypeIIRFilter:
++    case AudioHandler::NodeType::kNodeTypeWaveShaper:
++    case AudioHandler::NodeType::kNodeTypeConvolver:
++    case AudioHandler::NodeType::kNodeTypePanner:
++    case AudioHandler::NodeType::kNodeTypeStereoPanner:
++      if (BaseAudioContext* ctx = context()) {
++        ctx->SetMoltskinAudioNoiseEligible();
++      }
++      break;
++    default:
++      break;
++  }
+ 
+ #if DEBUG_AUDIONODE_REFERENCES
+   fprintf(stderr, "[%16p]: %16p: %2d: AudioNode::AudioNode %16p\n", context(),
+diff --git a/third_party/blink/renderer/modules/webaudio/base_audio_context.h b/third_party/blink/renderer/modules/webaudio/base_audio_context.h
+index b77a86c4c9..7b674a3d30 100644
+--- a/third_party/blink/renderer/modules/webaudio/base_audio_context.h
++++ b/third_party/blink/renderer/modules/webaudio/base_audio_context.h
+@@ -281,6 +281,13 @@ class MODULES_EXPORT BaseAudioContext
+ 
+   virtual void StartRendering();
+ 
++  void SetMoltskinAudioNoiseEligible() {
++    moltskin_audio_noise_eligible_ = true;
++  }
++  bool ShouldApplyMoltskinAudioNoise() const {
++    return moltskin_audio_noise_eligible_;
++  }
++
+   void NotifyStateChange();
+ 
+   // A context is considered closed if:
+@@ -432,6 +439,7 @@ class MODULES_EXPORT BaseAudioContext
+   // This cannot be nullptr once it is assigned from AudioWorkletThread until
+   // the BaseAudioContext goes away.
+   raw_ptr<WorkerThread, DanglingUntriaged> audio_worklet_thread_ = nullptr;
++  bool moltskin_audio_noise_eligible_ = false;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webaudio/moltskin_audio_noise.h b/third_party/blink/renderer/modules/webaudio/moltskin_audio_noise.h
+new file mode 100644
+index 0000000000..5dd5968971
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webaudio/moltskin_audio_noise.h
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBAUDIO_MOLTSKIN_AUDIO_NOISE_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBAUDIO_MOLTSKIN_AUDIO_NOISE_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/strings/string_number_conversions.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++inline uint32_t GetMoltskinAudioNoiseSeed() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinAudioNoise)) {
++    return 0;
++  }
++  uint32_t seed = 0;
++  if (!base::StringToUint(
++          command_line->GetSwitchValueASCII(switches::kMoltskinAudioNoise),
++          &seed)) {
++    return 0;
++  }
++  return seed;
++}
++
++inline uint32_t MoltskinAudioNoiseMix(uint32_t value) {
++  value ^= value >> 16;
++  value *= 0x7feb352dU;
++  value ^= value >> 15;
++  value *= 0x846ca68bU;
++  value ^= value >> 16;
++  return value;
++}
++
++inline uint32_t MoltskinAudioNoiseHash(uint32_t seed,
++                                      size_t index,
++                                      uint32_t domain) {
++  return MoltskinAudioNoiseMix(
++      seed ^ (static_cast<uint32_t>(index) * 0x9e3779b1U) ^
++      (domain * 0x85ebca77U));
++}
++
++// Continuous [-1, 1] perturbation instead of the old {-1, 0, +1} step.
++inline float MoltskinAudioSignedUnit(uint32_t hash) {
++  return static_cast<float>(hash & 0xFFFFU) / 32767.5f - 1.0f;
++}
++
++// Pure silence and constant DC (ConstantSourceNode, leading silence) contain no
++// renderer-specific floating point variation and must stay exact.
++inline bool MoltskinAudioHasDynamicSignal(base::span<const float> samples) {
++  bool seen = false;
++  float min_value = 0.0f;
++  float max_value = 0.0f;
++  float max_abs = 0.0f;
++  for (float value : samples) {
++    if (!std::isfinite(value)) {
++      continue;
++    }
++    if (!seen) {
++      min_value = max_value = value;
++      seen = true;
++    } else {
++      min_value = std::min(min_value, value);
++      max_value = std::max(max_value, value);
++    }
++    max_abs = std::max(max_abs, std::fabs(value));
++  }
++  return seen && max_abs > 1.0e-7f && (max_value - min_value) > 1.0e-7f;
++}
++
++inline void AddMoltskinAudioNoise(base::span<float> samples,
++                                  unsigned channel_index) {
++  const uint32_t seed = GetMoltskinAudioNoiseSeed();
++  if (seed == 0 || !MoltskinAudioHasDynamicSignal(samples)) {
++    return;
++  }
++  for (size_t i = 0; i < samples.size(); ++i) {
++    const float value = samples[i];
++    if (!std::isfinite(value) || std::fabs(value) <= 1.0e-7f) {
++      // Keep exact digital silence exact.
++      continue;
++    }
++    const uint32_t hash = MoltskinAudioNoiseHash(seed, i, channel_index);
++    const float scale = std::min(1.0e-5f, std::fabs(value) * 1.5e-5f);
++    const float delta = MoltskinAudioSignedUnit(hash) * scale;
++    samples[i] = std::clamp(value + delta, -1.0f, 1.0f);
++  }
++}
++
++// Shared by GetFloatFrequencyData and GetByteFrequencyData. Both APIs must use
++// the same perturbed decibel value or their quantized results contradict each
++// other.
++inline double MoltskinPerturbAnalyserDb(double db_magnitude,
++                                        float linear_value,
++                                        double min_decibels,
++                                        size_t index,
++                                        uint32_t seed) {
++  if (seed == 0 || linear_value <= 0.0f || !std::isfinite(db_magnitude) ||
++      db_magnitude <= min_decibels) {
++    return db_magnitude;
++  }
++  const uint32_t hash = MoltskinAudioNoiseHash(seed, index, 0x100U);
++  return db_magnitude + static_cast<double>(MoltskinAudioSignedUnit(hash)) *
++                            0.015;
++}
++
++// Shared by GetFloatTimeDomainData and GetByteTimeDomainData. The byte API
++// quantizes this exact float value instead of adding noise independently.
++inline float MoltskinPerturbAnalyserTimeSample(float value,
++                                               size_t index,
++                                               uint32_t seed,
++                                               bool has_signal) {
++  if (seed == 0 || !has_signal || !std::isfinite(value) ||
++      std::fabs(value) <= 1.0e-7f) {
++    return value;
++  }
++  const uint32_t hash = MoltskinAudioNoiseHash(seed, index, 0x102U);
++  const float delta = MoltskinAudioSignedUnit(hash) * 1.5e-4f;
++  return std::clamp(value + delta, -1.0f, 1.0f);
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBAUDIO_MOLTSKIN_AUDIO_NOISE_H_
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+index 3200c4522c..7d2da1fbdf 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -38,6 +38,7 @@
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/modules/webaudio/audio_buffer.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_listener.h"
+ #include "third_party/blink/renderer/modules/webaudio/deferred_task_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_completion_event.h"
+@@ -577,6 +578,9 @@ void OfflineAudioContext::OnChunkRendered() {
+   Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
+ 
+   CHECK(rendered_buffer);
++  if (ShouldApplyMoltskinAudioNoise()) {
++    rendered_buffer->ApplyMoltskinAudioNoise();
++  }
+   // Keep the target queued across `Resolve()` so synchronous thenable getters
+   // can enqueue more chunks without starting a duplicate render.
+   resolver->Resolve(rendered_buffer.Get());
+diff --git a/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc b/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
+index 3a6e46a39f..d772b76713 100644
+--- a/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
++++ b/third_party/blink/renderer/modules/webaudio/realtime_analyser.cc
+@@ -33,6 +33,7 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "media/base/audio_bus.h"
++#include "third_party/blink/renderer/modules/webaudio/moltskin_audio_noise.h"
+ #include "third_party/blink/renderer/platform/audio/audio_bus.h"
+ #include "third_party/blink/renderer/platform/audio/audio_utilities.h"
+ #include "third_party/blink/renderer/platform/audio/vector_math.h"
+@@ -124,11 +125,13 @@ void RealtimeAnalyser::GetFloatFrequencyData(DOMFloat32Array* destination_array,
+   const size_t source_length = magnitude_buffer_.size();
+   const size_t len = std::min(source_length, destination_array->length());
+   if (len > 0) {
++    const uint32_t seed = GetMoltskinAudioNoiseSeed();
+     base::span<float> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       const float linear_value = magnitude_buffer_[i];
+       const double db_mag = audio_utilities::LinearToDecibels(linear_value);
+-      destination[i] = static_cast<float>(db_mag);
++      destination[i] = static_cast<float>(MoltskinPerturbAnalyserDb(
++          db_mag, linear_value, min_decibels_, i, seed));
+     }
+   }
+ }
+@@ -157,15 +160,20 @@ void RealtimeAnalyser::GetByteFrequencyData(DOMUint8Array* destination_array,
+                                        : 1.0 / (max_decibels_ - min_decibels_);
+     const double min_decibels = min_decibels_;
+ 
++    const uint32_t seed = GetMoltskinAudioNoiseSeed();
+     base::span<unsigned char> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       const float linear_value = magnitude_buffer_[i];
+       const double db_mag = audio_utilities::LinearToDecibels(linear_value);
++      const float noisy_db = static_cast<float>(MoltskinPerturbAnalyserDb(
++          db_mag, linear_value, min_decibels_, i, seed));
+ 
+       // The range m_minDecibels to m_maxDecibels will be scaled to byte values
+-      // from 0 to UCHAR_MAX.
++      // from 0 to UCHAR_MAX. Quantize the same float value returned by
++      // getFloatFrequencyData so the two APIs stay mathematically consistent.
+       const double scaled_value =
+-          UCHAR_MAX * (db_mag - min_decibels) * range_scale_factor;
++          UCHAR_MAX * (static_cast<double>(noisy_db) - min_decibels) *
++          range_scale_factor;
+ 
+       // Clip to valid range.
+       destination[i] =
+@@ -188,14 +196,36 @@ void RealtimeAnalyser::GetFloatTimeDomainData(
+ 
+     const unsigned write_index = GetWriteIndex();
+ 
++    bool seen = false;
++    float min_value = 0.0f;
++    float max_value = 0.0f;
++    float max_abs = 0.0f;
++    for (unsigned i = 0; i < len; ++i) {
++      const float value =
++          input_buffer_[(i + write_index - fft_size + kInputBufferSize) %
++                        kInputBufferSize];
++      if (!seen) {
++        min_value = max_value = value;
++        seen = true;
++      } else {
++        min_value = std::min(min_value, value);
++        max_value = std::max(max_value, value);
++      }
++      max_abs = std::max(max_abs, std::fabs(value));
++    }
++    const bool has_signal =
++        seen && max_abs > 1.0e-7f && (max_value - min_value) > 1.0e-7f;
++    const uint32_t seed = GetMoltskinAudioNoiseSeed();
++
+     base::span<float> destination = destination_array->AsSpan();
+     for (unsigned i = 0; i < len; ++i) {
+       // Buffer access is protected due to modulo operation.
+-      float value =
++      const float value =
+           input_buffer_[(i + write_index - fft_size + kInputBufferSize) %
+                         kInputBufferSize];
+ 
+-      destination[i] = value;
++      destination[i] =
++          MoltskinPerturbAnalyserTimeSample(value, i, seed, has_signal);
+     }
+   }
+ }
+@@ -213,12 +243,34 @@ void RealtimeAnalyser::GetByteTimeDomainData(DOMUint8Array* destination_array) {
+ 
+     const unsigned write_index = GetWriteIndex();
+ 
+-    base::span<unsigned char> destination = destination_array->AsSpan();
++    bool seen = false;
++    float min_value = 0.0f;
++    float max_value = 0.0f;
++    float max_abs = 0.0f;
+     for (unsigned i = 0; i < len; ++i) {
+-      // Buffer access is protected due to modulo operation.
+       const float value =
+           input_buffer_[(i + write_index - fft_size + kInputBufferSize) %
+                         kInputBufferSize];
++      if (!seen) {
++        min_value = max_value = value;
++        seen = true;
++      } else {
++        min_value = std::min(min_value, value);
++        max_value = std::max(max_value, value);
++      }
++      max_abs = std::max(max_abs, std::fabs(value));
++    }
++    const bool has_signal =
++        seen && max_abs > 1.0e-7f && (max_value - min_value) > 1.0e-7f;
++    const uint32_t seed = GetMoltskinAudioNoiseSeed();
++
++    base::span<unsigned char> destination = destination_array->AsSpan();
++    for (unsigned i = 0; i < len; ++i) {
++      // Buffer access is protected due to modulo operation.
++      const float value = MoltskinPerturbAnalyserTimeSample(
++          input_buffer_[(i + write_index - fft_size + kInputBufferSize) %
++                        kInputBufferSize],
++          i, seed, has_signal);
+ 
+       // Scale from nominal -1 -> +1 to unsigned byte.
+       const double scaled_value = 128 * (value + 1);
+diff --git a/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc b/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
+index e17abd89aa..24e6497426 100644
+--- a/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
++++ b/third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/webaudio/realtime_audio_destination_handler.h"
+ 
++#include "third_party/blink/public/common/moltskin_hardware.h"
++
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "media/base/output_device_info.h"
+@@ -211,6 +213,16 @@ void RealtimeAudioDestinationHandler::RestartRendering() {
+ }
+ 
+ uint32_t RealtimeAudioDestinationHandler::MaxChannelCount() const {
++  if (const uint32_t seed = GetMoltskinHardwareSeed(); seed != 0) {
++    const uint32_t pick = MoltskinHardwareMix(seed ^ 0x41554433U) % 100U;
++    if (pick < 85U) {
++      return 2U;
++    }
++    if (pick < 95U) {
++      return 6U;
++    }
++    return 8U;
++  }
+   // `platform_destination_` is null when its creation failed. The context is
+   // then rejected, but the inspector can still query it during teardown.
+   return platform_destination_ ? platform_destination_->MaxChannelCount() : 0;

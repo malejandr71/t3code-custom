@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "kernels": [
+    {
+      "version": "159.0.8154.113",
+      "major": 159,
+      "channel": "stable",
+      "channel_label": "Current Stable",
+      "channel_label_zh": "最新稳定版",
+      "commit": "d5259508ce2741a8a95a777bc5322901f84ffbf2",
+      "patch_rev": "v120",
+      "recommended": true,
+      "legacy": false,
+      "description": "Latest Chromium 159 security release (v120) with all 10 orthogonal Moltskin C++ anti-detect patches & V8 stealth (recommended default across macOS, Windows & Linux).",
+      "description_zh": "最新 Chromium 159 安全版本（v120），含全部 10 组最新防关联 C++ 补丁与 V8 隐身（macOS / Windows / Linux 推荐默认主力内核）。",
+      "downloads": {
+        "macos_arm64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v120.tar.gz",
+          "sha256": "c32a324c186e2a45b2d44003f85758a59a424e1dad3a0f2258c2a342a2fde420",
+          "size_mb": 187
+        },
+        "macos_x64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-x64-v120.tar.gz",
+          "sha256": "57869d6a9a8a0e7749912273bc7c211b1f0f4f5475fd2d150adeba55eebac5ee",
+          "size_mb": 207
+        },
+        "windows_x64": { "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-windows-x64-v120.zip", "sha256": "18ca60b624756e1455c66652b6c91a06a709815c010d42b8b8d24e5cba412014", "size_mb": 202 },
+        "linux_x86_64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-linux-x64-v120.tar.gz",
+          "sha256": "6bf70bbc2387ac37ef25eae34334bde5d04e3f04b9f8fe8a5a156fa006abaf23",
+          "size_mb": 203
+        }
+      }
+    },
+    {
+      "version": "159.0.8154.59",
+      "major": 159,
+      "channel": "stable_previous_patch",
+      "channel_label": "Stable (Previous Patch)",
+      "channel_label_zh": "稳定版（上一补丁）",
+      "commit": "feb46ee808abee961e9321277b70b55697d3f8ad",
+      "patch_rev": "v116",
+      "recommended": false,
+      "legacy": true,
+      "legacy_notice": "Legacy archived kernel (v116, missing latest v120 anti-detect patches). Use Chromium 159.0.8154.113 (v120) by default.",
+      "legacy_notice_zh": "历史兼容内核（停留在 v116，未含最新防关联补丁），日常与高风控环境建议默认使用 Chromium 159.0.8154.113 (v120)。",
+      "description": "Chromium 159.0.8154.59 (v116) previous-patch prebuilt kernel kept for legacy compatibility.",
+      "description_zh": "Chromium 159.0.8154.59（v116）上一补丁预编译内核，仅用于老环境兼容回退。",
+      "downloads": {
+        "macos_arm64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-macos-arm64-v116.tar.gz",
+          "sha256": "4f213aa82b9dc67d715d9d8a37acf7fd7ae10afa8dd5282123852a006b54f5a1",
+          "size_mb": 186
+        },
+        "windows_x64": { "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.59-windows-x64-v116.zip", "sha256": "1dcb382a3fe692890340fe71ae6fefde6a33de914429a70f2710d68487863241", "size_mb": 202 },
+        "linux_x86_64": { "url": "", "sha256": "", "size_mb": 210 }
+      }
+    },
+    {
+      "version": "158.0.8127.88",
+      "major": 158,
+      "channel": "previous_stable",
+      "channel_label": "Previous Stable (N-1)",
+      "channel_label_zh": "上一代稳定版 (N-1)",
+      "commit": "0cefb18236a23db1ebb6b2bc040fbbaf8cbe759e",
+      "patch_rev": "legacy",
+      "recommended": false,
+      "legacy": true,
+      "legacy_notice": "Legacy compatibility kernel (missing latest v120 anti-detect patches). Use Chromium 159.0.8154.113 (v120) by default.",
+      "legacy_notice_zh": "历史兼容内核（未含最新防关联补丁），日常与高风控环境建议默认使用 Chromium 159.0.8154.113 (v120)。",
+      "description": "Legacy Chromium 158 milestone kept for compatibility with older profiles (frozen at initial patch set).",
+      "description_zh": "历史 Chromium 158 兼容内核（停留在早期补丁集，仅作老环境兼容用途）。",
+      "downloads": {
+        "macos_arm64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-158.0.8127.88-macos-arm64.tar.gz",
+          "sha256": "71d7a3b7e35829690f5003c862c3eb39e7f215afac8df10a36cd8fd95e365473",
+          "size_mb": 184
+        },
+        "windows_x64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-158.0.8127.88-windows-x64.zip",
+          "sha256": "48134f4c6b417ab1766e0748e1feeb6d6c6e7e7d3c4ad825e977766cb2f4216d",
+          "size_mb": 199
+        },
+        "linux_x86_64": { "url": "", "sha256": "", "size_mb": 208 }
+      }
+    },
+    {
+      "version": "156.0.8078.129",
+      "major": 156,
+      "channel": "extended_stable",
+      "channel_label": "Extended Stable (ES)",
+      "channel_label_zh": "企业扩展稳定版 (ES)",
+      "commit": "1a2e4e6fe632976b81792a677a258fff32de7c05",
+      "patch_rev": "legacy",
+      "recommended": false,
+      "legacy": true,
+      "legacy_notice": "Legacy compatibility kernel (missing latest v120 anti-detect patches). Use Chromium 159.0.8154.113 (v120) by default.",
+      "legacy_notice_zh": "历史兼容内核（未含最新防关联补丁），日常与高风控环境建议默认使用 Chromium 159.0.8154.113 (v120)。",
+      "description": "Legacy Chromium 156 Extended Stable build kept for compatibility (frozen at initial patch set).",
+      "description_zh": "历史 Chromium 156 扩展稳定版兼容内核（停留在早期补丁集，仅作老环境兼容用途）。",
+      "downloads": {
+        "macos_arm64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-156.0.8078.129-macos-arm64.tar.gz",
+          "sha256": "754c06d8c9acfdfc57b15a79e02d03ee0f29a1f45f7afc3ce9e27c2f4f9d4491",
+          "size_mb": 178
+        },
+        "windows_x64": {
+          "url": "https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-156.0.8078.129-windows-x64.zip",
+          "sha256": "28c5338a51a81c42dd4d5a1136e13d38ed820b89dfb03ce60f49971d4432508a",
+          "size_mb": 193
+        },
+        "linux_x86_64": { "url": "", "sha256": "", "size_mb": 205 }
+      }
+    }
+  ]
+}

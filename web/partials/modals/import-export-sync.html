@@ -1,0 +1,320 @@
+<!-- 环境配置导入结果 -->
+<dialog class="mask" id="importReportMask" aria-labelledby="importReportTitle">
+  <div class="modal">
+    <div class="head"><span id="importReportTitle">环境配置导入结果</span></div>
+    <div class="body single">
+      <p id="importReportSummary"></p>
+      <section class="section" id="importSkipped"><h3>已跳过</h3><ul></ul></section>
+      <section class="section" id="importRenamed"><h3>已重命名</h3><ul></ul></section>
+    </div>
+    <div class="foot"><button class="btn primary" data-close="importReportMask">完成</button></div>
+  </div>
+</dialog>
+
+<!-- 表格批量导入窗口与代理（Excel / CSV / 复制粘贴） -->
+<dialog class="mask" id="tableImportMask" aria-labelledby="tableImportTitle">
+  <div class="modal ti-modal">
+    <div class="head">
+      <svg class="i" aria-hidden="true"><use href="#i-import"/></svg>
+      <span id="tableImportTitle">表格批量导入窗口与代理</span>
+      <button class="x" data-close="tableImportMask" type="button" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="ti-steps" id="tiSteps" role="tablist" aria-label="导入步骤">
+      <div class="ti-step active" data-ti-step="1"><span class="ti-step-num">1</span><span>上传或粘贴表格</span></div>
+      <div class="ti-step-sep" aria-hidden="true"></div>
+      <div class="ti-step" data-ti-step="2"><span class="ti-step-num">2</span><span>列映射与预览校验</span></div>
+      <div class="ti-step-sep" aria-hidden="true"></div>
+      <div class="ti-step" data-ti-step="3"><span class="ti-step-num">3</span><span>导入结果</span></div>
+    </div>
+    <div class="body single ti-body">
+      <!-- Step 1: 上传 / 粘贴 -->
+      <div id="tiStep1">
+        <div class="ti-tpl-bar">
+          <div>
+            <strong>支持 Excel (.xlsx)、CSV、JSON 及 AdsPower 文本导出 (.txt) 一键迁移</strong>
+            <div class="hint">单次最多 2000 行；自动识别比特浏览器 / AdsPower 导出的表格、JSON 与 key=value 文本、代理、2FA、系统指纹与大体积 Cookie</div>
+          </div>
+          <div class="ti-tpl-actions">
+            <button class="btn small" type="button" id="tiTplXlsxBtn">下载 Excel 模板 (.xlsx)</button>
+            <button class="btn small" type="button" id="tiTplCsvBtn">下载 CSV 模板 (.csv)</button>
+          </div>
+        </div>
+
+        <div class="ti-dropzone" id="tiDropZone" tabindex="0" role="button" aria-label="点击或拖拽上传 Excel、CSV、TXT 或 JSON 文件">
+          <input type="file" id="tiFileInput" accept=".xlsx,.csv,.tsv,.txt,.json,text/csv,text/plain,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
+          <svg class="i ti-drop-ico" aria-hidden="true"><use href="#i-import"/></svg>
+          <div class="ti-drop-title" id="tiDropTitle">点击选择或将 .xlsx / .csv / .txt / .json 文件拖到此处</div>
+          <div class="hint" id="tiDropSub">兼容比特浏览器 / AdsPower 导出的 Excel、CSV、JSON 与 AdsPower 文本 (.txt)，自动识别编码与字段，最大 20 MB</div>
+          <button class="btn small ghost" type="button" id="tiClearFileBtn" hidden>清除已选文件</button>
+        </div>
+
+        <div class="ti-paste-box">
+          <label for="tiPasteArea" class="ti-label">或直接粘贴 Excel / WPS 表格、竖线账号串（|）、BitBrowser / AdsPower JSON 或导出文本（可选）</label>
+          <textarea class="input" id="tiPasteArea" rows="4" spellcheck="false" placeholder="支持框选表格粘贴、竖线分隔账号串（如 账号|密码|邮箱|邮箱密码|token|client_id|备用邮箱），或比特浏览器 / AdsPower 导出的 JSON / .txt"></textarea>
+        </div>
+
+        <div class="ti-options-grid">
+          <label class="ti-check"><input type="checkbox" id="tiReuseProxy" checked><span>相同代理自动去重复用</span></label>
+          <label class="ti-check"><input type="checkbox" id="tiSyncVault" checked><span>账密与 2FA 同步到密码保险箱</span></label>
+          <label class="ti-check"><input type="checkbox" id="tiRandFp" checked><span>每行自动生成独立指纹</span></label>
+          <label class="ti-check"><input type="checkbox" id="tiKeepImportedUa"><span>保留表格旧 UA（默认跟随当前内核）</span></label>
+          <div class="ti-opt-selects">
+            <label class="ti-select-item">
+              <span>默认平台</span>
+              <select class="select" id="tiDefaultPlatform">
+                <option value="">不指定（按表格列）</option>
+              </select>
+            </label>
+            <label class="ti-select-item">
+              <span>默认所属模块</span>
+              <select class="select" id="tiDefaultModule">
+                <option value="">不指定（按表格列）</option>
+                <option value="social">社媒运营</option>
+                <option value="ai_web">AI 网页</option>
+                <option value="ecommerce">跨境电商</option>
+                <option value="scraper">数据采集</option>
+              </select>
+            </label>
+            <label class="ti-select-item">
+              <span>默认所属分组</span>
+              <select class="select" id="tiDefaultGroup">
+                <option value="">不指定（按表格列自动建组）</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="ti-local-dir-box" style="margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--panel-2);display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12.5px">可选：同时关联本地浏览器缓存总目录（一步导入存储 / 书签 / 历史）</strong>
+            <span class="hint">自动跳过已导入项，不覆盖表格/TXT 导入的 Cookie</span>
+          </div>
+          <div class="field-row" style="gap:6px">
+            <input class="input mono" id="tiLocalRootDir" type="text" dir="ltr" spellcheck="false" style="flex:1;font-size:12px" placeholder="选择各环境缓存总目录（支持 BitBrowser / AdsPower / Dolphin / Chrome 等）">
+            <button class="btn small" type="button" id="tiPickLocalRootBtn">选择文件夹</button>
+            <button class="btn small ghost" type="button" id="tiClearLocalRootBtn" hidden>清除</button>
+          </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
+            <label class="ti-check"><input type="checkbox" id="tiLocalPartStorage" checked><span>网站存储</span></label>
+            <label class="ti-check"><input type="checkbox" id="tiLocalPartBookmarks" checked><span>书签</span></label>
+            <label class="ti-check"><input type="checkbox" id="tiLocalPartHistory" checked><span>浏览历史</span></label>
+          </div>
+        </div>
+        <div class="field-error" id="tiStep1Error" role="alert" hidden></div>
+      </div>
+
+      <!-- Step 2: 预览与列映射 -->
+      <div id="tiStep2" hidden>
+        <div class="ti-summary-bar" id="tiSummaryBar"></div>
+        <div class="ti-limit-warn" id="tiLimitWarn" role="alert" hidden></div>
+        <div class="ti-limit-warn" id="tiDirectProxyWarn" role="alert" hidden></div>
+
+        <details class="ti-mapper" id="tiMapperBox">
+          <summary>
+            <strong id="tiMapperTitle">列映射设置</strong>
+            <span class="hint">系统已自动识别列名；如果原表表头不同，可在此手动调整对应关系</span>
+          </summary>
+          <div class="ti-preset-bar" id="tiPresetBar" hidden></div>
+          <div class="ti-mapper-grid" id="tiMapperGrid"></div>
+        </details>
+
+        <div class="ti-preview-wrap">
+          <table class="grid ti-preview-table" aria-label="导入预览表格">
+            <thead>
+              <tr>
+                <th style="width:36px;text-align:center"><input type="checkbox" id="tiSelectAllRows" aria-label="全选可导入行"></th>
+                <th style="width:52px">行号</th>
+                <th style="width:74px">状态</th>
+                <th>窗口与分组</th>
+                <th>平台与账号凭证</th>
+                <th>代理 IP</th>
+                <th>校验说明</th>
+              </tr>
+            </thead>
+            <tbody id="tiPreviewRows"></tbody>
+          </table>
+        </div>
+        <div class="field-error" id="tiStep2Error" role="alert" hidden></div>
+      </div>
+
+      <!-- Step 3: 结果报告 -->
+      <div id="tiStep3" hidden>
+        <div class="ti-result-grid" id="tiResultGrid"></div>
+        <div id="tiBatchLocalWrap" hidden style="margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--panel-2);display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <strong style="font-size:12.5px">本地目录同步补录</strong>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="btn small ghost" type="button" id="tiBatchLocalExportBtn" hidden>导出报告 CSV</button>
+              <button class="btn small ghost" type="button" id="tiBatchLocalStopBtn" hidden>停止</button>
+            </div>
+          </div>
+          <div class="hint" id="tiBatchLocalStatus" role="status"></div>
+          <div style="height:6px;border-radius:999px;background:var(--border);overflow:hidden">
+            <div id="tiBatchLocalProgress" style="height:100%;width:0%;background:var(--accent);transition:width .18s ease"></div>
+          </div>
+          <details id="tiBatchLocalDetails" class="ti-mapper" hidden style="margin-top:4px">
+            <summary style="font-size:12px"><strong id="tiBatchLocalDetailsTitle">查看未匹配 / 歧义 / 失败明细</strong></summary>
+            <div id="tiBatchLocalDetailsList" style="max-height:140px;overflow:auto;font-size:11.5px;color:var(--muted);line-height:1.5;padding-top:6px;display:flex;flex-direction:column;gap:3px"></div>
+          </details>
+        </div>
+        <div class="ti-result-actions" id="tiResultActions">
+          <button class="btn small" type="button" id="tiRetryCookiesBtn" hidden>一键补写失败 Cookie</button>
+          <button class="btn small" type="button" id="tiCheckNewProxiesBtn" hidden>批量检测新导入代理 IP</button>
+          <button class="btn small" type="button" id="tiDownloadFailedBtn" hidden>导出失败明细 CSV</button>
+        </div>
+        <div class="hint" id="tiProxyCheckStatus" role="status" style="margin-top:6px"></div>
+        <div id="tiFailedWrap" hidden style="margin-top:12px">
+          <div class="ti-label" style="margin-bottom:6px">未导入或存在异常的行</div>
+          <div class="ti-preview-wrap" style="max-height:220px">
+            <table class="grid ti-preview-table" aria-label="失败明细">
+              <thead>
+                <tr>
+                  <th style="width:64px">行号</th>
+                  <th style="width:200px">窗口名称</th>
+                  <th>原因</th>
+                </tr>
+              </thead>
+              <tbody id="tiFailedRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" id="tiCancelBtn" data-close="tableImportMask">取消</button>
+      <button class="btn" type="button" id="tiBackStep1Btn" hidden>上一步</button>
+      <div class="spacer"></div>
+      <button class="btn primary" type="button" id="tiNextPreviewBtn">下一步：解析并预览</button>
+      <button class="btn primary" type="button" id="tiCommitBtn" hidden>开始批量导入</button>
+      <button class="btn primary" type="button" id="tiFinishBtn" hidden>完成并查看窗口</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 导出窗口与代理表格（Excel / CSV） -->
+<dialog class="mask" id="tableExportMask" aria-labelledby="tableExportTitle">
+  <div class="modal" style="width:min(480px, 94vw)">
+    <div class="head">
+      <svg class="i" aria-hidden="true"><use href="#i-export"/></svg>
+      <span id="tableExportTitle">导出窗口与代理表格</span>
+      <button class="x" data-close="tableExportMask" type="button" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:14px">
+      <div class="field">
+        <label for="teScope">导出范围</label>
+        <select class="select" id="teScope">
+          <option value="all">全部浏览器窗口</option>
+          <option value="selected" id="teScopeSelectedOpt">当前已选窗口</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="teFormat">文件格式</label>
+        <select class="select" id="teFormat">
+          <option value="xlsx">Excel 表格 (.xlsx) — 推荐</option>
+          <option value="csv">CSV 表格 (.csv，UTF-8 兼容 Excel)</option>
+        </select>
+      </div>
+      <label class="ti-check" style="align-items:flex-start">
+        <input type="checkbox" id="teIncludeSecrets">
+        <span>
+          <strong>包含明文账号密码、2FA 密钥与代理密码</strong>
+          <div class="hint" style="margin-top:2px">默认仅导出脱敏状态；勾选后将导出明文凭证，请妥善保管导出文件</div>
+        </span>
+      </label>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" data-close="tableExportMask">取消</button>
+      <button class="btn primary" type="button" id="teExportGoBtn"><svg class="i" aria-hidden="true"><use href="#i-export"/></svg>导出表格</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 粘贴团队协作邀请码 -->
+<dialog class="mask" id="teamInviteMask" aria-labelledby="teamInviteTitle">
+  <div class="modal" style="width:min(520px, 94vw)">
+    <div class="head">
+      <span id="teamInviteTitle">粘贴团队邀请码一键接入</span>
+      <button class="x" data-close="teamInviteMask" type="button" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="field">
+        <label for="tiInviteCodeInput">团队邀请配置码</label>
+        <textarea class="input" id="tiInviteCodeInput" rows="3" dir="ltr" spellcheck="false" placeholder="粘贴管理员发来的 mskin-team-v1:… 配置串"></textarea>
+      </div>
+      <div class="field">
+        <label for="tiInvitePassInput">团队加密口令</label>
+        <input class="input" id="tiInvitePassInput" type="password" autocomplete="new-password" placeholder="输入团队共享加密口令">
+      </div>
+      <div class="field">
+        <label for="tiInviteMemberInput">本机成员昵称</label>
+        <input class="input" id="tiInviteMemberInput" placeholder="例如：运营小李-Win">
+      </div>
+      <div class="field-error" id="tiInviteErr" role="alert" hidden></div>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" data-close="teamInviteMask">取消</button>
+      <button class="btn primary" type="button" id="tiInviteJoinBtn">解包并接入团队</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 导出单窗口加密迁移包 (.mskin) -->
+<dialog class="mask" id="bundleExportMask" aria-labelledby="bundleExportTitle">
+  <div class="modal" style="width:min(480px, 94vw)">
+    <div class="head">
+      <span id="bundleExportTitle">导出单窗口加密迁移包 (.mskin)</span>
+      <button class="x" data-close="bundleExportMask" type="button" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="field">
+        <label for="beProfileSelect">选择要导出的窗口</label>
+        <select class="select" id="beProfileSelect"></select>
+      </div>
+      <div class="field">
+        <label for="bePassInput">迁移包加密口令（至少 4 位）</label>
+        <input class="input" id="bePassInput" type="password" autocomplete="new-password" placeholder="对方导入时需要输入此口令解密">
+      </div>
+      <label class="ti-check">
+        <input type="checkbox" id="beIncludeState" checked>
+        <span>包含便携 Cookie 与登录态（剔除大体积缓存）</span>
+      </label>
+      <div class="field-error" id="beErr" role="alert" hidden></div>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" data-close="bundleExportMask">取消</button>
+      <button class="btn primary" type="button" id="beExportGoBtn">加密导出 .mskin</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 导入单窗口加密迁移包 (.mskin) -->
+<dialog class="mask" id="bundleImportMask" aria-labelledby="bundleImportTitle">
+  <div class="modal" style="width:min(480px, 94vw)">
+    <div class="head">
+      <span id="bundleImportTitle">导入加密迁移包 (.mskin)</span>
+      <button class="x" data-close="bundleImportMask" type="button" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="body single" style="display:flex;flex-direction:column;gap:12px">
+      <div class="field">
+        <label for="biFileInput">选择 .mskin 迁移包文件</label>
+        <input class="input" id="biFileInput" type="file" accept=".mskin,application/octet-stream">
+      </div>
+      <div class="field">
+        <label for="biPassInput">解密口令</label>
+        <input class="input" id="biPassInput" type="password" autocomplete="new-password" placeholder="输入发送方设置的加密口令">
+      </div>
+      <div class="field">
+        <label for="biModeSelect">导入方式</label>
+        <select class="select" id="biModeSelect">
+          <option value="new">作为新窗口导入（不覆盖已有窗口）</option>
+          <option value="auto">若本机已有同 ID 窗口则更新覆盖</option>
+        </select>
+      </div>
+      <div class="field-error" id="biErr" role="alert" hidden></div>
+    </div>
+    <div class="foot">
+      <button class="btn" type="button" data-close="bundleImportMask">取消</button>
+      <button class="btn primary" type="button" id="biImportGoBtn">解密并还原窗口</button>
+    </div>
+  </div>
+</dialog>
+

@@ -1,0 +1,1377 @@
+    <!-- ============ 设置 ============ -->
+    <section class="page" id="page-settings" data-page="settings">
+      <header class="page-head">
+        <div class="page-title">
+          <h1>设置</h1>
+          <p>运行参数、代理检测与数据管理</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn primary" id="saveSettings">保存设置</button>
+        </div>
+      </header>
+      <div class="st-tabs-wrap">
+        <div class="st-tabs" id="settingsJumpBar" role="tablist" aria-label="设置分类">
+          <button type="button" class="st-tab active" role="tab" aria-selected="true" data-st-tab="general">通用</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="defaults">新建默认</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="network">网络与安全</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="kernel">浏览器内核</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="ai">导入 API-Key</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="team">团队协作</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="data">数据与备份</button>
+          <button type="button" class="st-tab" role="tab" aria-selected="false" tabindex="-1" data-st-tab="usage">用量统计</button>
+        </div>
+      </div>
+      <div class="scroll" id="settingsScroll">
+        <div class="settings-grid">
+          <div class="panel" data-st-cat="general" id="updatePanelCard">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="blue" aria-hidden="true"><svg class="i"><use href="#i-refresh"/></svg></span><span>版本与软件更新</span></span>
+              <span class="st-panel-sub">无损升级 · 完整保留本地环境与登录态</span>
+            </div>
+            <div class="panel-body">
+              <div class="upd-bar">
+                <div class="upd-meta">
+                  <div class="upd-ver-row">
+                    <span class="upd-brand">Moltskin Desktop</span>
+                    <span class="upd-ver-pill mono" id="updCurVer" data-no-i18n>__MOLTSKIN_VERSION__</span>
+                    <span class="upd-status-tag" id="updStatusTag" hidden></span>
+                  </div>
+                  <div class="upd-desc" id="updDescText">所有浏览器环境指纹、Cookie 登录态、代理 IP 与加密密钥均独立保存在本地数据目录，升级版本不会删除或重置任何数据。</div>
+                </div>
+                <div class="upd-actions">
+                  <button type="button" class="btn" id="updCheckBtn">
+                    <svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg>
+                    <span id="updCheckBtnText">检查更新</span>
+                  </button>
+                  <button type="button" class="btn primary" id="updInstallBtn" hidden>一键下载并更新</button>
+                  <a class="btn" id="updReleaseLink" href="https://github.com/yushui2022/Moltskin-Browser/releases" target="_blank" rel="noopener noreferrer" hidden>版本详情</a>
+                </div>
+              </div>
+              <div class="upd-progress-wrap" id="updProgressWrap" hidden>
+                <div class="upd-progress-track"><div class="upd-progress-fill" id="updProgressFill"></div></div>
+                <div class="upd-progress-msg" id="updProgressMsg"></div>
+              </div>
+              <div class="upd-notes" id="updNotesBox" hidden data-no-i18n></div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="general">
+            <div class="panel-head st-panel-head"><span class="st-head-title"><span class="st-head-ico" data-tone="violet" aria-hidden="true"><svg class="i"><use href="#i-sliders"/></svg></span><span>外观与语言</span></span></div>
+            <div class="panel-body">
+              <div class="pref-list">
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">外观模式</div>
+                    <div class="pref-desc">切换控制面板的浅色与深色基础外观</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" role="radiogroup" aria-label="外观模式">
+                      <button type="button" class="active" data-mode-choice="light" role="radio" aria-checked="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+                        <span>浅色</span>
+                      </button>
+                      <button type="button" data-mode-choice="dark" role="radio" aria-checked="false">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                        <span>深色</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">强调色</div>
+                    <div class="pref-desc">主按钮、选中态与高亮元素的配色风格</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-swatches" role="radiogroup" aria-label="强调色">
+                      <button type="button" class="pref-swatch active" style="--sw:#176251" data-accent-choice="pine" role="radio" aria-checked="true" aria-label="松石绿" title="松石绿"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#2563eb" data-accent-choice="blue" role="radio" aria-checked="false" aria-label="极光蓝" title="极光蓝"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#059669" data-accent-choice="emerald" role="radio" aria-checked="false" aria-label="翡翠绿" title="翡翠绿"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#7c3aed" data-accent-choice="violet" role="radio" aria-checked="false" aria-label="星云紫" title="星云紫"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#d97706" data-accent-choice="amber" role="radio" aria-checked="false" aria-label="琥珀橙" title="琥珀橙"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#e11d48" data-accent-choice="rose" role="radio" aria-checked="false" aria-label="绯红" title="绯红"></button>
+                      <button type="button" class="pref-swatch" style="--sw:#334155" data-accent-choice="slate" role="radio" aria-checked="false" aria-label="石墨灰" title="石墨灰"></button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">界面字体</div>
+                    <div class="pref-desc">切换控制台排版字体，不影响浏览器窗口字体指纹</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" role="radiogroup" aria-label="界面字体">
+                      <button type="button" class="active" data-font-choice="sans" role="radio" aria-checked="true">无衬线</button>
+                      <button type="button" data-font-choice="system" role="radio" aria-checked="false">系统原生</button>
+                      <button type="button" data-font-choice="serif" role="radio" aria-checked="false">衬线体</button>
+                      <button type="button" data-font-choice="mono" role="radio" aria-checked="false">等宽体</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">字体大小</div>
+                    <div class="pref-desc">调整控制面板整体文字与控件缩放比例</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" role="radiogroup" aria-label="字体大小">
+                      <button type="button" data-fontsize-choice="sm" role="radio" aria-checked="false">小</button>
+                      <button type="button" class="active" data-fontsize-choice="md" role="radio" aria-checked="true">标准</button>
+                      <button type="button" data-fontsize-choice="lg" role="radio" aria-checked="false">大</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">界面语言</div>
+                    <div class="pref-desc">仅影响控制面板显示，不影响浏览器窗口指纹</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <select class="select ui-lang-select" id="sUiLang" aria-label="界面语言" style="width:168px" translate="no">
+                      <option value="zh-CN">简体中文</option>
+                      <option value="zh-TW">繁體中文</option>
+                      <option value="en">English</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">한국어</option>
+                      <option value="ru">Русский</option>
+                      <option value="pt">Português</option>
+                      <option value="vi">Tiếng Việt</option>
+                      <option value="de">Deutsch</option>
+                      <option value="es">Español</option>
+                      <option value="fr">Français</option>
+                      <option value="tr">Türkçe</option>
+                      <option value="id">Bahasa Indonesia</option>
+                      <option value="th">ไทย</option>
+                      <option value="uk">Українська</option>
+                      <option value="hi">हिन्दी</option>
+                      <option value="pl">Polski</option>
+                      <option value="it">Italiano</option>
+                      <option value="fa">فارسی</option>
+                      <option value="ar">العربية</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">常态驻留后台</div>
+                    <div class="pref-desc" id="bgResidentDesc">开启时关闭面板仍保留菜单栏与后台服务（适合定时发帖与 MCP）；关闭后关窗且无运行窗口即彻底退出并清理全部后台进程，可直接卸载移入废纸篓</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" id="sBgResidentSeg" role="radiogroup" aria-label="常态驻留后台">
+                      <button type="button" class="active" data-bg-resident="true" role="radio" aria-checked="true">开启</button>
+                      <button type="button" data-bg-resident="false" role="radio" aria-checked="false">关闭（彻底防残留）</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">关闭环境窗口自动退出进程</div>
+                    <div class="pref-desc" id="quitOnCloseDesc">开启时（推荐），在 macOS 点击环境浏览器红叉关闭最后一个窗口后自动退出对应进程、释放内存并更新状态为已关闭；关闭则保留 macOS 原生驻留 Dock 行为</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" id="sQuitOnCloseSeg" role="radiogroup" aria-label="关闭环境窗口自动退出进程">
+                      <button type="button" class="active" data-quit-on-close="true" role="radio" aria-checked="true">自动退出（推荐）</button>
+                      <button type="button" data-quit-on-close="false" role="radio" aria-checked="false">保留后台（macOS 原生）</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="general" id="nativeTranslateCard">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="sky" aria-hidden="true"><svg class="i"><use href="#i-globe"/></svg></span><span>Chrome 原生网页翻译</span></span>
+              <span class="st-panel-sub">免插件 · 跟随窗口代理 · 右键或地址栏一键整页翻译</span>
+            </div>
+            <div class="panel-body">
+              <div class="pref-list">
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">开启原生整页翻译</div>
+                    <div class="pref-desc">开启后，新启动的浏览器窗口自带原生地址栏翻译图标与右键整页翻译，不改变窗口语言指纹</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" id="sNativeTrEnabledSeg" role="radiogroup" aria-label="开启原生整页翻译">
+                      <button type="button" class="active" data-native-tr-enabled="true" role="radio" aria-checked="true">开启</button>
+                      <button type="button" data-native-tr-enabled="false" role="radio" aria-checked="false">关闭</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">翻译引擎</div>
+                    <div class="pref-desc">自动跟随当前窗口代理并本地缓存去重，防止真实 IP 泄露</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <select class="select" id="sNativeTrEngine" aria-label="翻译引擎" style="width:240px">
+                      <option value="auto">智能免配（Bing 优先 · 自动兜底）</option>
+                      <option value="bing">微软 Bing 翻译（国内直连）</option>
+                      <option value="google">Google 免费翻译</option>
+                      <option value="llm">AI 大模型精翻（复用已配模型）</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">目标翻译语言</div>
+                    <div class="pref-desc">右键翻译与原生弹窗默认译成的语言，不影响窗口指纹语言</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <select class="select" id="sNativeTrTarget" aria-label="目标翻译语言" style="width:180px" translate="no">
+                      <option value="zh-CN">简体中文</option>
+                      <option value="zh-TW">繁體中文</option>
+                      <option value="en">English</option>
+                      <option value="ja">日本語</option>
+                      <option value="ko">한국어</option>
+                      <option value="es">Español</option>
+                      <option value="fr">Français</option>
+                      <option value="de">Deutsch</option>
+                      <option value="ru">Русский</option>
+                      <option value="pt">Português</option>
+                      <option value="vi">Tiếng Việt</option>
+                      <option value="th">ไทย</option>
+                      <option value="id">Bahasa Indonesia</option>
+                      <option value="ar">العربية</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">翻译显示方式</div>
+                    <div class="pref-desc">切换 Chrome 原生整页替换或双语对照展示</div>
+                  </div>
+                  <div class="pref-ctrl">
+                    <div class="pref-seg" id="sNativeTrModeSeg" role="radiogroup" aria-label="翻译显示方式">
+                      <button type="button" class="active" data-native-tr-mode="replace" role="radio" aria-checked="true">原生替换</button>
+                      <button type="button" data-native-tr-mode="bilingual" role="radio" aria-checked="false">双语对照</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="pref-row">
+                  <div class="pref-copy">
+                    <div class="pref-title">连通测试与本地缓存</div>
+                    <div class="pref-desc" id="sNativeTrCacheDesc" data-no-i18n>本地已缓存 0 条译文</div>
+                  </div>
+                  <div class="pref-ctrl" style="display:flex;gap:8px;align-items:center">
+                    <button type="button" class="btn small" id="sNativeTrTestBtn">测试翻译</button>
+                    <button type="button" class="btn small" id="sNativeTrClearBtn">清空缓存</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="defaults" id="profileDefaultsCard">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="indigo" aria-hidden="true"><svg class="i"><use href="#i-layers"/></svg></span><span>新建环境全局默认偏好模板</span></span>
+              <span class="st-panel-sub">一次设好常用语言、启动首页、浏览器标识与指纹配置，后续新建窗口自动带入</span>
+            </div>
+            <div class="panel-body" style="display:flex;flex-direction:column;gap:14px">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">
+                <div class="field">
+                  <label for="pdLangMode">浏览器语言策略</label>
+                  <select class="select" id="pdLangMode">
+                    <option value="auto_ip">按代理 / 出口 IP 自动匹配语言（推荐）</option>
+                    <option value="fixed">固定使用下方指定语言</option>
+                    <option value="system">跟随宿主机浏览器默认</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pdBrowserLanguage">默认浏览器语言（固定模式生效）</label>
+                  <select class="select" id="pdBrowserLanguage"><option value="">自动按 IP 匹配</option></select>
+                </div>
+                <div class="field">
+                  <label for="pdBrowserTimezone">默认时区（留空自动按 IP）</label>
+                  <select class="select" id="pdBrowserTimezone"><option value="">自动按 IP 匹配</option></select>
+                </div>
+                <div class="field">
+                  <label for="pdStartupPage">默认启动首页</label>
+                  <select class="select" id="pdStartupPage">
+                    <option value="default">默认工作台起始页</option>
+                    <option value="custom">自定义启动网址</option>
+                    <option value="restore">恢复上次关闭前标签页</option>
+                    <option value="blank">空白页</option>
+                    <option value="dashboard">Moltskin 控制台</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field" id="pdStartupUrlsRow">
+                <label for="pdStartupUrls">自定义启动首页网址（每行一个，最多 10 个，如 https://x.com）</label>
+                <textarea class="input mono" id="pdStartupUrls" rows="2" dir="ltr" placeholder="https://www.linkedin.com/&#10;https://x.com/"></textarea>
+              </div>
+
+              <div class="field">
+                <label for="pdHardwareMode">默认硬件画像策略</label>
+                <select class="select" id="pdHardwareMode" aria-describedby="pdHardwareModeHint">
+                  <option value="random_auto" selected>随机 · 整套真机自洽抽取（匹配本机系统）</option>
+                  <option value="random_macos">随机 · 整套 macOS 真机画像</option>
+                  <option value="random_windows">随机 · 整套 Windows 真机画像</option>
+                  <option value="manual">跟随系统或手动指定（下方固定项）</option>
+                </select>
+                <span class="hint" id="pdHardwareModeHint">随机模式下，新建、批量创建与表格导入会自动整套无放回抽取平台版本、显卡、核数、内存、屏幕与窗口尺寸，同时保持下方的字体受限、噪声、WebRTC、UA 留空与按 IP 语言时区固定配方不变。</span>
+              </div>
+
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px">
+                <div class="field">
+                  <label for="pdPlatform">默认系统平台标识</label>
+                  <select class="select" id="pdPlatform"><option value="">跟随本机系统</option></select>
+                </div>
+                <div class="field">
+                  <label for="pdWindowSize">默认启动窗口尺寸</label>
+                  <select class="select" id="pdWindowSize"><option value="">浏览器默认</option></select>
+                </div>
+                <div class="field">
+                  <label for="pdScreen">默认屏幕分辨率预设</label>
+                  <select class="select" id="pdScreen"><option value="">跟随系统</option></select>
+                </div>
+                <div class="field">
+                  <label for="pdWebgl">默认显卡 WebGL 标识</label>
+                  <select class="select" id="pdWebgl" aria-describedby="pdWebglHint"><option value="">跟随系统</option></select>
+                  <span class="hint" id="pdWebglHint">覆盖 WebGL 厂商/型号并同步对应硬件家族的参数、扩展与 WebGPU 档位。</span>
+                </div>
+                <div class="field">
+                  <label for="pdWebrtc">默认 WebRTC 策略</label>
+                  <select class="select" id="pdWebrtc">
+                    <option value="standard">标准（绑代理自动防泄露）</option>
+                    <option value="proxy">强制走代理 IP</option>
+                    <option value="forward">转发模式（不合成假 IP）</option>
+                    <option value="local">本地真实接口</option>
+                    <option value="disabled">完全禁用 WebRTC</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pdGeolocation">默认地理位置策略</label>
+                  <select class="select" id="pdGeolocation">
+                    <option value="standard">标准</option>
+                    <option value="auto">按代理 IP 自动伪造定位</option>
+                    <option value="blocked">禁止读取定位</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="pdLocalFonts">默认本地字体保护</label>
+                  <select class="select" id="pdLocalFonts" aria-describedby="pdLocalFontsHint">
+                    <option value="restricted" selected>受限（标准系统字体集）</option>
+                    <option value="standard">标准</option>
+                  </select>
+                  <span class="hint" id="pdLocalFontsHint">受限时禁止 local-fonts 枚举，并同步将 Canvas/CSS 可见字体收窄到目标系统出厂标准字体集，屏蔽用户自装字体。</span>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="pdUserAgent">默认自定义浏览器标识 User-Agent（留空自动生成）</label>
+                <input class="input mono" id="pdUserAgent" type="text" dir="ltr" maxlength="512" placeholder="Mozilla/5.0 (...) 留空则自动匹配所选平台内核">
+              </div>
+
+              <div class="field">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                  <label style="margin:0">默认指纹噪声档位</label>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <div class="cx-seg" id="pdNoiseTierBar" role="group" aria-label="默认指纹噪声档位">
+                      <button type="button" class="cx-seg-btn active" data-pd-noise-tier="stealth">高敏风控（推荐 · 无噪声）</button>
+                      <button type="button" class="cx-seg-btn" data-pd-noise-tier="isolation">多号强隔离（开噪声）</button>
+                    </div>
+                    <button type="button" class="btn small" id="pdApplyNoiseAllBtn">同步应用到全部存量窗口</button>
+                  </div>
+                </div>
+                <span class="hint">高敏风控保持原生 Canvas/Audio 渲染，可避开 FingerprintJS Pro / 支付 / 广告风控的 ML 噪声评分；多号强隔离会为同机多号叠加像素与音频微扰防哈希关联。</span>
+              </div>
+
+              <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:8px 12px;border-radius:var(--r-md);background:var(--panel-2);border:1px solid var(--border);font-size:12.5px">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="pdBlockImages"><span>默认开启无图省流模式</span></label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="pdMuteAudio"><span>默认窗口静音</span></label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="pdCanvasNoise"><span>默认开启 Canvas 像素微噪声</span></label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="pdAudioNoise"><span>默认开启 Audio 音频微噪声</span></label>
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="pdShowBookmarkBar" checked><span>默认始终显示书签栏</span></label>
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
+                <button type="button" class="btn small" id="pdResetBtn">恢复出厂默认</button>
+                <button type="button" class="btn small primary" id="pdSaveBtn">保存全局偏好模板</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="usage">
+            <div class="panel-body">
+              <div class="cx-analytics" id="usageAnalyticsRoot">
+                <!-- Section 1: 窗口活动 (Codex Stacked Bar Chart + 3-Column Vertical-Bar Breakdown) -->
+                <div class="cx-sec">
+                  <div class="cx-sec-head">
+                    <div>
+                      <div class="cx-sec-title">窗口活动</div>
+                      <div class="cx-sec-sub" id="usageWinSubtitle" data-no-i18n>查看一段时间内各环境的启动频次与分布</div>
+                    </div>
+                    <div class="cx-controls">
+                      <div class="cx-seg" role="tablist" aria-label="Time range">
+                        <button type="button" class="cx-seg-btn active" data-usage-days="7">7 天</button>
+                        <button type="button" class="cx-seg-btn" data-usage-days="30">30 天</button>
+                      </div>
+                      <div class="cx-seg" role="tablist" aria-label="Window grouping">
+                        <button type="button" class="cx-seg-btn active" data-win-group="profile">按窗口</button>
+                        <button type="button" class="cx-seg-btn" data-win-group="platform">按平台</button>
+                      </div>
+                      <button type="button" class="cx-icon-btn" id="usageRefreshBtn" title="刷新">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                        <span>刷新</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="cx-kpi-row">
+                    <div>
+                      <div class="cx-kpi-label">窗口启动次数</div>
+                      <div class="cx-kpi-val-wrap">
+                        <span class="cx-kpi-big" id="usageWinTotal" data-no-i18n>0</span>
+                        <span class="cx-live-chip" id="usageWinRunning" data-no-i18n>运行中 0</span>
+                        <span class="cx-kpi-meta" id="usageWinToday" data-no-i18n>今日 0 / 20K</span>
+                      </div>
+                    </div>
+                    <div class="cx-date-range" id="usageDateRange" data-no-i18n></div>
+                  </div>
+
+                  <div class="cx-chart-wrap" id="usageWinChartWrap">
+                    <svg class="cx-chart-svg" id="usageWinChart" viewBox="0 0 760 176" preserveAspectRatio="none"></svg>
+                    <div class="cx-tooltip" id="usageWinTooltip" data-no-i18n></div>
+                  </div>
+
+                  <div class="cx-breakdown" id="usageWinBreakdown"></div>
+                </div>
+
+                <!-- Section 2: 模型与 Token 用量 (Codex Multi-Series Line Chart + Dot Legend) -->
+                <div class="cx-sec">
+                  <div class="cx-sec-head">
+                    <div>
+                      <div class="cx-sec-title">模型与 Token 用量</div>
+                      <div class="cx-sec-sub">跟踪一段时间内发送的模型调用与 Token 消耗趋势</div>
+                    </div>
+                    <div class="cx-controls">
+                      <div class="cx-seg" role="tablist" aria-label="Time range">
+                        <button type="button" class="cx-seg-btn active" data-usage-days="7">7 天</button>
+                        <button type="button" class="cx-seg-btn" data-usage-days="30">30 天</button>
+                      </div>
+                      <div class="cx-seg" role="tablist" aria-label="Token grouping">
+                        <button type="button" class="cx-seg-btn active" data-tok-group="model">按模型</button>
+                        <button type="button" class="cx-seg-btn" data-tok-group="io">输入/输出</button>
+                      </div>
+                      <button type="button" class="cx-icon-btn danger" id="usageResetTokensBtn">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                        <span>重置 Token</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="cx-kpi-row">
+                    <div>
+                      <div class="cx-kpi-label">Token 消耗</div>
+                      <div class="cx-kpi-val-wrap">
+                        <span class="cx-kpi-big" id="usageTokensTotal" data-no-i18n>0</span>
+                        <span class="cx-kpi-meta" id="usageTokensMeta" data-no-i18n>0 次调用 · 今日 0</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="cx-chart-wrap" id="usageTokChartWrap">
+                    <svg class="cx-chart-svg" id="usageTokChart" viewBox="0 0 760 176" preserveAspectRatio="none"></svg>
+                    <div class="cx-tooltip" id="usageTokTooltip" data-no-i18n></div>
+                  </div>
+
+                  <div class="cx-legend" id="usageTokLegend"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="general">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="amber" aria-hidden="true"><svg class="i"><use href="#i-bolt"/></svg></span><span>运行</span></span>
+              <span class="st-panel-sub">并发与启动行为</span>
+            </div>
+            <div class="panel-body">
+              <div class="st-quota-grid">
+                <label class="st-quota-cell" for="sMax">
+                  <span class="st-quota-label">最大同时运行</span>
+                  <span class="st-quota-input-wrap">
+                    <input class="st-quota-input" id="sMax" type="number" min="1" max="200">
+                    <span class="st-quota-unit">个</span>
+                  </span>
+                </label>
+                <label class="st-quota-cell" for="sProfileLimit">
+                  <span class="st-quota-label">环境上限</span>
+                  <span class="st-quota-input-wrap">
+                    <input class="st-quota-input" id="sProfileLimit" type="number" min="1">
+                    <span class="st-quota-unit">个</span>
+                  </span>
+                </label>
+                <label class="st-quota-cell" for="sDailyLimit">
+                  <span class="st-quota-label">每日打开上限</span>
+                  <span class="st-quota-input-wrap">
+                    <input class="st-quota-input" id="sDailyLimit" type="number" min="1">
+                    <span class="st-quota-unit">次</span>
+                  </span>
+                </label>
+              </div>
+
+              <div class="st-list">
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">默认无头模式</span>
+                    <span class="st-row-desc">开启后浏览器在后台静默运行，不弹出桌面窗口</span>
+                  </div>
+                  <select class="st-sr-select" id="sHeadless" tabindex="-1"><option value="false">否（显示窗口）</option><option value="true">是（后台运行）</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="false" data-bind-select="sHeadless" aria-label="默认无头模式"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">启动时打开本地页面</span>
+                    <span class="st-row-desc" id="sManagerHint">适用于启动页面选择「沿用默认设置」的环境。</span>
+                  </div>
+                  <select class="st-sr-select" id="sManager" aria-describedby="sManagerHint" tabindex="-1"><option value="true">是</option><option value="false">否</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sManager" aria-label="启动时打开本地页面"></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="network">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="green" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span><span>代理与安全</span></span>
+              <span class="st-panel-sub">出口检测与防探测</span>
+            </div>
+            <div class="panel-body">
+              <div class="st-list">
+                <div class="st-row col">
+                  <div class="st-inline-grid">
+                    <div class="st-row-info">
+                      <label class="st-row-label" for="sProxyUrl">出口检测地址</label>
+                      <div class="st-input-box" style="margin-top:5px">
+                        <input id="sProxyUrl" type="url" spellcheck="false" placeholder="https://ipinfo.io/json">
+                      </div>
+                    </div>
+                    <div class="st-row-info">
+                      <label class="st-row-label" for="sProxyHealth">巡检间隔</label>
+                      <div class="st-input-box" style="margin-top:5px">
+                        <input id="sProxyHealth" type="number" min="0" max="1440">
+                        <span class="st-input-suffix">分钟</span>
+                      </div>
+                    </div>
+                  </div>
+                  <span class="st-row-desc">巡检间隔设为 0 可关闭后台自动巡检</span>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">启动前必须代理可用</span>
+                    <span class="st-row-desc">代理连通性检测失败时阻止开窗，避免直连暴露真实 IP</span>
+                  </div>
+                  <select class="st-sr-select" id="sRequireProxy" tabindex="-1"><option value="false">否</option><option value="true">是</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="false" data-bind-select="sRequireProxy" aria-label="启动前必须代理可用"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">直连模式自动探测出口 IP</span>
+                    <span class="st-row-desc">关闭后直连窗口跳过外网出口探测并停止面板定时查询，秒开窗口且不向 ipinfo 暴露出口 IP</span>
+                  </div>
+                  <select class="st-sr-select" id="sDirectIpProbe" tabindex="-1"><option value="false">否</option><option value="true">是</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sDirectIpProbe" aria-label="直连模式自动探测出口 IP"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">代理出口归属在线补查</span>
+                    <span class="st-row-desc">默认关闭（仅使用代理隧道探测结果与本地离线 MMDB 识别机房/家宽）；开启后仅在缺少 ASN 时经该代理自身 HTTPS 通道补查，绝不本机直连</span>
+                  </div>
+                  <select class="st-sr-select" id="sProxyExternalIntel" tabindex="-1"><option value="false">否</option><option value="true">是</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="false" data-bind-select="sProxyExternalIntel" aria-label="代理出口归属在线补查"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <label class="st-row-label" for="sProxyRelayMode">前置代理（链式中转） <span class="st-rec-pill">推荐</span></label>
+                    <span class="st-row-desc">当静态住宅 / 海外落地 IP 无法直连时，经前置代理（本机 Clash Verge 7897 / Surge / v2rayN 等）建立链式隧道，无需开启 TUN 模式</span>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px">
+                      <input class="input mono" id="sProxyRelayUrl" type="text" dir="ltr" spellcheck="false" autocomplete="off" style="width:260px;max-width:100%;height:30px;font-size:12px" placeholder="留空自动跟随系统代理，或填 127.0.0.1:7897">
+                      <button type="button" class="btn small" id="sDetectPreproxyBtn">扫描本机端口</button>
+                      <button type="button" class="btn small" id="sCheckSystemProxyBtn">检测前置代理</button>
+                    </div>
+                    <div class="preproxy-chips" id="sDetectedPreproxyChips" hidden style="margin-top:6px"></div>
+                    <span class="st-row-desc" id="sProxyRelayStatus" style="margin-top:4px"></span>
+                  </div>
+                  <select class="select" id="sProxyRelayMode" style="width:210px;min-width:196px" aria-label="前置代理中转模式">
+                    <option value="auto">智能中转（推荐）</option>
+                    <option value="always">始终经前置代理中转</option>
+                    <option value="off">关闭（仅直连）</option>
+                  </select>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">本地端口扫描防护 <span class="st-rec-pill">推荐</span></span>
+                    <span class="st-row-desc">拦截外部网页通过 HTTP / WebSocket 探测本机 127.0.0.1 / localhost 端口</span>
+                  </div>
+                  <select class="st-sr-select" id="sPortScan" tabindex="-1"><option value="true">开启（推荐）</option><option value="false">关闭</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sPortScan" aria-label="本地端口扫描防护"></button>
+                </div>
+
+                <div class="st-row col">
+                  <div class="st-row-info">
+                    <label class="st-row-label" for="sPortScanAllow">放行本地端口（可选）</label>
+                    <span class="st-row-desc">仅允许外部网页访问的本机端口，英文逗号分隔</span>
+                  </div>
+                  <div class="st-input-box">
+                    <input id="sPortScanAllow" type="text" spellcheck="false" placeholder="如 3000,8080">
+                  </div>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <label class="st-row-label" for="sWidevineMode">Widevine CDM</label>
+                    <span class="st-row-desc">仅播放 Netflix / Spotify 等 DRM 受保护视频时按需开启；默认关闭可避免未签名 CDM 触发风控检测及跨系统宿主信息泄露</span>
+                    <span class="st-row-desc" id="sWidevineStatus" style="margin-top:2px"></span>
+                  </div>
+                  <select class="select" id="sWidevineMode" style="width:210px;min-width:196px" aria-label="Widevine CDM 加载方式">
+                    <option value="off">关闭（推荐 · 防风控）</option>
+                    <option value="auto">自动复用本机（DRM 按需）</option>
+                    <option value="custom">自定义目录</option>
+                  </select>
+                </div>
+
+                <div class="st-row col" id="sWidevinePathRow" style="display:none">
+                  <div class="st-row-info">
+                    <label class="st-row-label" for="sWidevinePath">自定义 Widevine CDM 目录</label>
+                    <span class="st-row-desc">指向包含 manifest.json 与 _platform_specific 动态库的 WidevineCdm 目录</span>
+                  </div>
+                  <div class="st-input-box">
+                    <input id="sWidevinePath" type="text" spellcheck="false" placeholder="/path/to/WidevineCdm">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="data">
+            <div class="panel-head st-panel-head"><span class="st-head-title"><span class="st-head-ico" data-tone="slate" aria-hidden="true"><svg class="i"><use href="#i-folder"/></svg></span><span>数据</span></span></div>
+            <div class="panel-body">
+              <div class="st-list">
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">环境配置</span>
+                    <span class="st-row-desc">只导出配置与指纹，不含 Cookie</span>
+                  </div>
+                  <div class="st-row-actions">
+                    <button class="btn small" data-action="export"><svg class="i" aria-hidden="true"><use href="#i-export"/></svg>导出 JSON</button>
+                    <button class="btn small" data-action="import"><svg class="i" aria-hidden="true"><use href="#i-import"/></svg>导入 JSON</button>
+                  </div>
+                </div>
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">备份</span>
+                    <span class="st-row-desc">备份包含数据库、扩展和全部环境配置；「清理缓存」仅删除已关闭窗口的临时缓存，完整保留 Cookie 与登录态。</span>
+                    <label class="st-check">
+                      <input type="checkbox" id="backupProfiles"> 包含环境登录态（Cookie / LocalStorage / IndexedDB）
+                    </label>
+                  </div>
+                  <div class="st-row-actions">
+                    <button class="btn small" id="backupBtn">导出备份</button>
+                    <button class="btn small" id="restoreBtn">恢复备份</button>
+                    <button class="btn small" id="clearCacheBtn" type="button">清理缓存（保登录态）</button>
+                  </div>
+                </div>
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">数据目录</span>
+                    <span class="st-path mono" id="dataDir">—</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="kernel">
+            <div class="panel-head st-panel-head"><span class="st-head-title"><span class="st-head-ico" data-tone="slate" aria-hidden="true"><svg class="i"><use href="#i-info"/></svg></span><span>引擎</span></span></div>
+            <div class="panel-body" id="enginePanel"></div>
+          </div>
+
+          <div class="panel" data-st-cat="kernel" id="kernelsPanelCard">
+            <div class="panel-head st-panel-head">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="slate" aria-hidden="true"><svg class="i"><use href="#i-window"/></svg></span><span>浏览器内核</span></span>
+              <button class="btn small" type="button" id="refreshKernelsBtn">刷新</button>
+            </div>
+            <div class="panel-body">
+              <div class="st-row-desc" style="margin-bottom:10px">默认内置最新 Stable 内核，可按需安装其他里程碑版本；下载自动校验 SHA-256，安装后可在环境设置中切换。</div>
+              <div id="kernelsList" class="km-list"></div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="violet" aria-hidden="true"><svg class="i"><use href="#i-puzzle"/></svg></span><span>外部 AI Agent 接入</span></span>
+              <div class="ai-sec-head-actions">
+                <select class="select" id="agentMcpToolsetSelect" aria-label="默认 MCP 权限档位" style="width:auto;min-width:196px;height:30px">
+                  <option value="safe" selected>最小权限（推荐 · 仅页面操控）</option>
+                  <option value="core">标准开发（含 JS 执行与抓包）</option>
+                  <option value="full">完整权限（含 Cookie 管理）</option>
+                </select>
+                <button class="btn small primary" type="button" id="installAllAgentSkillsBtn">一键安全接入</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="st-row-desc" style="margin-bottom:10px;max-width:none">安装 moltskin-browser Skill 与受限 MCP 令牌后，Claude Code、Codex、Antigravity、Cursor 可直接操控多环境浏览器；默认签发独立可撤销的 msk_ 令牌，无法读取密码库、API Key 或导出 Cookie。</div>
+              <div id="agentSkillsList" class="km-list"></div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai" id="aiSecurityPanelCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="green" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span><span>外部 AI 安全权限与令牌管理</span></span>
+              <span class="st-panel-sub">最小权限隔离 · 凭据硬拦截 · 敏感窗口保护</span>
+            </div>
+            <div class="panel-body">
+              <div class="st-list">
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">禁止外部 AI 访问凭据与备份接口 <span class="st-rec-pill">推荐</span></span>
+                    <span class="st-row-desc">无论外部 AI 使用何种令牌，均强制拦截密码库明文读取、Cookie 导出、备份还原、主密钥轮换与令牌签发接口</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiBlockSecretRoutes" tabindex="-1"><option value="true">是</option><option value="false">否</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sAiBlockSecretRoutes" data-ai-sec-key="ai_block_external_secret_routes" aria-label="禁止外部 AI 访问凭据与备份接口"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">自动脱敏网页快照中的密钥与密码 <span class="st-rec-pill">推荐</span></span>
+                    <span class="st-row-desc">向外部 AI 返回页面快照前，自动遮蔽页面中出现的 API Key、GitHub/AWS 密钥、Bearer 令牌与私钥，密码框始终显示 ***</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiRedactPageSecrets" tabindex="-1"><option value="true">是</option><option value="false">否</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="true" data-bind-select="sAiRedactPageSecrets" data-ai-sec-key="ai_redact_page_secrets" aria-label="自动脱敏网页快照中的密钥与密码"></button>
+                </div>
+
+                <div class="st-row">
+                  <div class="st-row-info">
+                    <span class="st-row-label">禁止外部 AI 操作默认主浏览器</span>
+                    <span class="st-row-desc">开启后外部 AI 无法读取或操控你的个人默认主浏览器，仅可操作指定的独立指纹窗口</span>
+                  </div>
+                  <select class="st-sr-select" id="sAiProtectDefaultBrowser" tabindex="-1"><option value="false">否</option><option value="true">是</option></select>
+                  <button type="button" class="st-switch" role="switch" aria-checked="false" data-bind-select="sAiProtectDefaultBrowser" data-ai-sec-key="ai_protect_default_browser" aria-label="禁止外部 AI 操作默认主浏览器"></button>
+                </div>
+              </div>
+
+              <div class="ai-sec-section">
+                <div class="ai-sec-section-head">
+                  <div>
+                    <div class="st-row-label">敏感窗口 AI 隔离锁 <span class="ai-sec-count" id="aiBlockedProfilesCount" data-no-i18n>0</span></div>
+                    <div class="st-row-desc">勾选的窗口将禁止任何外部 MCP / CLI 智能体启动、读取页面或操控（适合网银、交易所与主力私号）</div>
+                  </div>
+                </div>
+                <div class="ai-lock-chips" id="aiBlockedProfilesList"></div>
+              </div>
+
+              <div class="ai-sec-section">
+                <div class="ai-sec-section-head">
+                  <div>
+                    <div class="st-row-label">受限访问令牌 <span class="ai-sec-count mono" data-no-i18n>msk_</span></div>
+                    <div class="st-row-desc">每个外部工具独立签发、按权限域与窗口白名单隔离，随时一键撤销；主令牌与大模型 API Key 永不写入外部配置</div>
+                  </div>
+                  <button class="btn small" type="button" id="aiRefreshTokensBtn">刷新令牌</button>
+                </div>
+
+                <div class="ai-tok-list" id="aiScopedTokensList"></div>
+
+                <div class="ai-mint-box" id="aiMintTokenForm">
+                  <div class="ai-mint-title">签发新受限令牌</div>
+                  <div class="ai-mint-grid">
+                    <div class="field">
+                      <label for="aiNewTokenName">令牌名称</label>
+                      <input class="input" id="aiNewTokenName" maxlength="80" spellcheck="false" placeholder="例如：Claude Code 运营专用">
+                    </div>
+                    <div class="field">
+                      <label for="aiNewTokenExpiry">有效期</label>
+                      <select class="select" id="aiNewTokenExpiry">
+                        <option value="2592000" selected>30 天有效（推荐）</option>
+                        <option value="604800">7 天有效</option>
+                        <option value="86400">24 小时有效</option>
+                        <option value="0">长期有效（手动撤销）</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="ai-mint-row">
+                    <span class="ai-cfg-label">权限范围</span>
+                    <div class="ai-mint-scopes" id="aiNewTokenScopes">
+                      <label class="ai-scope-check"><input type="checkbox" value="browser-control" checked><span>页面操控（推荐）</span></label>
+                      <label class="ai-scope-check"><input type="checkbox" value="evaluate"><span>JS 执行与抓包</span></label>
+                      <label class="ai-scope-check"><input type="checkbox" value="cookies"><span>Cookie 读写</span></label>
+                    </div>
+                  </div>
+
+                  <div class="ai-mint-row">
+                    <span class="ai-cfg-label">限定可访问窗口（留空则允许全部未锁定窗口）</span>
+                    <div class="ai-lock-chips is-compact" id="aiNewTokenProfilesList"></div>
+                  </div>
+
+                  <div class="ai-mint-foot">
+                    <button class="btn small primary" type="button" id="aiMintTokenBtn">签发受限令牌</button>
+                  </div>
+                </div>
+
+                <div class="ai-minted-out" id="aiMintedTokenBox" hidden>
+                  <div class="ts-locks-head">
+                    <strong>新令牌已签发（明文仅显示一次，请立即复制保存）</strong>
+                    <button class="btn small ghost" type="button" id="aiMintedTokenCloseBtn">收起</button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center">
+                    <input class="input mono" id="aiMintedTokenInput" readonly dir="ltr" style="font-size:12px;flex:1;min-width:0">
+                    <button class="btn small primary" type="button" id="aiMintedTokenCopyBtn">复制令牌</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai" id="aiModelPanelCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap">
+              <span class="st-head-title"><span class="st-head-ico" data-tone="accent" aria-hidden="true"><svg class="i"><use href="#i-brain"/></svg></span><span>AI 中控模型与 API 接口</span></span>
+              <span class="agent-pill warn" id="sAgentKeyBadge" style="font-weight:500;white-space:nowrap">未配置密钥</span>
+            </div>
+            <div class="panel-body">
+              <div class="ai-cfg-wrap">
+                <!-- CC-Switch 风格供应商与中转线路切换台 -->
+                <div class="ai-sw-hub" id="sProviderSwitchHub">
+                  <div class="ai-sw-bar">
+                    <div class="ai-sw-title-group">
+                      <span class="ai-sw-title">供应商与线路切换台</span>
+                      <span class="ai-sw-count" id="sProviderCountBadge">已接入线路</span>
+                    </div>
+                    <div class="ai-sw-bar-btns">
+                      <button class="btn small" type="button" id="sSpeedtestAllBtn" title="并发测试所有已配置线路的连通性与延迟">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                        <span>全部测速</span>
+                      </button>
+                      <button class="btn small primary" type="button" id="sOpenPresetBtn" title="从预设库一键接入官方、中转聚合站或本地模型">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                        <span>添加供应商 / 中转</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="ai-pcard-list" id="sProviderCardsList" role="list" aria-label="已接入的模型线路"></div>
+
+                  <div class="ai-sw-empty" id="sProviderEmpty" hidden>
+                    <span class="ai-sw-empty-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+                    <strong>还没有可用的模型线路</strong>
+                    <span>粘贴服务商发给你的 Key 与接口地址即可自动识别，也可以从官方、中转站或本地模型预设中添加。</span>
+                    <div class="ai-sw-empty-btns">
+                      <button class="btn small primary" type="button" data-open-preset="paste">粘贴 Key 自动识别</button>
+                      <button class="btn small" type="button" data-open-preset="list">浏览预设</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 线路参数编辑器：展开时挂载到对应线路卡片内部（保留全部兼容 DOM ID） -->
+                <div class="ai-editor-holder" id="sProviderEditorHolder" hidden>
+                  <div class="ai-editor" id="sProviderEditorWrap">
+                    <div class="ai-cfg-box">
+                      <div class="ai-cfg-field" id="sAgentProviderField" hidden>
+                        <label class="ai-cfg-label" for="sAgentProvider">模型服务商</label>
+                        <div style="display:flex;gap:6px">
+                          <select class="select" id="sAgentProvider" style="flex:1;min-width:0"></select>
+                          <button class="btn small" type="button" id="sAddCustomProviderBtn" style="flex:none;white-space:nowrap" title="新增一个自定义 OpenAI / Anthropic 兼容接口供应商">+ 新增接口</button>
+                        </div>
+                      </div>
+                      <div class="ai-cfg-field" id="sAgentCustomNameWrap" hidden>
+                        <label class="ai-cfg-label" for="sAgentCustomName">
+                          <span>供应商名称</span>
+                          <button type="button" id="sDeleteCustomProviderBtn" hidden style="font-size:11.5px;font-weight:500;color:#ef4444;background:none;border:0;padding:0;cursor:pointer">删除此接口</button>
+                        </label>
+                        <input class="input" id="sAgentCustomName" maxlength="48" spellcheck="false" placeholder="例如 中转站 A / 本地 Ollama / 公司网关">
+                      </div>
+                      <div class="ai-cfg-field" id="sAgentCustomProtoWrap" hidden>
+                        <label class="ai-cfg-label" for="sAgentCustomProtocol">兼容协议</label>
+                        <select class="select" id="sAgentCustomProtocol">
+                          <option value="openai">OpenAI 兼容（/v1/chat/completions）</option>
+                          <option value="anthropic">Anthropic 兼容（/v1/messages）</option>
+                        </select>
+                      </div>
+                      <div class="ai-cfg-field">
+                        <label class="ai-cfg-label" for="sAgentBaseUrl">接口地址（Base URL）</label>
+                        <div class="ai-input-group">
+                          <input class="input" id="sAgentBaseUrl" dir="ltr" spellcheck="false" placeholder="https://api.deepseek.com">
+                          <button class="ai-input-suffix" type="button" id="sFetchModelsBtn" title="从该接口地址拉取可用模型列表"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg><span>拉取模型</span></button>
+                        </div>
+                      </div>
+                      <div class="ai-cfg-field" id="sAgentKeyField">
+                        <label class="ai-cfg-label" for="sDeepseekKey" id="sAgentKeyLabel">
+                          <span>API Key</span>
+                          <span class="ai-enc-tag">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                            <span>Fernet 加密</span>
+                          </span>
+                        </label>
+                        <div class="ai-key-wrap">
+                          <input class="input" id="sDeepseekKey" type="password" dir="ltr" spellcheck="false" autocomplete="new-password" placeholder="sk-…（留空保持已存密钥）">
+                          <button type="button" class="ai-key-eye" id="sDeepseekKeyToggle" title="显示/隐藏密钥" aria-label="显示/隐藏密钥">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                          </button>
+                        </div>
+                      </div>
+                      <div class="ai-cfg-field" id="sAgentModelField">
+                        <label class="ai-cfg-label" for="sDeepseekModel">默认模型</label>
+                        <select class="select" id="sDeepseekModel"></select>
+                      </div>
+                      <div class="ai-cfg-field" id="sAgentCustomModelWrap" hidden>
+                        <label class="ai-cfg-label" for="sAgentCustomModel">模型名称（Model ID）</label>
+                        <input class="input" id="sAgentCustomModel" dir="ltr" spellcheck="false" placeholder="例如 gpt-4o / claude-sonnet-4-20250514 / ep-2026xxxx / qwen-max">
+                      </div>
+                    </div>
+
+                    <div class="ai-cfg-foot">
+                      <span class="hint ai-editor-hint" id="sAgentTestResult">切换服务商不会覆盖其他厂商已存密钥，亦支持填写中转或本地 Ollama 地址</span>
+                      <div class="ai-cfg-foot-btns">
+                        <button class="btn small ghost" type="button" id="sCancelEditBtn">取消</button>
+                        <button class="btn small" type="button" id="sTestDeepseekBtn">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+                          <span>测试接口连通</span>
+                        </button>
+                        <button class="btn small" type="button" id="sSaveOnlyProviderBtn" hidden title="仅保存此线路参数，不切换当前正在使用的默认线路">
+                          <span>仅保存</span>
+                        </button>
+                        <button class="btn small primary" type="button" id="sSaveDeepseekBtn" title="保存（⌘ + Enter）">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                          <span>保存 AI 配置</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ai-mode-sec">
+                  <span class="ai-cfg-label">默认安全执行模式</span>
+                  <select class="st-sr-select" id="sAgentDefaultMode" tabindex="-1">
+                    <option value="confirm_account">审批模式 · 账号与发布均需确认</option>
+                    <option value="confirm_publish">自动模式 · 仅最终发布前确认</option>
+                    <option value="auto">Solo模式 · 全程自主并发免确认</option>
+                  </select>
+                  <div class="ai-mode-grid" id="sAgentModeCards" role="radiogroup" aria-label="默认安全执行模式">
+                    <button type="button" class="ai-mode-card" data-ai-mode="confirm_account" role="radio" aria-checked="false">
+                      <span class="ai-mode-top">
+                        <span class="ai-mode-name">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                          <span>审批模式</span>
+                        </span>
+                        <span class="ai-mode-dot" aria-hidden="true"></span>
+                      </span>
+                      <span class="ai-mode-desc">账号登录与内容发布均需人工确认</span>
+                    </button>
+                    <button type="button" class="ai-mode-card" data-ai-mode="confirm_publish" role="radio" aria-checked="false">
+                      <span class="ai-mode-top">
+                        <span class="ai-mode-name">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                          <span>自动模式</span>
+                        </span>
+                        <span class="ai-mode-dot" aria-hidden="true"></span>
+                      </span>
+                      <span class="ai-mode-desc">常规操作自动执行，仅最终发布前确认</span>
+                    </button>
+                    <button type="button" class="ai-mode-card" data-ai-mode="auto" role="radio" aria-checked="false">
+                      <span class="ai-mode-top">
+                        <span class="ai-mode-name">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                          <span>Solo 模式</span>
+                        </span>
+                        <span class="ai-mode-dot" aria-hidden="true"></span>
+                      </span>
+                      <span class="ai-mode-desc">全程自主并发执行，适合批量矩阵任务</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="team" id="teamSyncPanelCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="st-head-title"><span class="st-head-ico" data-tone="blue" aria-hidden="true"><svg class="i"><use href="#i-user"/></svg></span><span>团队协作</span></span>
+                <span class="st-panel-sub">端到端加密（E2EE）· 不经过官方服务器 · 仅存团队自有存储</span>
+              </div>
+              <span class="agent-pill" id="tsStatusPill" style="font-weight:500;white-space:nowrap">未开启 · 纯本地模式</span>
+            </div>
+            <div class="panel-body">
+              <div class="ts-wrap">
+                <div class="st-row" style="padding-top:0">
+                  <div class="st-row-info">
+                    <span class="st-row-label">启用团队云盘同步与占用锁</span>
+                    <span class="st-row-desc">用团队存储同步指纹和便携 Cookie。预设只填写参数，请先测试连通。S3 需支持强 ETag 和条件写入，WebDAV 也可使用独占锁。</span>
+                  </div>
+                  <select class="st-sr-select" id="tsEnabled" tabindex="-1"><option value="false">关闭</option><option value="true">开启</option></select>
+                  <button type="button" class="st-switch" id="tsEnabledSwitch" role="switch" aria-checked="false" data-bind-select="tsEnabled" aria-label="启用团队云盘同步与占用锁"></button>
+                </div>
+
+                <div class="ts-provider-row">
+                  <span class="ai-cfg-label">存储方式（自带云盘 / 内网存储）</span>
+                  <div class="pref-seg ts-provider-seg" id="tsProviderSeg" role="radiogroup" aria-label="团队同步存储方式">
+                    <button type="button" class="active" data-ts-provider="s3" role="radio" aria-checked="true">S3 兼容（R2 / OSS / COS / MinIO）</button>
+                    <button type="button" data-ts-provider="webdav" role="radio" aria-checked="false">WebDAV（群晖 NAS / Nextcloud / 坚果云）</button>
+                    <button type="button" data-ts-provider="local" role="radio" aria-checked="false">共享文件夹（SMB / NAS）</button>
+                  </div>
+                </div>
+
+                <div class="ts-meta-strip" id="tsMetaSummary" hidden></div>
+
+                <div class="ai-cfg-box">
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="tsMemberName">本机成员昵称（用于占用锁展示）</label>
+                    <input class="input" id="tsMemberName" spellcheck="false" placeholder="例如：张三-Mac / 运营A-Win">
+                  </div>
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="tsPassphrase">
+                      <span>团队加密口令</span>
+                      <span class="ai-enc-tag"><span>E2EE 仅存本地</span></span>
+                    </label>
+                    <div class="ai-key-wrap">
+                      <input class="input" id="tsPassphrase" type="password" autocomplete="new-password" spellcheck="false" placeholder="至少 4 位；所有成员填相同口令（留空保持已存口令）">
+                      <button type="button" class="ai-key-eye" data-ts-eye="tsPassphrase" title="显示/隐藏口令" aria-label="显示/隐藏口令">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- S3 厂商快捷预设 -->
+                  <div class="ai-cfg-field full" data-ts-group="s3">
+                    <div class="ts-presets-row">
+                      <span class="muted" style="font-size:12px">快捷填入模板：</span>
+                      <button type="button" class="btn small ghost" data-ts-s3-preset="r2">Cloudflare R2</button>
+                      <button type="button" class="btn small ghost" data-ts-s3-preset="aliyun">阿里云 OSS</button>
+                      <button type="button" class="btn small ghost" data-ts-s3-preset="tencent">腾讯云 COS</button>
+                      <button type="button" class="btn small ghost" data-ts-s3-preset="minio">自建 MinIO</button>
+                    </div>
+                  </div>
+
+                  <!-- S3 兼容字段 -->
+                  <div class="ai-cfg-field" data-ts-group="s3">
+                    <label class="ai-cfg-label" for="tsS3Endpoint">S3 Endpoint 地址</label>
+                    <input class="input" id="tsS3Endpoint" dir="ltr" spellcheck="false" placeholder="https://<account>.r2.cloudflarestorage.com 或 https://oss-cn-hangzhou.aliyuncs.com">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="s3">
+                    <label class="ai-cfg-label" for="tsS3Bucket">存储桶名称（Bucket）</label>
+                    <input class="input" id="tsS3Bucket" dir="ltr" spellcheck="false" placeholder="例如：company-moltskin-sync">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="s3">
+                    <label class="ai-cfg-label" for="tsS3AccessKey">Access Key ID</label>
+                    <input class="input" id="tsS3AccessKey" dir="ltr" spellcheck="false" placeholder="AKIA… / R2 Access Key">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="s3">
+                    <label class="ai-cfg-label" for="tsS3SecretKey">Secret Access Key</label>
+                    <div class="ai-key-wrap">
+                      <input class="input" id="tsS3SecretKey" type="password" dir="ltr" autocomplete="new-password" spellcheck="false" placeholder="留空保持已存密钥">
+                      <button type="button" class="ai-key-eye" data-ts-eye="tsS3SecretKey" title="显示/隐藏密钥" aria-label="显示/隐藏密钥">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="s3">
+                    <label class="ai-cfg-label" for="tsS3Region">Region 区域</label>
+                    <input class="input" id="tsS3Region" dir="ltr" spellcheck="false" placeholder="auto（R2 填 auto，OSS/AWS 填对应区域）">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="s3" style="justify-content:flex-end">
+                    <label class="ti-check" style="margin-top:18px">
+                      <input type="checkbox" id="tsS3PathStyle" checked>
+                      <span>使用 Path-Style 路径风格（R2 / MinIO 推荐开启，阿里云 OSS 可关闭）</span>
+                    </label>
+                  </div>
+
+                  <!-- WebDAV 字段 -->
+                  <div class="ai-cfg-field full" data-ts-group="webdav" hidden>
+                    <label class="ai-cfg-label" for="tsWebdavUrl">WebDAV 服务地址</label>
+                    <input class="input" id="tsWebdavUrl" dir="ltr" spellcheck="false" placeholder="https://dav.example.com/moltskin 或 http://192.168.1.10:5005/moltskin">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="webdav" hidden>
+                    <label class="ai-cfg-label" for="tsWebdavUser">WebDAV 用户名</label>
+                    <input class="input" id="tsWebdavUser" dir="ltr" spellcheck="false" placeholder="账号或邮箱">
+                  </div>
+                  <div class="ai-cfg-field" data-ts-group="webdav" hidden>
+                    <label class="ai-cfg-label" for="tsWebdavPass">WebDAV 密码 / 应用密码</label>
+                    <div class="ai-key-wrap">
+                      <input class="input" id="tsWebdavPass" type="password" dir="ltr" autocomplete="new-password" spellcheck="false" placeholder="留空保持已存密码">
+                      <button type="button" class="ai-key-eye" data-ts-eye="tsWebdavPass" title="显示/隐藏密码" aria-label="显示/隐藏密码">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 共享文件夹字段 -->
+                  <div class="ai-cfg-field full" data-ts-group="local" hidden>
+                    <label class="ai-cfg-label" for="tsLocalDir">共享目录绝对路径</label>
+                    <input class="input" id="tsLocalDir" dir="ltr" spellcheck="false" placeholder="/Volumes/TeamNAS/moltskin" aria-describedby="tsLocalHint">
+                    <span class="hint" id="tsLocalHint">多人同时使用时，所有设备必须访问同一个支持文件锁的共享目录。iCloud、OneDrive 等异步同步的本地副本无法保证窗口独占，请错峰使用。</span>
+                  </div>
+
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="tsPrefix">目录前缀（空间命名）</label>
+                    <input class="input" id="tsPrefix" dir="ltr" spellcheck="false" placeholder="moltskin-team">
+                  </div>
+                </div>
+
+                <div class="ts-toggles">
+                  <label class="ti-check"><input type="checkbox" id="tsAutoLockPull" checked><span>打开窗口前自动加占用锁并拉取云端最新 Cookie 与指纹</span></label>
+                  <label class="ti-check"><input type="checkbox" id="tsAutoPushClose" checked><span>关闭窗口后自动加密推送最新登录态并释放占用锁</span></label>
+                  <label class="ti-check"><input type="checkbox" id="tsWarnCrossOs" checked><span>跨系统同步指纹（如 macOS ↔ Windows）时提前警告风险</span></label>
+                </div>
+
+                <div class="ai-cfg-foot">
+                  <span class="hint" id="tsActionMsg" role="status" style="flex:1 1 220px">所有指纹、代理密码、账密与 Cookie 均在本机加密后上传，云端仅存密文</span>
+                  <div class="ai-cfg-foot-btns" style="flex-wrap:wrap">
+                    <button class="btn small" type="button" id="tsImportInviteBtn">粘贴团队邀请码</button>
+                    <button class="btn small" type="button" id="tsExportInviteBtn">复制团队邀请码</button>
+                    <button class="btn small" type="button" id="tsTestBtn">测试连通</button>
+                    <button class="btn small" type="button" id="tsSyncNowBtn">立即双向同步</button>
+                    <button class="btn small primary" type="button" id="tsSaveBtn">保存协作配置</button>
+                  </div>
+                </div>
+
+                <!-- 生成的邀请码展示条（剪贴板降级兜底） -->
+                <div class="ts-invite-out" id="tsInviteOutBox" hidden>
+                  <div class="ts-locks-head">
+                    <strong>团队加密邀请码（不含明文口令，发给同事并口头告知口令）</strong>
+                    <button class="btn small ghost" type="button" id="tsInviteOutClose">收起</button>
+                  </div>
+                  <div style="display:flex;gap:8px;align-items:center">
+                    <input class="input mono" id="tsInviteOutInput" readonly dir="ltr" style="font-size:11.5px;flex:1;min-width:0">
+                    <button class="btn small" type="button" id="tsInviteOutCopy">复制</button>
+                  </div>
+                </div>
+
+                <!-- 同步冲突待处理 -->
+                <div class="ts-conflicts-box" id="tsConflictsBox" hidden>
+                  <div class="ts-locks-head">
+                    <strong>检测到同步冲突或异常</strong>
+                    <span class="hint">为保护数据，冲突不会自动覆盖；请选择保留哪一端</span>
+                  </div>
+                  <div id="tsConflictsList" class="ts-locks-list"></div>
+                </div>
+
+                <!-- 活跃占用锁 -->
+                <div class="ts-locks-box" id="tsLocksBox" hidden>
+                  <div class="ts-locks-head">
+                    <strong>当前活跃占用锁</strong>
+                    <button class="btn small ghost" type="button" id="tsRefreshLocksBtn">刷新锁态</button>
+                  </div>
+                  <div id="tsLocksList" class="ts-locks-list"></div>
+                </div>
+
+                <!-- 离线单窗口加密迁移包 -->
+                <div class="ts-bundle-bar">
+                  <div>
+                    <strong>单窗口加密迁移包（.mskin）</strong>
+                    <div class="hint">不配云盘也能协作：将单个窗口的指纹、代理、账密、2FA 与便携 Cookie 用口令加密打包发给同事</div>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <button class="btn small" type="button" id="tsExportBundleBtn">导出迁移包 (.mskin)</button>
+                    <button class="btn small" type="button" id="tsImportBundleBtn">导入迁移包 (.mskin)</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai" id="bitbrowserCompatCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="st-head-title"><span class="st-head-ico" data-tone="orange" aria-hidden="true"><svg class="i"><use href="#i-columns"/></svg></span><span>BitBrowser Local API 兼容模式</span></span>
+                <span class="st-panel-sub">兼容比特浏览器 Python / Playwright / Selenium / 影刀 RPA 现有脚本</span>
+              </div>
+              <span class="agent-pill" id="bbCompatStatusPill" style="font-weight:500;white-space:nowrap">仅鉴权路由可用</span>
+            </div>
+            <div class="panel-body">
+              <div class="ts-wrap">
+                <div class="st-row" style="padding-top:0">
+                  <div class="st-row-info">
+                    <span class="st-row-label">启用经典 54345 免改脚本兼容端口（默认关闭）</span>
+                    <span class="st-row-desc">仅绑定本机 127.0.0.1 且拦截跨站网页 Origin / Sec-Fetch-Site；开启后，写死 <code>http://127.0.0.1:54345/browser/open</code> 的比特浏览器脚本无需改动即可直接拉起 Moltskin 窗口</span>
+                  </div>
+                  <select class="st-sr-select" id="bbCompatEnabled" tabindex="-1"><option value="false">关闭</option><option value="true">开启</option></select>
+                  <button type="button" class="st-switch" id="bbCompatEnabledSwitch" role="switch" aria-checked="false" data-bind-select="bbCompatEnabled" aria-label="启用经典 54345 兼容端口"></button>
+                </div>
+
+                <div class="ai-cfg-box">
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="bbCompatPort">本地兼容端口（127.0.0.1）</label>
+                    <input class="input mono" id="bbCompatPort" type="number" min="1024" max="65535" value="54345" dir="ltr">
+                  </div>
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="bbCompatAuthUrl">鉴权兼容接口（推荐 · 始终可用）</label>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <input class="input mono" id="bbCompatAuthUrl" readonly dir="ltr" value="http://127.0.0.1:8765/api/v1/compat/bitbrowser" style="font-size:12px;flex:1;min-width:0">
+                      <button class="btn small" type="button" id="bbCompatCopyAuthBtn">复制</button>
+                    </div>
+                  </div>
+                  <div class="ai-cfg-field full">
+                    <label class="ai-cfg-label" for="bbCompatBridgeUrl">经典 BitBrowser 兼容地址（需开启上方开关）</label>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <input class="input mono" id="bbCompatBridgeUrl" readonly dir="ltr" value="http://127.0.0.1:54345" style="font-size:12px;flex:1;min-width:0">
+                      <button class="btn small" type="button" id="bbCompatCopyBridgeBtn">复制</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ai-cfg-foot" style="align-items:flex-start">
+                  <span class="hint" id="bbCompatMsg" role="status" style="flex:1 1 220px;min-width:0;overflow-wrap:anywhere;word-break:break-word;line-height:1.55">支持 <code>/browser/open</code>、<code>/browser/close</code>、<code>/browser/list</code>、<code>/browser/detail</code>、<code>/browser/update</code>、<code>/browser/delete</code>、<code>/browser/pids</code>、<code>/windowbounds</code> 与 <code>/health</code></span>
+                  <div class="ai-cfg-foot-btns" style="flex-shrink:0">
+                    <button class="btn small" type="button" id="bbCompatCopyPyBtn">复制 Playwright 接入示例</button>
+                    <button class="btn small primary" type="button" id="bbCompatSaveBtn">保存兼容配置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" data-st-cat="ai" id="adspowerCompatCard">
+            <div class="panel-head st-panel-head" style="flex-wrap:wrap;gap:8px">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="st-head-title"><span class="st-head-ico" data-tone="pink" aria-hidden="true"><svg class="i"><use href="#i-columns"/></svg></span><span>AdsPower Local API 兼容模式</span></span>
+                <span class="st-panel-sub">兼容 AdsPower Python / Playwright / Selenium / Puppeteer 现有脚本</span>
+              </div>
+              <span class="agent-pill" id="apCompatStatusPill" style="font-weight:500;white-space:nowrap">仅鉴权路由可用</span>
+            </div>
+            <div class="panel-body">
+              <div class="ts-wrap">
+                <div class="st-row" style="padding-top:0">
+                  <div class="st-row-info">
+                    <span class="st-row-label">启用经典 50325 免改脚本兼容端口（默认关闭）</span>
+                    <span class="st-row-desc">仅绑定本机回环 127.0.0.1（同时支持 local.adspower.net），拦截网页跨站访问</span>
+                  </div>
+                  <select class="st-sr-select" id="apCompatEnabled" tabindex="-1"><option value="false">关闭</option><option value="true">开启</option></select>
+                  <button type="button" class="st-switch" id="apCompatEnabledSwitch" role="switch" aria-checked="false" data-bind-select="apCompatEnabled" aria-label="启用经典 50325 兼容端口"></button>
+                </div>
+
+                <div class="ai-cfg-box">
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="apCompatPort">本地兼容端口（127.0.0.1）</label>
+                    <input class="input mono" id="apCompatPort" type="number" min="1024" max="65535" value="50325" dir="ltr">
+                  </div>
+                  <div class="ai-cfg-field">
+                    <label class="ai-cfg-label" for="apCompatAuthUrl">鉴权兼容接口（推荐 · 始终可用）</label>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <input class="input mono" id="apCompatAuthUrl" readonly dir="ltr" value="http://127.0.0.1:8765/api/v1/compat/adspower" style="font-size:12px;flex:1;min-width:0">
+                      <button class="btn small" type="button" id="apCompatCopyAuthBtn">复制</button>
+                    </div>
+                  </div>
+                  <div class="ai-cfg-field full">
+                    <label class="ai-cfg-label" for="apCompatBridgeUrl">经典 AdsPower 兼容地址（需开启上方开关）</label>
+                    <div style="display:flex;gap:6px;align-items:center">
+                      <input class="input mono" id="apCompatBridgeUrl" readonly dir="ltr" value="http://local.adspower.net:50325" style="font-size:12px;flex:1;min-width:0">
+                      <button class="btn small" type="button" id="apCompatCopyBridgeBtn">复制</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="ai-cfg-foot" style="align-items:flex-start">
+                  <span class="hint" id="apCompatMsg" role="status" style="flex:1 1 220px;min-width:0;overflow-wrap:anywhere;word-break:break-word;line-height:1.55">支持 <code>/api/v1/browser/start</code>、<code>/stop</code>、<code>/active</code>、<code>/api/v1/user/list</code>、<code>/create</code>、<code>/update</code>、<code>/delete</code>、<code>/group/list</code> 与 <code>/status</code></span>
+                  <div class="ai-cfg-foot-btns" style="flex-shrink:0">
+                    <button class="btn small" type="button" id="apCompatCopyPyBtn">复制 Playwright 接入示例</button>
+                    <button class="btn small primary" type="button" id="apCompatSaveBtn">保存兼容配置</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 帮助 ============ -->
+    <section class="page" id="page-help" data-page="help">
+      <header class="page-head">
+        <div class="page-title">
+          <h1>使用帮助</h1>
+          <p>代理配置、指纹隔离、多窗口运营与外部 AI 接入指南</p>
+        </div>
+        <div class="head-actions">
+          <a class="btn primary" href="https://moltskin.org/zh/" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-globe"></use></svg><span>官方网站</span><svg class="i" aria-hidden="true" style="width:13px;height:13px;opacity:.75"><use href="#i-arrow-up-right"></use></svg></a>
+          <a class="btn" href="https://moltskin.org/zh/tutorials/" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-help"></use></svg><span>实战攻略</span><svg class="i" aria-hidden="true" style="width:13px;height:13px;opacity:.65"><use href="#i-arrow-up-right"></use></svg></a>
+          <a class="btn" href="https://github.com/yushui2022/Moltskin-Browser" target="_blank" rel="noopener noreferrer"><svg class="brand-ico" aria-hidden="true"><use href="#b-github"></use></svg><span>GitHub 开源仓库</span><svg class="i" aria-hidden="true" style="width:13px;height:13px;opacity:.65"><use href="#i-arrow-up-right"></use></svg></a>
+        </div>
+      </header>
+      <div class="scroll">
+        <div class="settings-grid">
+          <div class="panel">
+            <div class="panel-head"><span class="help-card-head"><span class="help-card-ico" aria-hidden="true"><svg class="i"><use href="#i-finger"/></svg></span>自洽硬件指纹与 2FA 托管</span></div>
+            <div class="panel-body" style="color:var(--muted);line-height:1.7">
+              <p style="margin:0">新建窗口时点击左下角「一键随机生成指纹配置」，可生成彼此匹配的系统、高熵 Client Hints、ANGLE 显卡、Canvas/Audio 微噪声与 WebRTC 保护。在「社媒与账号」里保存账密与 2FA 密钥后，窗口起始页会实时显示 6 位动态码并支持一键拟人填表。</p>
+              <div class="help-card-foot">
+                <button class="btn small primary" type="button" data-action="create"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>创建窗口</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><span class="help-card-head"><span class="help-card-ico" aria-hidden="true"><svg class="i"><use href="#i-shield"/></svg></span>指纹实测与 Antigravity / Codex / Claude MCP</span></div>
+            <div class="panel-body" style="color:var(--muted);line-height:1.7">
+              <p style="margin:0">在任意指纹窗口中打开 <a class="runtime-link" href="/runtime.html" target="_blank" rel="noopener">当前浏览器实测页</a> 可核对请求头与硬件读数。外部编程智能体（Antigravity、Codex、Claude Code、Cursor、Windsurf）可通过内置 MCP Server 调用全部 71 个无痕操控工具：</p>
+              <div class="help-cmd">
+                <code class="mono" id="helpMcpCmd" translate="no">moltskin-browser install-skills --with-mcp</code>
+                <button class="btn small" type="button" id="helpCopyMcpBtn"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg>复制</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel help-github-card">
+            <div class="panel-head">
+              <span class="help-card-head">
+                <span class="help-card-ico is-github" aria-hidden="true"><svg class="brand-ico"><use href="#b-github"></use></svg></span>
+                <span>GitHub 开源项目与社区共建</span>
+                <span class="help-gh-badge is-pledge">永久开源 · 无内购服务</span>
+                <span class="help-gh-badge">欢迎提交 Issue 与 PR</span>
+              </span>
+              <a class="help-gh-slug mono" href="https://github.com/yushui2022/Moltskin-Browser" target="_blank" rel="noopener noreferrer" translate="no">github.com/yushui2022/Moltskin-Browser<svg class="i" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+            </div>
+            <div class="panel-body help-gh-body">
+              <div class="help-gh-main">
+                <p class="help-gh-desc">Moltskin Browser 未来将一直保持开源，且无任何内购或付费订阅服务，持续跟进上游 Chromium 安全版本与原生反检测指纹内核。诚挚欢迎大家扫码加入开源社区交流群，或通过提交 Issue、Pull Request 一起建设社区。</p>
+                <div class="help-cmd">
+                  <code class="mono" id="helpGithubUrl" translate="no">https://github.com/yushui2022/Moltskin-Browser</code>
+                  <button class="btn small" type="button" id="helpCopyGithubBtn"><svg class="i" aria-hidden="true"><use href="#i-copy"></use></svg>复制地址</button>
+                </div>
+                <div class="help-card-foot">
+                  <a class="btn small primary" href="https://moltskin.org/zh/" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-globe"></use></svg>访问官网 (moltskin.org)</a>
+                  <a class="btn small" href="https://moltskin.org/zh/tutorials/" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-help"></use></svg>实战操作攻略</a>
+                  <a class="btn small" href="https://github.com/yushui2022/Moltskin-Browser" target="_blank" rel="noopener noreferrer"><svg class="brand-ico" aria-hidden="true"><use href="#b-github"></use></svg>GitHub 仓库</a>
+                  <a class="btn small" href="https://github.com/yushui2022/Moltskin-Browser/issues/new/choose" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-edit"></use></svg>提交 Issue（问题与建议）</a>
+                  <a class="btn small" href="https://github.com/yushui2022/Moltskin-Browser/pulls" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-shuffle"></use></svg>提交 Pull Request</a>
+                  <a class="btn small" href="https://github.com/yushui2022/Moltskin-Browser/releases" target="_blank" rel="noopener noreferrer"><svg class="i" aria-hidden="true"><use href="#i-export"></use></svg>版本更新 (Releases)</a>
+                </div>
+              </div>
+              <div class="help-gh-qr">
+                <div class="help-qr-pair">
+                  <div class="help-qr-item">
+                    <a class="help-qr-frame" href="/assets/wechat-group-2-qr.png" target="_blank" rel="noopener noreferrer" title="点击查看高清群二维码">
+                      <img src="/assets/wechat-group-2-qr.png" alt="Moltskin 开源社区微信二群二维码" loading="lazy" decoding="async">
+                    </a>
+                    <span class="help-qr-tag">社区二群</span>
+                  </div>
+                  <div class="help-qr-item">
+                    <a class="help-qr-frame" href="/assets/wechat-group-3-qr.png" target="_blank" rel="noopener noreferrer" title="点击查看高清群二维码">
+                      <img src="/assets/wechat-group-3-qr.png" alt="Moltskin 开源社区微信三群二维码" loading="lazy" decoding="async">
+                    </a>
+                    <span class="help-qr-tag">社区三群</span>
+                  </div>
+                </div>
+                <strong class="help-qr-title">微信扫码加入开源社区群</strong>
+                <a class="help-qr-sub" href="https://github.com/yushui2022/Moltskin-Browser#readme" target="_blank" rel="noopener noreferrer">群码过期可前往 GitHub 获取最新码 ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>

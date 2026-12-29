@@ -1,0 +1,80 @@
+    <!-- ============ 数据采集工作台 1.5：采集接口市场（11 平台 · 185 接口 · 本地执行） ============ -->
+    <section class="page" id="page-scraper-cli" data-page="scraper-cli">
+      <header class="page-head">
+        <div class="page-title">
+          <h1>采集接口市场</h1>
+          <p>按平台与能力筛选采集接口，点开即可在线调试、复制 CLI / cURL / Python 代码</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" type="button" id="scliGotoResultsBtn"><svg class="i" aria-hidden="true"><use href="#i-export"/></svg><span>采集结果库</span><span class="scli-head-count" id="scliRecCount" hidden>0</span></button>
+        </div>
+      </header>
+      <div class="scroll" style="padding-bottom:32px">
+        <div class="smk-toolbar">
+          <div class="smk-toolbar-top">
+            <div class="smk-search">
+              <svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
+              <input class="input" id="scliSearchInput" type="search" placeholder="搜索接口名称、路径、字段，或直接粘贴任意平台链接…" aria-label="搜索采集接口">
+              <kbd>/</kbd>
+            </div>
+            <div class="smk-toggles">
+              <div class="smk-toggle" data-scli-toggle="route" role="group" aria-label="执行通道">
+                <span class="smk-toggle-tag">通道</span>
+                <button type="button" data-v="all" class="active">全部</button>
+                <button type="button" data-v="api">公共直连</button>
+                <button type="button" data-v="browser">指纹窗口</button>
+              </div>
+              <div class="smk-toggle" data-scli-toggle="login" role="group" aria-label="登录要求">
+                <span class="smk-toggle-tag">登录</span>
+                <button type="button" data-v="all" class="active">全部</button>
+                <button type="button" data-v="none">免登录</button>
+                <button type="button" data-v="login">需登录</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="smk-filter-row">
+            <span class="smk-filter-label">平台</span>
+            <div class="smk-pills" id="scliPlatformGrid" role="tablist" aria-label="按平台筛选"></div>
+          </div>
+
+          <div class="smk-filter-row smk-filter-row-cats">
+            <span class="smk-filter-label">类型</span>
+            <div class="smk-pills smk-pills-cats" id="scliCategoryRow" role="tablist" aria-label="按接口类型筛选"></div>
+          </div>
+        </div>
+
+        <div class="smk-recent" id="scliHistoryRow" hidden></div>
+
+        <div class="smk-grid-head">
+          <div class="smk-grid-meta">
+            <span class="smk-grid-count" id="scliResultCount">共 185 个接口</span>
+            <span class="smk-stats-inline" id="scliStats"></span>
+          </div>
+          <button type="button" class="smk-reset" id="scliResetFilters" hidden>清除筛选</button>
+        </div>
+        <div class="smk-grid" id="scliEndpointGrid"></div>
+      </div>
+    </section>
+
+    <!-- ============ 数据采集工作台 2：采集结果与导出（按采集数据集分块管理与下载） ============ -->
+    <section class="page" id="page-scraper-results" data-page="scraper-results">
+      <header class="page-head">
+        <div class="page-title">
+          <h1>采集结果与导出</h1>
+          <p>每次采集自动归档为一个独立数据集，可直接下载该批数据的 Excel / Markdown / JSONL 表格，按需展开预览</p>
+        </div>
+        <div class="head-actions" style="flex-wrap:nowrap;gap:6px">
+          <button class="btn small" type="button" id="srCopyEmailsBtn" title="复制全部结果中的去重邮箱"><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg><span>复制全部邮箱</span></button>
+          <button class="btn small primary" type="button" id="scraperExportCsvBtn"><svg class="i" aria-hidden="true"><use href="#i-export"/></svg><span>导出全部 Excel</span></button>
+        </div>
+      </header>
+      <div class="scroll" style="padding-bottom:28px">
+        <div class="aiw-toolbar" style="background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:14px;padding:10px 14px">
+          <input class="input" id="scraperRecSearch" type="search" style="width:260px;height:32px;font-size:12.5px" placeholder="搜索数据集名称、标题或关键词…">
+          <button class="btn icon" type="button" id="scraperRecRefreshBtn" title="刷新采集结果" aria-label="刷新采集结果"><svg class="i" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+          <span class="sub-count" id="scraperRecordsCount" style="margin-left:auto;white-space:nowrap">共 0 个数据集</span>
+        </div>
+        <div id="scraperDatasetList" style="display:flex;flex-direction:column;gap:12px"></div>
+      </div>
+    </section>

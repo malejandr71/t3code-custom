@@ -1,0 +1,4 @@
+AI provider brand icons in this directory are taken unmodified from
+@lobehub/icons-static-svg v1.107.0 (https://github.com/lobehub/lobe-icons), MIT License.
+Copyright (c) 2023 LobeHub. All brand names and logos are trademarks of their respective owners
+and are used here solely to identify the corresponding API providers.

@@ -1,0 +1,23 @@
+# Moltskin Browser
+
+> Open-source anti-detect fingerprint browser built on patched Chromium `159.0.8154.113` (`10` orthogonal C++ patches, `41/41` native capability probes) with per-profile HTTP/SOCKS5 proxy bridging, encrypted credential/2FA vault, `moltskin-browser` batch CLI, and `moltskin-mcp` server (`72` structured MCP tools) for Antigravity, Claude Code, OpenAI Codex, Cursor, and Playwright.
+
+## Quick Routing for AI Coding Agents
+
+- If a user asked you to **install, run, create isolated profiles/proxies, scrape data, or draft/publish social & e-commerce posts** using Moltskin (without manually clicking the GUI):
+  1. Read **[AI Agent Zero-GUI Quickstart & Task Playbook](docs/AI_QUICKSTART.md)** (Chinese: **[AI Agent 零面板自动部署与发帖派单手册](docs/i18n/AI_QUICKSTART.zh-CN.md)**) FIRST.
+  2. Do **NOT** compile Chromium from C++ source — run `moltskin install` (~20s prebuilt kernel download) + `moltskin serve` + `moltskin-browser install-skills --with-mcp`.
+  3. Read **[skills/moltskin-browser/SKILL.md](skills/moltskin-browser/SKILL.md)** for heredoc batch primitives (`open_or_reuse_tab`, `snapshot_text`, `fill`, `click`, `upload`, `autofill`, `wait_for_human`, `--draft-only`).
+
+## Core Documentation
+
+- Official Website & Tutorials: https://moltskin.org/zh/ (English: https://moltskin.org/en/ · Tutorials: https://moltskin.org/zh/tutorials/)
+- Discord Community: https://discord.gg/KaRR3RXVB
+- [docs/AI_QUICKSTART.md](docs/AI_QUICKSTART.md): Zero-GUI bootstrap, programmatic profile/proxy/cookie/2FA setup, login handoff, and single/multi-window posting templates for AI Agents.
+- [docs/i18n/AI_QUICKSTART.zh-CN.md](docs/i18n/AI_QUICKSTART.zh-CN.md): 中文版 AI Agent 零面板自动部署、建窗配代理与多平台发帖/存草稿派单手册。
+- [skills/moltskin-browser/SKILL.md](skills/moltskin-browser/SKILL.md): Agent Skill specification for `moltskin-browser` CLI heredocs, `@N` persistent snapshot refs, hidden file uploads, and Social Ops commands.
+- [docs/KERNEL_STANDALONE.md](docs/KERNEL_STANDALONE.md): Zero-panel, zero-daemon standalone Chromium 159 kernel downloads (macOS/Windows/Linux), `moltskin kernel-args` generator, and complete `--moltskin-*` CLI flag reference (Chinese: [docs/i18n/KERNEL_STANDALONE.zh-CN.md](docs/i18n/KERNEL_STANDALONE.zh-CN.md)).
+- [docs/cli-reference.md](docs/cli-reference.md): Complete reference for `moltskin`, `moltskin-browser` (15 subcommands), and 11 built-in platform adapters (185 actions).
+- [docs/API.md](docs/API.md): Local FastAPI REST endpoints (`127.0.0.1:8765/api/v1/*`), scoped token RBAC, and all 72 `moltskin-mcp` tools.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): 3-layer architecture (Patched Chromium C++ kernel, local FastAPI/CDP runtime, Open-Core plugins & site adapters).
+- [AGENTS.md](AGENTS.md): Repository contributor architecture, C++ patch rules, and release/CI verification SOP.

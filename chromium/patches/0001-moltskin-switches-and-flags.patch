@@ -1,0 +1,1047 @@
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 2a95c14be1..9292d086a8 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/common/chrome_version.h"
+ #include "chrome/common/crash_keys.h"
+ #include "chrome/common/logging_chrome.h"
++#include "chrome/common/media/cdm_registration.h"
+ #include "chrome/common/profiler/chrome_thread_group_profiler_client.h"
+ #include "chrome/common/profiler/chrome_thread_profiler_client.h"
+ #include "chrome/common/profiler/core_unwinders.h"
+@@ -439,6 +440,61 @@ bool HandleVersionSwitches(const base::CommandLine& command_line) {
+   } else {
+     printf("%s %s %s\n", PRODUCT_FULLNAME_STRING, CHROME_VERSION_STRING,
+            chrome::GetChannelName(chrome::WithExtendedStable(true)).c_str());
++    if (command_line.HasSwitch("moltskin-capabilities")) {
++      puts("moltskin-disable-local-font-access");
++      puts("moltskin-block-media-capture");
++      puts("moltskin-block-geolocation");
++      puts("moltskin-geolocation");
++      puts("moltskin-block-webgl-debug-info");
++      puts("moltskin-block-canvas-readback");
++      puts("moltskin-audio-noise");
++      puts("moltskin-brand");
++      puts("moltskin-canvas-noise");
++      puts("moltskin-client-rects-noise");
++      puts("moltskin-font-filter");
++      puts("moltskin-font-filter-profiles");
++      puts("moltskin-limit-hardware-reporting");
++      puts("moltskin-hardware-profile");
++      puts("moltskin-locale");
++      puts("moltskin-hide-webdriver");
++      puts("moltskin-cdp-stealth");
++      puts("moltskin-platform");
++      puts("moltskin-screen-metrics");
++      puts("moltskin-screen-avail");
++      puts("moltskin-speech-voices");
++      puts("moltskin-speech-factory-only");
++      puts("moltskin-webgl-info");
++      puts("moltskin-webgl-params");
++      puts("moltskin-webgl-gpu-families");
++      puts("moltskin-webgpu");
++      puts("moltskin-webgpu-limits");
++      puts("moltskin-webrtc-public-ip");
++      puts("moltskin-webrtc-ipv6-relay");
++      puts("moltskin-webrtc-native-stats");
++      puts("moltskin-runtime-enable-stealth");
++      puts("moltskin-port-scan-protection");
++      puts("moltskin-mobile");
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++      puts("moltskin-panel");
++      puts("moltskin-toolbar");
++      puts("moltskin-workbench-button");
++      puts("moltskin-profile-badge");
++#endif
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++      puts("moltskin-dock-badge");
++#endif
++#if BUILDFLAG(IS_WIN)
++      puts("moltskin-panel-wco");
++#endif
++#if BUILDFLAG(IS_MAC)
++      puts("moltskin-quit-on-last-window-close");
++#endif
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++      if (IsMoltskinWidevineCdmPathSupported()) {
++        puts("moltskin-widevine-cdm-path");
++      }
++#endif
++    }
+   }
+   fflush(stdout);
+   return true;
+diff --git a/chrome/common/media/cdm_registration.cc b/chrome/common/media/cdm_registration.cc
+--- a/chrome/common/media/cdm_registration.cc
++++ b/chrome/common/media/cdm_registration.cc
+@@ -19,6 +19,7 @@
+ #include "build/build_config.h"
+ #include "components/cdm/common/buildflags.h"
+ #include "content/public/common/cdm_info.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "media/base/cdm_capability.h"
+ #include "media/base/media_switches.h"
+ #include "media/cdm/cdm_type.h"
+@@ -33,11 +34,15 @@
+ #if BUILDFLAG(ENABLE_WIDEVINE)
+ #include "components/cdm/common/cdm_manifest.h"
+ #include "third_party/widevine/cdm/widevine_cdm_common.h"  // nogncheck
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS) &&                                       \
++    (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) ||       \
++     BUILDFLAG(IS_CHROMEOS))
++#include "base/native_library.h"
++#include "media/cdm/cdm_paths.h"  // nogncheck
++#endif
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-#include "base/native_library.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "chrome/common/media/component_widevine_cdm_hint_file_linux.h"
+-#include "media/cdm/cdm_paths.h"  // nogncheck
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #endif  // BUILDFLAG(ENABLE_WIDEVINE)
+ 
+@@ -60,9 +65,9 @@
+ using Robustness = content::CdmInfo::Robustness;
+ 
+ #if BUILDFLAG(ENABLE_WIDEVINE)
+-#if (BUILDFLAG(BUNDLE_WIDEVINE_CDM) ||            \
+-     BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)) && \
+-    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS) &&                                 \
++    (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
++     BUILDFLAG(IS_CHROMEOS))
+ // Create a CdmInfo for a Widevine CDM, using |version|, |cdm_library_path|, and
+ // |capability|.
+ std::unique_ptr<content::CdmInfo> CreateWidevineCdmInfo(
+@@ -83,7 +88,8 @@
+   // Library should be inside a platform specific directory.
+   auto cdm_library_path =
+       media::GetPlatformSpecificDirectory(cdm_base_path)
+-          .Append(base::GetNativeLibraryName(kWidevineCdmLibraryName));
++          .Append(base::FilePath::FromUTF8Unsafe(
++              base::GetNativeLibraryName(kWidevineCdmLibraryName)));
+   if (!base::PathExists(cdm_library_path)) {
+     DLOG(ERROR) << __func__ << " no directory: " << cdm_library_path;
+     return nullptr;
+@@ -99,9 +105,7 @@
+ 
+   return CreateWidevineCdmInfo(cdm_library_path, std::move(capability));
+ }
+-#endif  // (BUILDFLAG(BUNDLE_WIDEVINE_CDM) ||
+-        // BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)) && (BUILDFLAG(IS_LINUX) ||
+-        // BUILDFLAG(IS_CHROMEOS))
++#endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS) && desktop OS
+ 
+ #if BUILDFLAG(BUNDLE_WIDEVINE_CDM) && \
+     (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
+@@ -160,6 +164,29 @@
+ 
+ void AddSoftwareSecureWidevine(std::vector<content::CdmInfo>* cdms) {
+   DVLOG(1) << __func__;
++
++#if BUILDFLAG(ENABLE_LIBRARY_CDMS) && \
++    (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX))
++  if (const auto* cmd = base::CommandLine::ForCurrentProcess()) {
++    const base::FilePath explicit_dir =
++        cmd->GetSwitchValuePath(switches::kMoltskinWidevineCdmPath);
++    if (!explicit_dir.empty()) {
++      base::FilePath resolved = base::MakeAbsoluteFilePath(explicit_dir);
++      if (resolved.empty()) {
++        resolved = explicit_dir;
++      }
++      if (auto explicit_cdm = CreateCdmInfoFromWidevineDirectory(resolved)) {
++        VLOG(1) << "Registering explicit Moltskin Widevine CDM "
++                << explicit_cdm->capability->version << " from "
++                << explicit_cdm->path;
++        cdms->push_back(*explicit_cdm);
++        return;
++      }
++      LOG(WARNING) << "Ignoring invalid --moltskin-widevine-cdm-path: "
++                   << resolved;
++    }
++  }
++#endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   // On Android Widevine is done by MediaDrm, and should be supported on all
+@@ -433,6 +460,15 @@
+   DVLOG(3) << __func__ << " done with " << cdms->size() << " cdms";
+ }
+ 
++bool IsMoltskinWidevineCdmPathSupported() {
++#if BUILDFLAG(ENABLE_WIDEVINE) && BUILDFLAG(ENABLE_LIBRARY_CDMS) && \
++    (BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX))
++  return true;
++#else
++  return false;
++#endif
++}
++
+ #if BUILDFLAG(ENABLE_WIDEVINE) && \
+     (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
+ std::vector<content::CdmInfo> GetSoftwareSecureWidevine() {
+diff --git a/chrome/common/media/cdm_registration.h b/chrome/common/media/cdm_registration.h
+index 56891face9..b05435f0d6 100644
+--- a/chrome/common/media/cdm_registration.h
++++ b/chrome/common/media/cdm_registration.h
+@@ -14,6 +14,9 @@
+ // Register CdmInfo for Content Decryption Modules (CDM) supported.
+ void RegisterCdmInfo(std::vector<content::CdmInfo>* cdms);
+ 
++// Returns true when this build supports --moltskin-widevine-cdm-path.
++bool IsMoltskinWidevineCdmPathSupported();
++
+ #if BUILDFLAG(ENABLE_WIDEVINE) && \
+     (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
+ // Returns the software secure Widevine CDM, if one exists.
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 4b2211e518..fd616c4158 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -63,6 +63,8 @@
+ #include "components/download/public/common/download_task_runner.h"
+ #include "components/power_monitor/make_power_monitor_device_source.h"
+ #include "components/tracing/common/tracing_switches.h"
++#include "content/public/common/moltskin_switches.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "components/variations/net/variations_command_line.h"
+ #include "components/variations/variations_ids_provider.h"
+ #include "content/app/mojo_ipc_support.h"
+@@ -319,6 +321,8 @@ ZygoteLaunchCompletionCallback LaunchZygoteHelper(base::CommandLine* cmd_line,
+   static const char* const kForwardSwitches[] = {
+       switches::kAllowCommandLinePlugins,
+       switches::kClearKeyCdmPathForTesting,
++      switches::kMoltskinWidevineCdmPath,
++      blink::switches::kMoltskinLocale,
+       switches::kEnableLogging,  // Support, e.g., --enable-logging=stderr.
+       // Need to tell the zygote that it is headless so that we don't try to use
+       // the wrong type of main delegate.
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index a9e7322280..2833b128f6 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -206,6 +206,7 @@
+ #include "storage/browser/quota/quota_manager.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/public/common/page/launching_process_state.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/common/switches.h"
+@@ -4068,6 +4069,33 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       blink::switches::kMinHeightForGpuRasterTile,
+       blink::switches::kMaxUntiledLayerWidth,
+       blink::switches::kMaxUntiledLayerHeight,
++      blink::switches::kMoltskinBlockCanvasReadback,
++      blink::switches::kMoltskinBlockWebGLDebugInfo,
++      blink::switches::kMoltskinAudioNoise,
++      blink::switches::kMoltskinBrand,
++      blink::switches::kMoltskinBrandVersion,
++      blink::switches::kMoltskinBrandFullVersion,
++      blink::switches::kMoltskinCanvasNoise,
++      blink::switches::kMoltskinClientRectsNoise,
++      blink::switches::kMoltskinFontFilter,
++      blink::switches::kMoltskinHideWebdriver,
++      blink::switches::kMoltskinDeviceMemory,
++      blink::switches::kMoltskinHardwareConcurrency,
++      blink::switches::kMoltskinHardwareSeed,
++      blink::switches::kMoltskinLimitHardwareReporting,
++      blink::switches::kMoltskinLocale,
++      blink::switches::kMoltskinPlatform,
++      blink::switches::kMoltskinPortScanProtection,
++      blink::switches::kMoltskinScreenMetrics,
++      blink::switches::kMoltskinSpeechFactoryOnly,
++      blink::switches::kMoltskinSpeechVoices,
++      blink::switches::kMoltskinWebglProfile,
++      blink::switches::kMoltskinWebglRenderer,
++      blink::switches::kMoltskinWebglVendor,
++      blink::switches::kMoltskinWebgpuArchitecture,
++      blink::switches::kMoltskinWebgpuDevice,
++      blink::switches::kMoltskinWebgpuVendor,
++      blink::switches::kMoltskinWebrtcPublicIp,
+       blink::switches::kNetworkQuietTimeout,
+       blink::switches::kShowContentfulPaintRects,
+       blink::switches::kShowLayoutShiftRegions,
+diff --git a/content/public/common/BUILD.gn b/content/public/common/BUILD.gn
+index 5a468ca5bc..4280cf33e6 100644
+--- a/content/public/common/BUILD.gn
++++ b/content/public/common/BUILD.gn
+@@ -208,6 +208,7 @@ source_set("common_sources") {
+     "memory_coordinator/predicate_memory_coordinator_policy.h",
+     "mhtml_generation_params.cc",
+     "mhtml_generation_params.h",
++    "moltskin_switches.h",
+     "origin_util.h",
+     "page_type.h",
+     "page_visibility_state.h",
+diff --git a/content/public/common/moltskin_switches.h b/content/public/common/moltskin_switches.h
+new file mode 100644
+index 0000000000..a155f6c6ee
+--- /dev/null
++++ b/content/public/common/moltskin_switches.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CONTENT_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
++#define CONTENT_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
++
++namespace switches {
++
++// Denies both precise and approximate geolocation for this browser process.
++inline constexpr char kMoltskinBlockGeolocation[] = "moltskin-block-geolocation";
++
++// Overrides web geolocation with LAT,LON[,ACCURACY] without OS location query.
++inline constexpr char kMoltskinGeolocation[] = "moltskin-geolocation";
++
++// Denies microphone and camera capture for this Moltskin browser process.
++inline constexpr char kMoltskinBlockMediaCapture[] =
++    "moltskin-block-media-capture";
++
++// Loads an external Widevine CDM directory (manifest.json +
++// _platform_specific/<os_arch>/<libwidevinecdm>) at browser startup.
++inline constexpr char kMoltskinWidevineCdmPath[] = "moltskin-widevine-cdm-path";
++
++}  // namespace switches
++
++#endif  // CONTENT_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
+diff --git a/content/renderer/renderer_main.cc b/content/renderer/renderer_main.cc
+index 3066ee6c66..2fd8973e7b 100644
+--- a/content/renderer/renderer_main.cc
++++ b/content/renderer/renderer_main.cc
+@@ -59,6 +59,7 @@
+ #include "services/webnn/public/cpp/webnn_sandbox_init.h"
+ #include "skia/ext/font_utils.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/scheduler/web_thread_scheduler.h"
+ #include "third_party/skia/include/core/SkFontMgr.h"
+@@ -157,6 +158,17 @@ int RendererMain(MainFunctionParams parameters) {
+ 
+   const base::CommandLine& command_line = *parameters.command_line;
+ 
++  if (command_line.HasSwitch(blink::switches::kMoltskinLocale)) {
++    const std::string locale =
++        command_line.GetSwitchValueASCII(blink::switches::kMoltskinLocale);
++    std::optional<base::i18n::LanguageTag> lang_tag =
++        base::i18n::GetLanguageTagFromString(locale);
++    if (lang_tag) {
++      base::i18n::SetDefaultIcuLocale(
++          base::i18n::DefaultIcuLocaleSetterKey(), *lang_tag);
++    }
++  }
++
+ #if BUILDFLAG(IS_MAC)
+   base::apple::ScopedNSAutoreleasePool* pool = parameters.autorelease_pool;
+ #endif  // BUILDFLAG(IS_MAC)
+diff --git a/third_party/blink/public/common/BUILD.gn b/third_party/blink/public/common/BUILD.gn
+index 5fa29cbf5c..2fb6a4cbd3 100644
+--- a/third_party/blink/public/common/BUILD.gn
++++ b/third_party/blink/public/common/BUILD.gn
+@@ -230,6 +230,13 @@ source_set("headers") {
+     "metrics/accept_language_and_content_language_usage.h",
+     "metrics/document_update_reason.h",
+     "mime_util/mime_util.h",
++    "moltskin_brand.h",
++    "moltskin_client_rects.h",
++    "moltskin_hardware.h",
++    "moltskin_platform.h",
++    "moltskin_port_scan.h",
++    "moltskin_switches.h",
++    "moltskin_webgl_info.h",
+     "navigation/navigation_params.h",
+     "navigation/navigation_params_mojom_traits.h",
+     "navigation/navigation_policy.h",
+diff --git a/third_party/blink/public/common/moltskin_brand.h b/third_party/blink/public/common/moltskin_brand.h
+new file mode 100644
+index 0000000000..adf5706165
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_brand.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_BRAND_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_BRAND_H_
++
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++struct MoltskinBrand {
++  std::string brand;       // chrome
++  std::string version;     // reduced UA version, e.g. 158.0.0.0
++  std::string full_version;  // full build version, e.g. 158.0.8127.88
++};
++
++inline std::optional<MoltskinBrand> GetMoltskinBrand() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinBrand)) {
++    return std::nullopt;
++  }
++  const std::string brand =
++      command_line->GetSwitchValueASCII(switches::kMoltskinBrand);
++  const std::string version =
++      command_line->GetSwitchValueASCII(switches::kMoltskinBrandVersion);
++  std::string full_version = command_line->GetSwitchValueASCII(
++      switches::kMoltskinBrandFullVersion);
++  if (full_version.empty()) {
++    full_version = version;
++  }
++  if (brand != "chrome" || version.empty() || version.size() > 32 ||
++      full_version.size() > 32) {
++    return std::nullopt;
++  }
++  for (char ch : version) {
++    if ((ch < '0' || ch > '9') && ch != '.') {
++      return std::nullopt;
++    }
++  }
++  for (char ch : full_version) {
++    if ((ch < '0' || ch > '9') && ch != '.') {
++      return std::nullopt;
++    }
++  }
++  return MoltskinBrand{brand, version, full_version};
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_BRAND_H_
+diff --git a/third_party/blink/public/common/moltskin_client_rects.h b/third_party/blink/public/common/moltskin_client_rects.h
+new file mode 100644
+index 0000000000..242ad4e073
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_client_rects.h
+@@ -0,0 +1,147 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_CLIENT_RECTS_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_CLIENT_RECTS_H_
++
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace blink {
++
++inline uint32_t GetMoltskinClientRectsSeed() {
++  static const uint32_t kSeed = []() -> uint32_t {
++    const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd || !cmd->HasSwitch(switches::kMoltskinClientRectsNoise)) {
++      return 0;
++    }
++    uint32_t parsed = 0;
++    if (!base::StringToUint(
++            cmd->GetSwitchValueASCII(switches::kMoltskinClientRectsNoise),
++            &parsed)) {
++      return 0;
++    }
++    return parsed;
++  }();
++  return kSeed;
++}
++
++inline float PerturbMoltskinFractionalFloat(float value,
++                                            uint32_t seed,
++                                            uint32_t salt) {
++  if (!std::isfinite(value) || value <= 0.0f || std::floor(value) == value) {
++    return value;
++  }
++  const uint32_t h =
++      MoltskinHardwareMix(seed ^ std::bit_cast<uint32_t>(value) ^ salt);
++  const bool prefer_up = ((h >> 8) & 1U) != 0;
++
++  // Preserve Blink's exact 1/64 px LayoutUnit grid whenever the input is
++  // already aligned to it so `(value * 64) % 1 === 0` holds like clean Blink.
++  constexpr float kLayoutUnitDenom = 64.0f;
++  const float scaled = value * kLayoutUnitDenom;
++  if (std::isfinite(scaled) && std::floor(scaled) == scaled &&
++      scaled < 8388608.0f) {
++    const int step_mag = 1 + static_cast<int>(h % 4U);  // 1..4 / 64 px
++    auto try_dir = [&](int dir) -> float {
++      for (int m = step_mag; m >= 1; --m) {
++        const float next_scaled = scaled + static_cast<float>(dir * m);
++        if (next_scaled <= 0.0f) {
++          continue;
++        }
++        const float candidate = next_scaled / kLayoutUnitDenom;
++        if (std::isfinite(candidate) && candidate > 0.0f &&
++            std::floor(candidate) != candidate) {
++          return candidate;
++        }
++      }
++      return 0.0f;
++    };
++    const int first_dir = prefer_up ? 1 : -1;
++    float candidate = try_dir(first_dir);
++    if (candidate == 0.0f) {
++      candidate = try_dir(-first_dir);
++    }
++    return candidate > 0.0f ? candidate : value;
++  }
++
++  // Non-LayoutUnit values (e.g. CSS transform / fractional page zoom):
++  // perturb in native float32 ULP space while staying strictly fractional.
++  const int steps = 1 + static_cast<int>(h % 6U);
++
++  auto step_toward = [&](bool up) -> float {
++    const float target =
++        up ? std::numeric_limits<float>::infinity() : 0.0f;
++    float cur = value;
++    for (int i = 0; i < steps; ++i) {
++      cur = std::nextafterf(cur, target);
++    }
++    return cur;
++  };
++
++  float candidate = step_toward(prefer_up);
++  if (!std::isfinite(candidate) || candidate <= 0.0f ||
++      std::floor(candidate) == candidate) {
++    candidate = step_toward(!prefer_up);
++  }
++  if (!std::isfinite(candidate) || candidate <= 0.0f) {
++    return value;
++  }
++  return candidate;
++}
++
++// Perturbs only sub-pixel fractional ClientRects in native float32 space so:
++// 1. Explicit integer CSS boxes (width: 100px; height: 24px) stay exact.
++// 2. Math.fround(rect.width) === rect.width holds identically to clean Blink.
++// 3. Scroll offsets (x, y) never alter an element's width or height.
++inline void ApplyMoltskinClientRectNoise(gfx::RectF* rect) {
++  const uint32_t seed = GetMoltskinClientRectsSeed();
++  if (seed == 0 || !rect || rect->width() <= 0.0f || rect->height() <= 0.0f) {
++    return;
++  }
++  const float orig_w = rect->width();
++  const float orig_h = rect->height();
++  const uint32_t w_bits = std::bit_cast<uint32_t>(orig_w);
++  const uint32_t h_bits = std::bit_cast<uint32_t>(orig_h);
++  rect->set_width(
++      PerturbMoltskinFractionalFloat(orig_w, seed, 0x43525731U ^ h_bits));
++  rect->set_height(
++      PerturbMoltskinFractionalFloat(orig_h, seed, 0x43524832U ^ w_bits));
++}
++
++// Applies a deterministic multiplicative float32 micro-factor per
++// (profile_seed, font_family, font_size) to Canvas2D / OffscreenCanvas2D
++// TextMetrics so Window and Dedicated/Shared/Service Workers match bit-for-bit
++// while preserving linear glyph advance additivity and alignment invariants.
++inline void ApplyMoltskinTextMetricsNoise(float* xpos,
++                                          gfx::RectF* glyph_bounds,
++                                          uint32_t font_signature) {
++  const uint32_t seed = GetMoltskinClientRectsSeed();
++  if (seed == 0 || !xpos || !std::isfinite(*xpos) || *xpos <= 0.0f) {
++    return;
++  }
++  const uint32_t h =
++      MoltskinHardwareMix(seed ^ font_signature ^ 0x544D5831U);
++  const int mag = 1 + static_cast<int>(h % 5U);
++  const float sign = ((h >> 8) & 1U) ? 1.0f : -1.0f;
++  // 2^-16 (~1.5258789e-5f) * mag keeps perturbations subtle (~1e-5..7.6e-5)
++  // while shifting float32 TextMetrics.width across profiles.
++  const float scale = 1.0f + sign * static_cast<float>(mag) * 1.52587890625e-5f;
++  *xpos = (*xpos) * scale;
++  if (glyph_bounds && !glyph_bounds->IsEmpty()) {
++    glyph_bounds->Scale(scale, 1.0f);
++  }
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_CLIENT_RECTS_H_
+diff --git a/third_party/blink/public/common/moltskin_hardware.h b/third_party/blink/public/common/moltskin_hardware.h
+new file mode 100644
+index 0000000000..4009505633
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_hardware.h
+@@ -0,0 +1,125 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_HARDWARE_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_HARDWARE_H_
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++inline uint32_t MoltskinHardwareMix(uint32_t value) {
++  value ^= value >> 16;
++  value *= 0x7feb352dU;
++  value ^= value >> 15;
++  value *= 0x846ca68bU;
++  value ^= value >> 16;
++  return value;
++}
++
++inline uint32_t GetMoltskinHardwareSeed() {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinHardwareSeed)) {
++    return 0;
++  }
++  uint32_t seed = 0;
++  if (!base::StringToUint(
++          command_line->GetSwitchValueASCII(switches::kMoltskinHardwareSeed),
++          &seed)) {
++    return 0;
++  }
++  return seed;
++}
++
++inline std::optional<unsigned int> GetMoltskinHardwareConcurrencyOverride() {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinHardwareConcurrency)) {
++    return std::nullopt;
++  }
++  unsigned int value = 0;
++  if (!base::StringToUint(command_line->GetSwitchValueASCII(
++                              switches::kMoltskinHardwareConcurrency),
++                          &value) ||
++      value < 1U || value > 64U) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++inline std::optional<float> GetMoltskinDeviceMemoryOverride() {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinDeviceMemory)) {
++    return std::nullopt;
++  }
++  double value = 0.0;
++  if (!base::StringToDouble(command_line->GetSwitchValueASCII(
++                                switches::kMoltskinDeviceMemory),
++                            &value)) {
++    return std::nullopt;
++  }
++  for (double allowed : {0.25, 0.5, 1.0, 2.0, 4.0, 8.0}) {
++    if (value == allowed) {
++      return static_cast<float>(value);
++    }
++  }
++  return std::nullopt;
++}
++
++inline std::optional<int64_t> GetMoltskinVirtualStorageQuota(
++    int64_t usage_in_bytes) {
++  const uint32_t seed = GetMoltskinHardwareSeed();
++  if (seed == 0) {
++    return std::nullopt;
++  }
++  // 60% of 256 GiB, 512 GiB or 1 TiB virtual disk tiers, plus a deterministic
++  // 4 KiB-aligned offset so profiles on the same host never share an identical
++  // byte-precise quota.
++  constexpr std::array<int64_t, 3> kBaseQuotas = {
++      164926744166LL,
++      329853488332LL,
++      659706976665LL,
++  };
++  const uint32_t tier = MoltskinHardwareMix(seed ^ 0x5107a9e1U) % 3U;
++  const int64_t offset =
++      static_cast<int64_t>(MoltskinHardwareMix(seed ^ 0x5107a9e2U) & 0xFFFFFU) *
++      4096LL;
++  const int64_t quota = kBaseQuotas[tier] + offset;
++  return std::max(quota, std::max<int64_t>(0, usage_in_bytes) +
++                             (int64_t{64} << 30));
++}
++
++inline bool ShouldStabilizeMoltskinBattery() {
++  return GetMoltskinHardwareSeed() != 0;
++}
++
++inline std::string GetMoltskinHardwareHexId(uint32_t seed, uint32_t domain) {
++  static constexpr std::array<char, 16> kHex = {
++      '0', '1', '2', '3', '4', '5', '6', '7',
++      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
++  std::string out;
++  out.reserve(64);
++  for (uint32_t i = 0; i < 8U; ++i) {
++    uint32_t word = MoltskinHardwareMix(seed ^ (domain * 0x9e3779b1U) ^
++                                        (i * 0x85ebca77U));
++    for (int shift = 28; shift >= 0; shift -= 4) {
++      out.push_back(kHex[(word >> shift) & 0xFU]);
++    }
++  }
++  return out;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_HARDWARE_H_
+diff --git a/third_party/blink/public/common/moltskin_platform.h b/third_party/blink/public/common/moltskin_platform.h
+new file mode 100644
+index 0000000000..5b7392fc86
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_platform.h
+@@ -0,0 +1,97 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PLATFORM_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PLATFORM_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/strings/string_split.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++struct MoltskinPlatform {
++  std::string platform;          // windows, macos, linux, android, ios
++  std::string platform_version;  // e.g. 10.0.0, 14.0.0, 18.2
++  std::string architecture;      // x86_64 or arm64
++  std::string model;             // optional mobile model, e.g. Pixel 9, iPhone
++
++  bool is_mobile() const {
++    return platform == "android" || platform == "ios";
++  }
++};
++
++inline std::optional<MoltskinPlatform> GetMoltskinPlatform() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinPlatform)) {
++    return std::nullopt;
++  }
++  const std::string value =
++      command_line->GetSwitchValueASCII(switches::kMoltskinPlatform);
++  const std::vector<std::string> parts =
++      base::SplitString(value, ":", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (parts.size() != 3 && parts.size() != 4) {
++    return std::nullopt;
++  }
++  MoltskinPlatform result{
++      parts[0], parts[1], parts[2], parts.size() == 4 ? parts[3] : std::string()};
++  if (result.platform != "windows" && result.platform != "macos" &&
++      result.platform != "linux" && result.platform != "android" &&
++      result.platform != "ios") {
++    return std::nullopt;
++  }
++  if (result.architecture != "x86_64" && result.architecture != "arm64") {
++    return std::nullopt;
++  }
++  if (result.model.empty()) {
++    if (result.platform == "android") {
++      result.model = "Pixel 9";
++    } else if (result.platform == "ios") {
++      result.model = "iPhone";
++    }
++  }
++  return result;
++}
++
++inline std::string MoltskinUaPlatform(const MoltskinPlatform& platform) {
++  if (platform.platform == "windows") {
++    return "Windows";
++  }
++  if (platform.platform == "macos") {
++    return "macOS";
++  }
++  if (platform.platform == "android") {
++    return "Android";
++  }
++  if (platform.platform == "ios") {
++    return "iOS";
++  }
++  return "Linux";
++}
++
++inline std::string MoltskinNavigatorPlatform(const MoltskinPlatform& platform) {
++  if (platform.platform == "windows") {
++    return "Win32";
++  }
++  if (platform.platform == "macos") {
++    return "MacIntel";
++  }
++  if (platform.platform == "android") {
++    return "Linux armv81";
++  }
++  if (platform.platform == "ios") {
++    return "iPhone";
++  }
++  // Chrome freezes navigator.platform to "Linux x86_64" on desktop Linux
++  // (including Linux arm64) under Reduced User-Agent / GetReducedNavigatorPlatform.
++  return "Linux x86_64";
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PLATFORM_H_
+diff --git a/third_party/blink/public/common/moltskin_port_scan.h b/third_party/blink/public/common/moltskin_port_scan.h
+new file mode 100644
+index 0000000000..6bd060a011
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_port_scan.h
+@@ -0,0 +1,79 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PORT_SCAN_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PORT_SCAN_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++inline bool IsMoltskinLoopbackHost(std::string_view raw_host) {
++  std::string host = base::ToLowerASCII(raw_host);
++  while (!host.empty() && host.back() == '.') {
++    host.pop_back();
++  }
++  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++    host = host.substr(1, host.size() - 2);
++  }
++  if (host.empty()) {
++    return false;
++  }
++  if (host == "localhost" || host == "0.0.0.0" || host == "::1" ||
++      host == "::" || host == "0:0:0:0:0:0:0:1" || host == "0:0:0:0:0:0:0:0" ||
++      host == "::ffff:0.0.0.0" || host == "::ffff:0:0" ||
++      host == "::ffff:0000:0000" || host == "0:0:0:0:0:ffff:0:0" ||
++      host == "0:0:0:0:0:ffff:0.0.0.0") {
++    return true;
++  }
++  if (host.size() > 10 &&
++      host.compare(host.size() - 10, 10, ".localhost") == 0) {
++    return true;
++  }
++  if (host.rfind("127.", 0) == 0 || host.rfind("::ffff:127.", 0) == 0 ||
++      host.rfind("::ffff:7f", 0) == 0) {
++    return true;
++  }
++  return false;
++}
++
++inline bool ShouldBlockMoltskinPortScan(std::string_view initiator_host,
++                                        std::string_view target_host,
++                                        int target_port) {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch(switches::kMoltskinPortScanProtection)) {
++    return false;
++  }
++  if (!IsMoltskinLoopbackHost(target_host)) {
++    return false;
++  }
++  if (IsMoltskinLoopbackHost(initiator_host)) {
++    return false;
++  }
++  const std::string allow_raw =
++      cmd->GetSwitchValueASCII(switches::kMoltskinPortScanProtection);
++  if (!allow_raw.empty() && allow_raw != "1" && allow_raw != "true" &&
++      allow_raw != "on" && target_port > 0) {
++    for (std::string_view token : base::SplitStringPiece(
++             allow_raw, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      int allowed_port = 0;
++      if (base::StringToInt(token, &allowed_port) &&
++          allowed_port == target_port) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_PORT_SCAN_H_
+diff --git a/third_party/blink/public/common/moltskin_switches.h b/third_party/blink/public/common/moltskin_switches.h
+new file mode 100644
+index 0000000000..1111111111
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_switches.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
++
++namespace blink::switches {
++
++// Restricts pixel readback for 2D canvas contexts in this browser profile.
++inline constexpr char kMoltskinBlockCanvasReadback[] =
++    "moltskin-block-canvas-readback";
++
++// Disables the optional WebGL extension that exposes the unmasked GPU strings.
++inline constexpr char kMoltskinBlockWebGLDebugInfo[] =
++    "moltskin-block-webgl-debug-info";
++
++// Limits the amount of processor and memory information exposed to the web.
++inline constexpr char kMoltskinLimitHardwareReporting[] =
++    "moltskin-limit-hardware-reporting";
++
++// Overrides navigator.hardwareConcurrency in window and worker contexts.
++inline constexpr char kMoltskinHardwareConcurrency[] =
++    "moltskin-hardware-concurrency";
++
++// Overrides navigator.deviceMemory and Device-Memory client hints.
++inline constexpr char kMoltskinDeviceMemory[] = "moltskin-device-memory";
++
++// Per-profile seed for storage quota, audio metadata, battery and media
++// device anti-correlation.
++inline constexpr char kMoltskinHardwareSeed[] = "moltskin-hardware-seed";
++
++// Keeps navigator.webdriver false even when the browser was started by an
++// automation client that enables the automation-controlled runtime feature.
++inline constexpr char kMoltskinHideWebdriver[] =
++    "moltskin-hide-webdriver";
++
++// Overrides the web-visible screen geometry: WIDTHxHEIGHTxDEPTH@DPR.
++inline constexpr char kMoltskinScreenMetrics[] =
++    "moltskin-screen-metrics";
++
++// Overrides the web-visible platform: windows|macos|linux:version:x86_64|arm64.
++inline constexpr char kMoltskinPlatform[] = "moltskin-platform";
++
++// Overrides the unmasked WebGL vendor and renderer strings.
++inline constexpr char kMoltskinWebglVendor[] = "moltskin-webgl-vendor";
++inline constexpr char kMoltskinWebglRenderer[] = "moltskin-webgl-renderer";
++
++// Selects a stable WebGL parameter and extension profile.
++inline constexpr char kMoltskinWebglProfile[] = "moltskin-webgl-profile";
++
++// Overrides the WebGPU adapter info strings.
++inline constexpr char kMoltskinWebgpuVendor[] = "moltskin-webgpu-vendor";
++inline constexpr char kMoltskinWebgpuArchitecture[] =
++    "moltskin-webgpu-architecture";
++inline constexpr char kMoltskinWebgpuDevice[] = "moltskin-webgpu-device";
++
++// Emits a Chrome-compatible brand list and product token.
++inline constexpr char kMoltskinBrand[] = "moltskin-brand";
++inline constexpr char kMoltskinBrandVersion[] = "moltskin-brand-version";
++inline constexpr char kMoltskinBrandFullVersion[] =
++    "moltskin-brand-full-version";
++
++// URL opened by the Moltskin toolbar button for the current session.
++inline constexpr char kMoltskinWorkbenchURL[] = "moltskin-workbench-url";
++
++// Adds deterministic per-profile noise to canvas and WebGL pixel readbacks.
++inline constexpr char kMoltskinCanvasNoise[] = "moltskin-canvas-noise";
++
++// Adds deterministic float32 sub-pixel perturbation to fractional ClientRects
++// and Canvas/OffscreenCanvas TextMetrics advances.
++inline constexpr char kMoltskinClientRectsNoise[] =
++    "moltskin-client-rects-noise";
++
++// Adds deterministic per-profile noise to rendered and decoded audio samples.
++inline constexpr char kMoltskinAudioNoise[] = "moltskin-audio-noise";
++
++// Sets the renderer ICU default locale for Intl and locale-aware formatting.
++inline constexpr char kMoltskinLocale[] = "moltskin-locale";
++
++// Replaces the platform speech-synthesis voice list with a stable set.
++inline constexpr char kMoltskinSpeechVoices[] = "moltskin-speech-voices";
++
++// Narrows same-OS host speechSynthesis voices to a factory baseline subset.
++inline constexpr char kMoltskinSpeechFactoryOnly[] =
++    "moltskin-speech-factory-only";
++
++// Restricts locally matched CSS families to a cross-platform allowlist.
++inline constexpr char kMoltskinFontFilter[] = "moltskin-font-filter";
++
++// Synthesizes/replaces WebRTC public ICE candidate IP with the proxy exit IP.
++inline constexpr char kMoltskinWebrtcPublicIp[] = "moltskin-webrtc-public-ip";
++
++// Blocks remote (non-loopback) pages from probing local loopback ports via
++// HTTP subresources or WebSocket. Optional value: comma-separated allowlist ports.
++inline constexpr char kMoltskinPortScanProtection[] =
++    "moltskin-port-scan-protection";
++
++}  // namespace blink::switches
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_SWITCHES_H_
+diff --git a/third_party/blink/public/common/moltskin_webgl_info.h b/third_party/blink/public/common/moltskin_webgl_info.h
+new file mode 100644
+index 0000000000..8326ad967e
+--- /dev/null
++++ b/third_party/blink/public/common/moltskin_webgl_info.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_WEBGL_INFO_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_WEBGL_INFO_H_
++
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
++namespace blink {
++
++inline std::optional<std::string> GetMoltskinWebglVendor() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinWebglVendor)) {
++    return std::nullopt;
++  }
++  std::string value =
++      command_line->GetSwitchValueASCII(switches::kMoltskinWebglVendor);
++  if (value.empty() || value.size() > 256) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++inline std::optional<std::string> GetMoltskinWebglRenderer() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinWebglRenderer)) {
++    return std::nullopt;
++  }
++  std::string value =
++      command_line->GetSwitchValueASCII(switches::kMoltskinWebglRenderer);
++  if (value.empty() || value.size() > 512) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_MOLTSKIN_WEBGL_INFO_H_
