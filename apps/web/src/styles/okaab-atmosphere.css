@@ -1,0 +1,453 @@
+/* Okaab Code Atmospheric Glass Theme (inspired by Decepticon Smoke/Lake visual system).
+   Applies translucent dark-glass surfaces over a misty atmospheric scene while keeping every
+   existing T3 Code panel, contrast token, and custom theme fully reversible. */
+
+html[data-okaab-atmosphere="on"] {
+  --okaab-scene-art: url("../assets/atmosphere/midnight-lake.webp");
+  --okaab-scene-filter: brightness(0.84) saturate(0.88);
+  --okaab-shell-bg: rgb(22 25 29 / 76%);
+  --okaab-shell-surface: rgb(30 33 38 / 72%);
+  --okaab-shell-surface-strong: rgb(36 40 46 / 84%);
+  --okaab-shell-edge: rgb(255 255 255 / 13%);
+  --okaab-shell-glint: rgb(255 255 255 / 24%);
+  --okaab-pill-bg: linear-gradient(175deg, rgb(42 46 54 / 78%), rgb(24 27 32 / 70%));
+  --okaab-pill-edge: rgb(255 255 255 / 17%);
+  --okaab-pill-glint: rgb(255 255 255 / 28%);
+  --okaab-pill-shadow: 0 12px 32px -12px rgb(0 0 0 / 62%), 0 2px 8px rgb(0 0 0 / 38%);
+  --okaab-lens-bg: linear-gradient(175deg, rgb(255 255 255 / 20%), rgb(255 255 255 / 9%));
+  --okaab-lens-edge: rgb(255 255 255 / 26%);
+  --okaab-gold-glow: rgb(245 178 36 / 32%);
+}
+
+html[data-okaab-atmosphere="on"][data-okaab-scene="dusk"] {
+  --okaab-scene-art: url("../assets/atmosphere/daybreak-lake.webp");
+  --okaab-scene-filter: brightness(0.56) sepia(0.35) saturate(1.25);
+}
+
+html[data-okaab-atmosphere="on"][data-okaab-scene="day"] {
+  --okaab-scene-art: url("../assets/atmosphere/daybreak-lake.webp");
+  --okaab-scene-filter: brightness(0.72) saturate(0.95);
+}
+
+html[data-okaab-atmosphere="on"][data-okaab-scene="autumn"] {
+  --okaab-scene-art: url("../assets/atmosphere/habitat-autumn.webp");
+  --okaab-scene-filter: brightness(0.46) saturate(0.9);
+}
+
+/* Full-bleed atmospheric backdrop mounted behind the shell */
+.okaab-atmosphere-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: #0d1115;
+  background-image:
+    radial-gradient(ellipse 80% 55% at 50% 10%, rgb(38 58 68 / 30%), transparent 72%),
+    linear-gradient(180deg, rgb(9 12 16 / 45%) 0%, rgb(13 17 21 / 62%) 100%), var(--okaab-scene-art);
+  background-position: center 48%;
+  background-size: cover;
+  filter: var(--okaab-scene-filter);
+  transition: filter 420ms ease;
+}
+
+/* Make the main T3 Code surfaces softly translucent when atmosphere is enabled */
+html[data-okaab-atmosphere="on"] [data-slot="sidebar-wrapper"] {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+}
+
+/* Hide Code-mode layers without unmounting them when Browser or Red/Blue mode is active */
+html[data-okaab-mode="browser"] [data-slot="sidebar-wrapper"] > :not([data-okaab-host]),
+html[data-okaab-mode="security"] [data-slot="sidebar-wrapper"] > :not([data-okaab-host]) {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+html[data-okaab-atmosphere="on"].dark [data-slot="sidebar-inner"],
+html[data-okaab-atmosphere="on"].dark [data-app-sidebar] {
+  background: rgb(17 20 24 / 74%);
+  backdrop-filter: blur(20px) saturate(1.15);
+  -webkit-backdrop-filter: blur(20px) saturate(1.15);
+  border-color: var(--okaab-shell-edge);
+}
+
+html[data-okaab-atmosphere="on"].dark [data-slot="sidebar-inset"],
+html[data-okaab-atmosphere="on"].dark [data-chat-column] {
+  background: var(--okaab-shell-bg);
+  backdrop-filter: blur(18px) saturate(1.14);
+  -webkit-backdrop-filter: blur(18px) saturate(1.14);
+}
+
+html[data-okaab-atmosphere="on"].dark [data-chat-header] {
+  background: linear-gradient(180deg, rgb(22 25 29 / 84%), rgb(22 25 29 / 30%));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Give Code mode's top area comfortable clearance below the stacked dual pills when expanded */
+html[data-okaab-mode="code"]:not([data-okaab-dock-collapsed="true"]) [data-slot="sidebar-inset"] {
+  padding-top: 76px;
+}
+
+/* Dual stacked glass pill dock at top center */
+.okaab-dual-pill-dock {
+  position: fixed;
+  top: calc(var(--workspace-controls-top, 0px) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 55;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  max-width: calc(100vw - 24px);
+}
+
+.okaab-glass-pill {
+  pointer-events: auto;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--okaab-pill-edge, rgb(255 255 255 / 16%));
+  background: var(
+    --okaab-pill-bg,
+    linear-gradient(175deg, rgb(42 46 54 / 82%), rgb(24 27 32 / 76%))
+  );
+  box-shadow:
+    inset 0 1px var(--okaab-pill-glint, rgb(255 255 255 / 26%)),
+    var(--okaab-pill-shadow, 0 12px 32px -12px rgb(0 0 0 / 55%));
+  backdrop-filter: blur(18px) saturate(1.22);
+  -webkit-backdrop-filter: blur(18px) saturate(1.22);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-app-region: no-drag;
+}
+
+.okaab-glass-pill::-webkit-scrollbar {
+  display: none;
+}
+
+.okaab-glass-pill-sub {
+  padding: 2px 3px;
+  background: linear-gradient(175deg, rgb(32 36 43 / 78%), rgb(18 21 26 / 72%));
+}
+
+.okaab-pill-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: rgb(232 237 244 / 76%);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease-out,
+    color 140ms ease-out,
+    border-color 140ms ease-out,
+    box-shadow 140ms ease-out;
+}
+
+.okaab-glass-pill-sub .okaab-pill-btn {
+  padding: 4px 11px;
+  font-size: 12px;
+}
+
+.okaab-pill-btn:hover {
+  color: #ffffff;
+  background: rgb(255 255 255 / 9%);
+}
+
+.okaab-pill-btn[data-active="true"] {
+  color: #ffffff;
+  font-weight: 600;
+  background: var(
+    --okaab-lens-bg,
+    linear-gradient(175deg, rgb(255 255 255 / 22%), rgb(255 255 255 / 10%))
+  );
+  border-color: var(--okaab-lens-edge, rgb(255 255 255 / 26%));
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 32%),
+    0 2px 8px rgb(0 0 0 / 28%);
+}
+
+.okaab-pill-btn[data-active="true"][data-accent="gold"] {
+  background: linear-gradient(175deg, rgb(245 178 36 / 30%), rgb(217 132 16 / 16%));
+  border-color: rgb(251 191 36 / 45%);
+}
+
+.okaab-pill-btn[data-active="true"][data-accent="red"] {
+  background: linear-gradient(175deg, rgb(239 68 68 / 30%), rgb(185 28 28 / 18%));
+  border-color: rgb(248 113 113 / 45%);
+}
+
+.okaab-pill-btn[data-active="true"][data-accent="blue"] {
+  background: linear-gradient(175deg, rgb(59 130 246 / 32%), rgb(29 78 216 / 18%));
+  border-color: rgb(96 165 250 / 48%);
+}
+
+.okaab-pill-btn[data-active="true"][data-accent="emerald"] {
+  background: linear-gradient(175deg, rgb(16 185 129 / 28%), rgb(5 150 105 / 16%));
+  border-color: rgb(52 211 153 / 45%);
+}
+
+.okaab-pill-btn[data-active="true"][data-accent="violet"] {
+  background: linear-gradient(175deg, rgb(168 85 247 / 28%), rgb(126 34 206 / 16%));
+  border-color: rgb(192 132 252 / 45%);
+}
+
+/* Floating glass card surface for Decepticon / Browser workspaces */
+.okaab-glass-panel {
+  border-radius: 18px;
+  border: 1px solid var(--okaab-shell-edge, rgb(255 255 255 / 13%));
+  background: rgb(25 29 34 / 76%);
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 14%),
+    0 20px 48px -24px rgb(0 0 0 / 72%);
+  backdrop-filter: blur(22px) saturate(1.16);
+  -webkit-backdrop-filter: blur(22px) saturate(1.16);
+}
+
+.okaab-glass-card {
+  border-radius: 14px;
+  border: 1px solid rgb(255 255 255 / 11%);
+  background: rgb(32 36 42 / 72%);
+  box-shadow: inset 0 1px rgb(255 255 255 / 10%);
+}
+
+.okaab-workspace-frame {
+  padding-top: 92px;
+}
+
+.okaab-hud-column {
+  width: 300px;
+}
+
+.okaab-terminal-surface {
+  background: rgb(8 10 13 / 90%);
+  border: 1px solid rgb(255 255 255 / 10%);
+  color: rgb(228 232 238);
+}
+
+.okaab-terminal-prompt {
+  color: rgb(52 211 153);
+}
+
+.okaab-terminal-dollar {
+  color: rgb(251 191 36);
+}
+
+.okaab-modal-backdrop {
+  background: rgb(0 0 0 / 68%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.okaab-modal-sheet {
+  max-height: 82vh;
+}
+
+.okaab-modal-terminal {
+  height: 80vh;
+}
+
+.okaab-input-surface {
+  border: 1px solid rgb(255 255 255 / 14%);
+  background: rgb(0 0 0 / 42%);
+  color: rgb(244 246 250);
+}
+
+.okaab-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 16%);
+  background: rgb(255 255 255 / 8%);
+  padding: 2px 8px;
+  font-size: 11px;
+  color: rgb(228 233 240);
+}
+
+.okaab-badge[data-tone="ok"] {
+  border-color: rgb(52 211 153 / 36%);
+  background: rgb(16 185 129 / 16%);
+  color: rgb(167 243 208);
+}
+
+.okaab-badge[data-tone="warn"] {
+  border-color: rgb(251 191 36 / 38%);
+  background: rgb(245 158 11 / 16%);
+  color: rgb(253 230 138);
+}
+
+.okaab-badge[data-tone="danger"] {
+  border-color: rgb(248 113 113 / 42%);
+  background: rgb(239 68 68 / 18%);
+  color: rgb(254 202 202);
+}
+
+.okaab-badge[data-tone="info"] {
+  border-color: rgb(96 165 250 / 38%);
+  background: rgb(59 130 246 / 16%);
+  color: rgb(191 219 254);
+}
+
+.okaab-badge[data-tone="violet"] {
+  border-color: rgb(192 132 252 / 38%);
+  background: rgb(168 85 247 / 16%);
+  color: rgb(233 213 255);
+}
+
+.okaab-opplan-node {
+  border-radius: 7px;
+  border: 1px solid rgb(255 255 255 / 16%);
+  background: rgb(255 255 255 / 8%);
+  color: rgb(226 232 240);
+  padding: 5px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.okaab-opplan-node[data-status="done"] {
+  border-color: rgb(52 211 153 / 50%);
+  background: rgb(16 185 129 / 22%);
+  color: rgb(209 250 229);
+}
+
+.okaab-opplan-node[data-status="in_progress"] {
+  border-color: rgb(251 191 36 / 58%);
+  background: rgb(245 158 11 / 24%);
+  color: rgb(254 243 199);
+}
+
+.okaab-opplan-node[data-status="blocked"] {
+  border-color: rgb(248 113 113 / 55%);
+  background: rgb(239 68 68 / 22%);
+  color: rgb(254 226 226);
+}
+
+.okaab-selected-row {
+  border-color: rgb(251 191 36 / 45%);
+  background: rgb(245 158 11 / 15%);
+}
+
+.okaab-selected-plan-row {
+  border-color: rgb(52 211 153 / 45%);
+  background: rgb(16 185 129 / 15%);
+}
+
+.okaab-rail-btn {
+  display: flex;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  color: rgb(212 216 224);
+  cursor: pointer;
+}
+
+.okaab-rail-btn:hover {
+  background: rgb(255 255 255 / 11%);
+  color: #ffffff;
+}
+
+.okaab-rail-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  border-radius: 999px;
+  background: rgb(239 68 68);
+  padding: 0 4px;
+  font-size: 9px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.okaab-status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: rgb(52 211 153);
+}
+
+.okaab-divider-v {
+  margin-inline: 4px;
+  height: 16px;
+  width: 1px;
+  background: rgb(255 255 255 / 16%);
+}
+
+.okaab-divider-h {
+  height: 1px;
+  width: 8px;
+  background: rgb(255 255 255 / 26%);
+}
+
+.okaab-pill-icon-btn {
+  padding-inline: 8px;
+}
+
+.okaab-accent-gold {
+  color: rgb(252 211 77);
+}
+
+.okaab-accent-sky {
+  color: rgb(125 211 252);
+}
+
+.okaab-accent-emerald {
+  color: rgb(110 231 183);
+}
+
+.okaab-surface-subtle {
+  border: 1px solid rgb(255 255 255 / 10%);
+  background: rgb(255 255 255 / 4%);
+}
+
+.okaab-surface-subtle:hover {
+  background: rgb(255 255 255 / 10%);
+}
+
+/* Light-mode fallbacks so light themes stay crystal-clear too */
+html[data-okaab-atmosphere="on"]:not(.dark) .okaab-glass-pill {
+  background: linear-gradient(175deg, rgb(255 255 255 / 86%), rgb(241 245 249 / 78%));
+  border-color: rgb(15 23 42 / 14%);
+  box-shadow: 0 10px 28px -12px rgb(15 23 42 / 22%);
+}
+
+html[data-okaab-atmosphere="on"]:not(.dark) .okaab-pill-btn {
+  color: rgb(30 41 59 / 78%);
+}
+
+html[data-okaab-atmosphere="on"]:not(.dark) .okaab-pill-btn:hover,
+html[data-okaab-atmosphere="on"]:not(.dark) .okaab-pill-btn[data-active="true"] {
+  color: rgb(15 23 42);
+}
+
+html[data-okaab-atmosphere="on"]:not(.dark) .okaab-pill-btn[data-active="true"] {
+  background: rgb(15 23 42 / 10%);
+  border-color: rgb(15 23 42 / 18%);
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .okaab-atmosphere-backdrop,
+  .okaab-pill-btn {
+    transition: none;
+  }
+}

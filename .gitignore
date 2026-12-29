@@ -51,3 +51,11 @@ node_modules/
 .pnpm-store/
 
 /packages/ssh/.ssh-launcher-test-*/
+
+# Okaab Code vendored runtime caches and packaged AppImages
+vendor/moltskin/data/
+vendor/**/.venv/
+vendor/**/__pycache__/
+dist/*.AppImage
+*.AppImage
+
