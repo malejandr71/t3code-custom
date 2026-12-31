@@ -44,6 +44,17 @@ export function getOnboardingProviderState(provider: ServerProvider | undefined)
   return "attention";
 }
 
+/**
+ * The fork's Copilot wrappers (`~/.t3/copilot-web/bin/*-copilot-web`) sign in to Microsoft with
+ * `--signin`; their pass-through `login`/`auth login` would open the vendor's own sign-in instead.
+ */
+export function isCopilotWebWrapperBinary(binaryPath: string): boolean {
+  const name = binaryPath.split(/[\\/]/).pop() ?? "";
+  return (
+    /-copilot-web(\.(cmd|ps1|sh))?$/i.test(name) || /[\\/]copilot-web[\\/]bin[\\/]/.test(binaryPath)
+  );
+}
+
 /** The terminal sign-in command for Claude Code and Codex; other agents have none. */
 export function resolveOnboardingProviderLoginCommand(
   provider: ServerProvider,
@@ -55,13 +66,15 @@ export function resolveOnboardingProviderLoginCommand(
   if (provider.driver === "claudeAgent") {
     const config = decodeClaudeSettings(instance?.config ?? {});
     const binaryPath = Option.isSome(config) ? config.value.binaryPath : "claude";
-    return `${quoteProviderBinary(binaryPath, "claude", platform)} auth login`;
+    const command = quoteProviderBinary(binaryPath, "claude", platform);
+    return isCopilotWebWrapperBinary(binaryPath) ? `${command} --signin` : `${command} auth login`;
   }
 
   if (provider.driver === "codex") {
     const config = decodeCodexSettings(instance?.config ?? {});
     const binaryPath = Option.isSome(config) ? config.value.binaryPath : "codex";
-    return `${quoteProviderBinary(binaryPath, "codex", platform)} login`;
+    const command = quoteProviderBinary(binaryPath, "codex", platform);
+    return isCopilotWebWrapperBinary(binaryPath) ? `${command} --signin` : `${command} login`;
   }
 
   return null;

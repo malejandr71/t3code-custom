@@ -85,4 +85,33 @@ describe("resolveOnboardingProviderLoginCommand", () => {
       ),
     ).toBe("& 'C:\\Program Files\\Codex & Tools\\codex.exe' login");
   });
+
+  it("signs the fork's Copilot wrappers in to Microsoft instead of the vendor", () => {
+    const copilot = (instanceId: string, driver: string, binaryPath: string) =>
+      resolveOnboardingProviderLoginCommand(
+        {
+          ...readyCodex,
+          instanceId: ProviderInstanceId.make(instanceId),
+          driver: ProviderDriverKind.make(driver),
+        },
+        {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [ProviderInstanceId.make(instanceId)]: {
+              driver: ProviderDriverKind.make(driver),
+              config: { binaryPath },
+            },
+          },
+        },
+        "linux",
+      );
+
+    expect(copilot("copilot_web_codex", "codex", "~/.t3/copilot-web/bin/codex-copilot-web")).toBe(
+      "~/'.t3/copilot-web/bin/codex-copilot-web' --signin",
+    );
+    expect(
+      copilot("copilot_web_claude", "claudeAgent", "~/.t3/copilot-web/bin/claude-copilot-web"),
+    ).toBe("~/'.t3/copilot-web/bin/claude-copilot-web' --signin");
+    expect(copilot("claudeAgent", "claudeAgent", "claude")).toBe("claude auth login");
+  });
 });

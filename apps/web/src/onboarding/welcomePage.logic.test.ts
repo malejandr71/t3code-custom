@@ -76,4 +76,42 @@ describe("groupWelcomeAgents", () => {
     expect(names(groups.found)).toEqual(["Codex_Work", "Pi"]);
     expect(groups.readyCount).toBe(3);
   });
+
+  it("lists the fork's Copilot, Google, and own agents first, after the vendor agents", () => {
+    const named = (name: string, driver: string, instanceId: string, overrides = {}) =>
+      provider(instanceId, {
+        displayName: name,
+        driver: ProviderDriverKind.make(driver),
+        instanceId: ProviderInstanceId.make(instanceId),
+        ...overrides,
+      });
+    const signIn = { status: "error" as const, auth: { status: "unauthenticated" as const } };
+    const groups = groupWelcomeAgents(
+      [
+        named("Gemini", "googleGemini", "googleGemini"),
+        named("Copilot Word GPT", "codex", "copilot_web_word_codex", signIn),
+        // A Copilot account runs on the Codex driver but must not replace Codex itself.
+        named("Copilot GPT", "codex", "copilot_web_codex", signIn),
+        named("Copilot Claude", "claudeAgent", "copilot_web_claude", signIn),
+        named("Codex", "codex", "codex"),
+        named("Antigravity Google", "antigravity", "antigravity_google"),
+        named("ChatGPT Web", "chatgptWeb", "chatgptWeb"),
+        provider("Pi"),
+      ],
+      undefined,
+      nameOf,
+      allowAll,
+    );
+
+    expect(names(groups.firstClass)).toEqual([
+      "Codex",
+      "Copilot Claude",
+      "Copilot GPT",
+      "Copilot Word GPT",
+      "Antigravity Google",
+      "ChatGPT Web",
+      "Gemini",
+    ]);
+    expect(names(groups.found)).toEqual(["Pi"]);
+  });
 });

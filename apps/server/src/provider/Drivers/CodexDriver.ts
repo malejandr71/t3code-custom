@@ -79,6 +79,12 @@ import {
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
 import { makeCodexCliAuth } from "../CodexCliAuth.ts";
+import {
+  copilotWebProfileDir,
+  isCopilotWebWrapperBinary,
+  makeCopilotWebAuth,
+  withCopilotWebAuth,
+} from "../copilotWeb/CopilotWebAuth.ts";
 import { codexUsageReader } from "./codexUsage.ts";
 import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
@@ -323,6 +329,9 @@ export const CodexDriver: ProviderDriver<
         ),
     });
 
+    // Copilot providers wrap Codex; their account is the Microsoft 365 session.
+    const usesCopilotWeb = isCopilotWebWrapperBinary(effectiveConfig.binaryPath);
+    const copilotProfileDir = copilotWebProfileDir(processEnv, yield* HostProcess.HomeDirectory);
     // Kick the TTL-gated manifest refresh in the background and classify with the in-memory
     // manifest, so a slow or hung fetch never delays the provider check.
     const checkProvider = modelCatalog.refreshInBackground.pipe(
@@ -363,7 +372,10 @@ export const CodexDriver: ProviderDriver<
         ),
       checkProvider: Effect.gen(function* () {
         const checked = login;
-        const provider = yield* checkProvider;
+        const checkedProvider = yield* checkProvider;
+        const provider = usesCopilotWeb
+          ? withCopilotWebAuth(checkedProvider, copilotProfileDir)
+          : checkedProvider;
         const { email, workspaceId } = provider.auth;
         // An auth.json rewrite can renew the same login. Only trust a probe from this generation.
         if (checked === login && email && workspaceId) {
@@ -398,20 +410,29 @@ export const CodexDriver: ProviderDriver<
     // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
     // conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-    const auth = yield* makeCodexCliAuth({
-      instanceId,
-      credentialKey: `codex:${accountKey}`,
-      launch: {
-        binaryPath: effectiveConfig.binaryPath,
-        homePath: effectiveConfig.homePath,
-        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-        environment: processEnv,
-      },
-      onChanged: codexHelper.invalidateAll.pipe(
-        Effect.andThen(snapshot.refresh),
-        Effect.ignoreCause({ log: true }),
-      ),
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const onAuthChanged = codexHelper.invalidateAll.pipe(
+      Effect.andThen(snapshot.refresh),
+      Effect.ignoreCause({ log: true }),
+    );
+    // `codex login` would sign in to OpenAI, not to Microsoft Copilot.
+    const auth = usesCopilotWeb
+      ? yield* makeCopilotWebAuth({
+          instanceId,
+          binaryPath: effectiveConfig.binaryPath,
+          environment: processEnv,
+          onChanged: onAuthChanged,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner))
+      : yield* makeCodexCliAuth({
+          instanceId,
+          credentialKey: `codex:${accountKey}`,
+          launch: {
+            binaryPath: effectiveConfig.binaryPath,
+            homePath: effectiveConfig.homePath,
+            launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+            environment: processEnv,
+          },
+          onChanged: onAuthChanged,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const textGeneration = yield* makeCodexTextGeneration(
       effectiveConfig,
       processEnv,

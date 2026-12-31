@@ -72,6 +72,12 @@ import {
   resolveClaudeHomePath,
 } from "./ClaudeHome.ts";
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
+import {
+  copilotWebProfileDir,
+  isCopilotWebWrapperBinary,
+  makeCopilotWebAuth,
+  withCopilotWebAuth,
+} from "../copilotWeb/CopilotWebAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
@@ -300,6 +306,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.map((result) => result.capabilities),
     );
 
+    // Copilot providers wrap Claude Code; their account is the Microsoft 365 session.
+    const usesCopilotWeb = isCopilotWebWrapperBinary(effectiveConfig.binaryPath);
+    const copilotProfileDir = copilotWebProfileDir(processEnv, yield* HostProcess.HomeDirectory);
     const checkProvider = catalogService.refreshInBackground.pipe(
       Effect.andThen(
         modelCatalog.pipe(
@@ -331,6 +340,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               : Effect.void,
           ),
           Effect.map(stampIdentity),
+          Effect.map((provider) =>
+            usesCopilotWeb ? withCopilotWebAuth(provider, copilotProfileDir) : provider,
+          ),
         ),
       ),
       // Disabled, failed version checks and interruption never reach the probe.
@@ -453,16 +465,25 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
     readCurrentSnapshot = snapshot.getSnapshot;
 
-    const auth = yield* makeClaudeAuth({
-      instanceId,
-      credentialKey: continuationGroupKey,
-      binaryPath: effectiveConfig.binaryPath,
-      environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
-      onChanged: Cache.invalidateAll(capabilitiesProbeCache).pipe(
-        Effect.andThen(snapshot.refresh),
-        Effect.ignore,
-      ),
-    });
+    const onAuthChanged = Cache.invalidateAll(capabilitiesProbeCache).pipe(
+      Effect.andThen(snapshot.refresh),
+      Effect.ignore,
+    );
+    // `claude auth login` would sign in to Anthropic, not to Microsoft Copilot.
+    const auth = usesCopilotWeb
+      ? yield* makeCopilotWebAuth({
+          instanceId,
+          binaryPath: effectiveConfig.binaryPath,
+          environment: processEnv,
+          onChanged: onAuthChanged,
+        })
+      : yield* makeClaudeAuth({
+          instanceId,
+          credentialKey: continuationGroupKey,
+          binaryPath: effectiveConfig.binaryPath,
+          environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
+          onChanged: onAuthChanged,
+        });
 
     // Same rules as Codex: serialised on the config directory that holds the
     // login, one request id kept until Claude answers (a cooldown or rate

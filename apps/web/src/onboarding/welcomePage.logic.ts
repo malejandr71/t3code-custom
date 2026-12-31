@@ -50,13 +50,53 @@ export type FirstClassAgentDriver = (typeof FIRST_CLASS_AGENT_DRIVERS)[number];
 export const isFirstClassAgentDriver = (driver: string): driver is FirstClassAgentDriver =>
   (FIRST_CLASS_AGENT_DRIVERS as ReadonlyArray<string>).includes(driver);
 
-const firstClassAgents = (allowed: ReadonlyArray<ServerProvider>) =>
-  FIRST_CLASS_AGENT_DRIVERS.flatMap((driver) => {
-    const pick =
+/**
+ * Fork providers that also head the Welcome page, after the three above, so a fresh install offers
+ * their sign-in up front. Instances are the Copilot/Google accounts the server seeds on every
+ * machine; drivers are the fork's own agents (each listed once, its default instance first).
+ */
+const FORK_FIRST_CLASS_INSTANCE_IDS = [
+  "copilot_web_claude",
+  "copilot_web_codex",
+  "copilot_web_word_claude",
+  "copilot_web_word_codex",
+  "antigravity_google",
+] as const;
+const FORK_FIRST_CLASS_DRIVERS = [
+  "chatgptWeb",
+  "googleGemini",
+  "googleFlow",
+  "nvidiaBuild",
+  "zcode",
+] as const;
+
+export const isForkFirstClassInstance = (instanceId: string) =>
+  (FORK_FIRST_CLASS_INSTANCE_IDS as ReadonlyArray<string>).includes(instanceId);
+
+const firstClassAgents = (allowed: ReadonlyArray<ServerProvider>) => {
+  const picks: ServerProvider[] = [];
+  const add = (provider: ServerProvider | undefined) => {
+    if (provider !== undefined && !picks.includes(provider)) picks.push(provider);
+  };
+  for (const driver of FIRST_CLASS_AGENT_DRIVERS) {
+    // The vendor's own instance; a fork-seeded account of the same driver is listed on its own.
+    const own = allowed.filter((provider) => !isForkFirstClassInstance(provider.instanceId));
+    add(
+      own.find((provider) => provider.instanceId === driver && provider.driver === driver) ??
+        own.find((provider) => provider.driver === driver),
+    );
+  }
+  for (const instanceId of FORK_FIRST_CLASS_INSTANCE_IDS) {
+    add(allowed.find((provider) => provider.instanceId === instanceId));
+  }
+  for (const driver of FORK_FIRST_CLASS_DRIVERS) {
+    add(
       allowed.find((provider) => provider.instanceId === driver && provider.driver === driver) ??
-      allowed.find((provider) => provider.driver === driver);
-    return pick === undefined ? [] : [pick];
-  });
+        allowed.find((provider) => provider.driver === driver),
+    );
+  }
+  return picks;
+};
 
 /**
  * Whether the Welcome page guides this instance's setup. It guides only the first-class rows, so
