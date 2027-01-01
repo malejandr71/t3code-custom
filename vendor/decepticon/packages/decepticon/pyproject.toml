@@ -1,0 +1,222 @@
+[project]
+name = "decepticon"
+# Dev version (<root VERSION>.dev0) — replaced with the git tag at Docker
+# build time via ARG VERSION in containers/langgraph.Dockerfile. After each
+# final release, one sync PR bumps VERSION and these fields (RELEASE.md).
+version = "2.2.2.dev0"
+description = "AI-powered autonomous red team testing framework"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.13"
+
+authors = [
+    { name = "Decepticon Team" }
+]
+
+keywords = [
+    "ai", "security", "red-team", "penetration-testing",
+    "llm", "langchain", "langgraph", "autonomous-agents"
+]
+
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    # Contract layer (split out in Phase 1 of the core/framework/sdk
+    # redesign — see docs/superpowers/specs/2026-05-23-core-framework-sdk-split-design.md).
+    # Workspace-resolved to the in-tree packages/decepticon-core/ during
+    # dev; pinned to the same version as decepticon at release time.
+    "decepticon-core",
+    # Core
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "pyyaml>=6.0.0",
+    "python-dotenv>=1.0.0",
+    # LLM
+    "langchain-core>=0.3.0",
+    "langchain-openai>=0.3.0",
+    "langchain-anthropic>=0.3.0",
+    "langgraph>=1.2.17,<2",
+    "langgraph-cli[inmem]>=0.4.37",
+    # Keep fresh installs above the Store authorization security floor.
+    "langgraph-api>=0.15.0,<1",
+    # Certificate parser floor: includes constructed/indefinite decoder fixes.
+    "pyasn1>=0.6.5",
+    "langgraph-sdk>=0.1.0",
+    # HTTP
+    "httpx>=0.27.0",
+    "deepagents>=0.7.32,<0.8",
+    # Open-web engine (decepticon_sandbox/web) — runs inside the sandbox, which
+    # mounts decepticon as /deps/decepticon, so its pure-Python parse deps ride
+    # the main install set (same rationale as the FastAPI/uvicorn note below).
+    # The network tier (curl_cffi) stays out of production dependencies; the
+    # root dev group provides it for real loopback transport tests in CI.
+    # beautifulsoup4 backs the validator's success_selector proof.
+    "beautifulsoup4>=4.12.0",
+    "publicsuffixlist>=1.1.2.20261204,<2",
+    # Sandbox HTTP daemon — the FastAPI app that ships inside the
+    # sandbox container and that `HTTPSandbox` (decepticon/backends/
+    # http_sandbox.py) talks to. Carried in the main install set
+    # because the sandbox container mounts decepticon as
+    # /deps/decepticon and runs `python -m decepticon_sandbox.server`
+    # as its entrypoint; the agent process imports nothing from these
+    # at runtime.
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    # CLI
+    "typer[all]>=0.9.0",
+    "xxhash>=3.0.0",
+    # Security
+    "defusedxml>=0.7.0",
+    # Transitive-dependency security floors (pip-audit gate). Not imported
+    # directly — pinned up to clear advisories the resolver would otherwise
+    # leave on older versions:
+    #   click        — PYSEC-2026-2132 (fixed 8.3.3)
+    #   cryptography — GHSA-537c-gmf6-5ccf / PYSEC-2026-3552 (fixed 50.0.0)
+    #   starlette    — CVE-2026-48818 / -48817 / -54283 / -54282 (fixed ≤1.3.1)
+    #   langchain    — GHSA-gr75-jv2w-4656 (fixed 1.3.9)
+    "click>=8.3.3",
+    "certifi>=2026.10.19",
+    "cryptography>=50.0.0",
+    "starlette>=1.3.1",
+    "langchain>=1.4.7,<2",
+    # CVE-2026-126360: bound untrusted traceparent parsing before regex matching.
+    # Also required transitively by Agent Server, even without telemetry extra.
+    "opentelemetry-api>=1.45.2",
+]
+
+[project.optional-dependencies]
+# Heavy / feature-specific deps kept out of the base install so
+# `pip install decepticon` stays lean for library consumers. The neo4j
+# driver is imported lazily inside ``KGStore.__init__``
+# (decepticon/middleware/kg_internal/store.py), so the base install
+# imports and runs everything except the KG graph tools.
+neo4j = ["neo4j>=6,<7"]
+telemetry = [
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp>=1.27",
+]
+# MCP server — exposes Decepticon engagement control over the Model
+# Context Protocol so external agents (OpenClaw, Hermes, or any MCP
+# client) can drive engagements. Provides the ``decepticon-mcp`` script.
+# pyjwt[crypto] backs the JWT (OAuth 2.1 resource-server) auth mode on the
+# streamable-http transport; shared-secret + stdio modes never import it.
+mcp = ["mcp>=1.30.0,<2", "pyjwt[crypto]>=2.10"]
+# Blue observation (the AutoBot package — the defensive sibling). Installing
+# this extra serves the autobot graph on the Decepticon server via the
+# ``decepticon.agents`` entry-point (migration stage 2c, design doc §0.3/§0.5).
+blue = ["bs-autobot>=0.1.1"]
+# OpenShell kernel-boundary transport: the local admission resolver converts
+# the compiled RoE policy into the SDK's SandboxSpec proto and manages the
+# sandbox lifecycle. Without it the openshell provider stays unavailable.
+# Pin the SDK to the gateway's qualified release. The compose stack uses 0.1.11.
+openshell = ["openshell==0.1.11"]
+all = ["decepticon[neo4j,telemetry,mcp,blue,openshell]"]
+
+[project.scripts]
+decepticon-cli = "decepticon.cli.__main__:main"
+decepticon-kg-health = "decepticon.tools.research.health:main"
+decepticon-mcp = "decepticon.mcp_server.__main__:main"
+
+# Plugin entry-point groups consumed by ``decepticon.plugin_loader``.
+# External packages (downstream or community plugins) declare their
+# contributions under these groups. See ``decepticon/plugin_loader.py``
+# for the loader contract (shapes, factory kwargs, error isolation).
+#
+#   [project.entry-points."decepticon.tools"]
+#   my-tools = "my_pkg.tools:get_tools"
+#
+#   [project.entry-points."decepticon.middleware"]
+#   my-mw = "my_pkg.middleware:get_middleware"
+#
+#   [project.entry-points."decepticon.agents"]
+#   my-agent = "my_pkg.agents.my_agent"
+#
+#   [project.entry-points."decepticon.subagents"]
+#   my-subagent = "my_pkg.agents.my_subagent:SUBAGENT_SPEC"
+#
+#   [project.entry-points."decepticon.callbacks"]
+#   my-cb = "my_pkg.callbacks:get_callbacks"
+
+# OSS-shipped subagents — registered here so the plugin loader picks
+# them up uniformly with external plugins. Each entry resolves to a
+# ``SubAgentSpec`` module constant declaring (name, description,
+# factory, parent_agents, bundle, priority). The main agents iterate
+# ``load_subagents_for_parent(<their-name>)`` at construction time;
+# adding a new subagent — OSS or plugin — is a pure entry-point
+# registration with no main-agent edits required.
+#
+# Bundle activation — controlled by a 4-tier hierarchy (highest wins):
+#   1. DECEPTICON_PLUGINS env var (e.g. "standard,plugins,vendor" or "*")
+#   2. .decepticon.toml: [plugins] enabled = [...]
+#   3. pyproject.toml: [tool.decepticon.plugins] enabled = [...]
+#   4. Default: ["standard"]
+# Default keeps OSS lean. The ``plugins`` bundle (vulnresearch family)
+# is opt-in. See decepticon/plugin_loader.py for the loader contract.
+
+# Default Decepticon project config — kept in OSS so this checkout's
+# native dev workflow (e.g. ``make benchmark``, ``langgraph dev``)
+# automatically activates both bundles instead of forcing every
+# developer to remember the env var. End-user OSS installs that DON'T
+# clone this repo see the hardcoded ``["standard"]`` default; downstream
+# images override via ``ENV DECEPTICON_PLUGINS=standard,vendor``.
+
+[tool.decepticon.plugins]
+enabled = ["standard", "plugins"]
+
+[project.entry-points."decepticon.subagents"]
+# Standard bundle — attached to the ``decepticon`` main agent.
+recon = "decepticon.agents.standard.recon:SUBAGENT_SPEC"
+exploit = "decepticon.agents.standard.exploit:SUBAGENT_SPEC"
+finding_verifier = "decepticon.agents.standard.finding_verifier:SUBAGENT_SPEC"
+finding_reporter = "decepticon.agents.standard.finding_reporter:SUBAGENT_SPEC"
+analyst = "decepticon.agents.standard.analyst:SUBAGENT_SPEC"
+reverser = "decepticon.agents.standard.reverser:SUBAGENT_SPEC"
+contract_auditor = "decepticon.agents.standard.contract_auditor:SUBAGENT_SPEC"
+cloud_hunter = "decepticon.agents.standard.cloud_hunter:SUBAGENT_SPEC"
+ad_operator = "decepticon.agents.standard.ad_operator:SUBAGENT_SPEC"
+postexploit = "decepticon.agents.standard.postexploit:SUBAGENT_SPEC"
+phisher = "decepticon.agents.standard.phisher:SUBAGENT_SPEC"
+mobile_operator = "decepticon.agents.standard.mobile_operator:SUBAGENT_SPEC"
+wireless_operator = "decepticon.agents.standard.wireless_operator:SUBAGENT_SPEC"
+osint_operator = "decepticon.agents.standard.osint_operator:SUBAGENT_SPEC"
+iot_operator = "decepticon.agents.standard.iot_operator:SUBAGENT_SPEC"
+ics_operator = "decepticon.agents.standard.ics_operator:SUBAGENT_SPEC"
+forensicator = "decepticon.agents.standard.forensicator:SUBAGENT_SPEC"
+supply_chain_operator = "decepticon.agents.standard.supply_chain_operator:SUBAGENT_SPEC"
+# Plugins bundle — vulnresearch family, attached to the ``vulnresearch`` main agent.
+scanner = "decepticon.agents.plugins.scanner:SUBAGENT_SPEC"
+detector = "decepticon.agents.plugins.detector:SUBAGENT_SPEC"
+verifier = "decepticon.agents.plugins.verifier:SUBAGENT_SPEC"
+patcher = "decepticon.agents.plugins.patcher:SUBAGENT_SPEC"
+exploiter = "decepticon.agents.plugins.exploiter:SUBAGENT_SPEC"
+
+[project.entry-points."decepticon.tools"]
+mitre_lookup = "decepticon.tools.mitre:get_mitre_tools"
+
+[project.urls]
+Homepage = "https://github.com/BitterSecurity/Decepticon"
+Repository = "https://github.com/BitterSecurity/Decepticon"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+# Source under src/ — PEP 517 src-layout so editable installs don't
+# accidentally import from the workspace root during dev.
+packages = ["decepticon", "decepticon_sandbox"]
+# Skill markdown trees (standard/shared/plugins) ship as package data and are
+# included by default since they are VCS-tracked. Benchmark skills are
+# XBOW/CTF eval-harness conventions — kept in-repo for `make benchmark` but
+# excluded from the published wheel.
+exclude = ["decepticon/skills/benchmark/**"]

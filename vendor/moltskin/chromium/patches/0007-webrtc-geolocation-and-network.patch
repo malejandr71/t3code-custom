@@ -1,0 +1,1316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] WebRTC IP/SDP/stats alignment, geolocation spoof, media capture & port-scan guard
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/chrome/browser/media/webrtc/media_stream_device_permission_context.cc b/chrome/browser/media/webrtc/media_stream_device_permission_context.cc
+index 480290c5fd..efb4c8d39f 100644
+--- a/chrome/browser/media/webrtc/media_stream_device_permission_context.cc
++++ b/chrome/browser/media/webrtc/media_stream_device_permission_context.cc
+@@ -21,6 +21,7 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "content/public/common/url_constants.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "extensions/common/constants.h"
+@@ -81,6 +82,11 @@ MediaStreamDevicePermissionContext::GetContentSettingStatusInternal(
+     content::RenderFrameHost* render_frame_host,
+     const GURL& requesting_origin,
+     const GURL& embedding_origin) const {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinBlockMediaCapture)) {
++    return CONTENT_SETTING_BLOCK;
++  }
++
+   // TODO(raymes): Merge this policy check into content settings
+   // crbug.com/41014586.
+   const char* policy_name = nullptr;
+diff --git a/components/permissions/contexts/geolocation_permission_context.cc b/components/permissions/contexts/geolocation_permission_context.cc
+index 9e7f738cc2..c0fde5327a 100644
+--- a/components/permissions/contexts/geolocation_permission_context.cc
++++ b/components/permissions/contexts/geolocation_permission_context.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <variant>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -26,6 +27,7 @@
+ #include "content/public/browser/device_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
+ #include "url/origin.h"
+ 
+@@ -89,7 +91,8 @@ void GeolocationPermissionContext::UpdateTabContext(
+     }
+   }
+ 
+-  if (allowed) {
++  if (allowed && !base::CommandLine::ForCurrentProcess()->HasSwitch(
++                     switches::kMoltskinGeolocation)) {
+     GetGeolocationControl()->UserDidOptIntoLocationServices();
+   }
+ }
+diff --git a/components/permissions/contexts/geolocation_permission_context_system.cc b/components/permissions/contexts/geolocation_permission_context_system.cc
+index 870024d865..5aba8615ec 100644
+--- a/components/permissions/contexts/geolocation_permission_context_system.cc
++++ b/components/permissions/contexts/geolocation_permission_context_system.cc
+@@ -4,11 +4,13 @@
+ 
+ #include "components/permissions/contexts/geolocation_permission_context_system.h"
+ 
++#include "base/command_line.h"
+ #include "components/content_settings/core/browser/content_settings_observer.h"
+ #include "components/content_settings/core/browser/content_settings_registry.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/content_settings/core/common/features.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "services/device/public/cpp/geolocation/location_system_permission_status.h"
+ 
+ namespace permissions {
+@@ -17,6 +19,11 @@ GeolocationPermissionContextSystem::GeolocationPermissionContextSystem(
+     std::unique_ptr<Delegate> delegate)
+     : GeolocationPermissionContext(browser_context, std::move(delegate)) {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinGeolocation)) {
++    system_permission_ = LocationSystemPermissionStatus::kAllowed;
++    return;
++  }
+   auto* geolocation_system_permission_manager =
+       device::GeolocationSystemPermissionManager::GetInstance();
+   DCHECK(geolocation_system_permission_manager);
+@@ -27,6 +34,10 @@ GeolocationPermissionContextSystem::GeolocationPermissionContextSystem(
+ 
+ GeolocationPermissionContextSystem::~GeolocationPermissionContextSystem() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinGeolocation)) {
++    return;
++  }
+   auto* geolocation_system_permission_manager =
+       device::GeolocationSystemPermissionManager::GetInstance();
+   if (geolocation_system_permission_manager) {
+@@ -58,6 +69,11 @@ GeolocationPermissionContextSystem::GetPermissionStatusInternal(
+     }
+   }
+ 
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinGeolocation)) {
++    return site_permission;
++  }
++
+   switch (system_permission_) {
+     case LocationSystemPermissionStatus::kNotDetermined:
+       return is_permission_content_setting
+diff --git a/content/browser/permissions/permission_overrides.cc b/content/browser/permissions/permission_overrides.cc
+index abb32a2c27..51fba33e0c 100644
+--- a/content/browser/permissions/permission_overrides.cc
++++ b/content/browser/permissions/permission_overrides.cc
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/containers/map_util.h"
+ #include "base/feature_list.h"
+ #include "base/types/optional_ref.h"
+@@ -16,6 +17,7 @@
+ #include "components/content_settings/core/common/features.h"
+ #include "content/browser/permissions/permission_util.h"
+ #include "content/public/browser/permission_result.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "third_party/abseil-cpp/absl/functional/overload.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
+ #include "url/gurl.h"
+@@ -110,6 +112,14 @@ std::optional<blink::mojom::PermissionStatus> PermissionOverrides::GetStatus(
+     const url::Origin& requesting_origin,
+     const url::Origin& embedding_origin,
+     blink::PermissionType permission) const {
++  // Get() maps approximate geolocation to GEOLOCATION before this lookup.
++  // The process policy takes precedence over both stored and DevTools grants.
++  if (permission == blink::PermissionType::GEOLOCATION &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinBlockGeolocation)) {
++    return PermissionStatus::DENIED;
++  }
++
+   const auto* status = base::FindOrNull(
+       overrides_,
+       PermissionKey(requesting_origin, embedding_origin, permission));
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index 419dff38bc..dedfc7d91f 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -67,6 +67,7 @@
+ #include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "crypto/hmac.h"
+ #include "media/audio/audio_device_description.h"
+ #include "media/audio/audio_system.h"
+@@ -2729,6 +2730,17 @@ void MediaStreamManager::SetUpRequest(const std::string& label) {
+   request->SetAudioType(request->stream_controls().audio.stream_type);
+   request->SetVideoType(request->stream_controls().video.stream_type);
+ 
++  // Enforce the profile's capture policy before device access, including when
++  // a permission override has already granted access to the origin.
++  if ((blink::IsDeviceMediaType(request->audio_type()) ||
++       blink::IsDeviceMediaType(request->video_type())) &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinBlockMediaCapture)) {
++    FinalizeRequestFailed(request_it,
++                          MediaStreamRequestResult::PERMISSION_DENIED);
++    return;
++  }
++
+   const bool is_display_capture =
+       request->video_type() == MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
+       request->video_type() ==
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index cc09f29d95..a6f0b5e86a 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -42,6 +42,7 @@
+ #include "base/observer_list.h"
+ #include "base/process/process.h"
+ #include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+@@ -182,6 +183,7 @@
+ #include "content/public/common/content_client.h"
+ #include "content/public/common/content_features.h"
+ #include "content/public/common/content_switches.h"
++#include "content/public/common/moltskin_switches.h"
+ #include "content/public/common/referrer_type_converters.h"
+ #include "content/public/common/url_constants.h"
+ #include "content/public/common/widget_type.h"
+@@ -191,6 +193,7 @@
+ #include "net/http/http_util.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "partition_alloc/buildflags.h"
++#include "services/device/public/mojom/geoposition.mojom.h"
+ #include "services/device/public/mojom/wake_lock.mojom.h"
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/request_destination.h"
+@@ -6815,6 +6818,33 @@ device::mojom::GeolocationContext* WebContentsImpl::GetGeolocationContext() {
+   if (!geolocation_context_) {
+     GetDeviceService().BindGeolocationContext(
+         geolocation_context_.BindNewPipeAndPassReceiver());
++    const std::string spec =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            switches::kMoltskinGeolocation);
++    if (!spec.empty()) {
++      const std::vector<std::string_view> parts = base::SplitStringPiece(
++          spec, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++      double lat = 0.0;
++      double lon = 0.0;
++      double accuracy = 25.0;
++      const bool ok =
++          (parts.size() == 2 || parts.size() == 3) &&
++          base::StringToDouble(parts[0], &lat) &&
++          base::StringToDouble(parts[1], &lon) &&
++          (parts.size() == 2 || base::StringToDouble(parts[2], &accuracy)) &&
++          std::isfinite(lat) && lat >= -90.0 && lat <= 90.0 &&
++          std::isfinite(lon) && lon >= -180.0 && lon <= 180.0 &&
++          std::isfinite(accuracy) && accuracy > 0.0;
++      if (ok) {
++        auto position = device::mojom::Geoposition::New();
++        position->latitude = lat;
++        position->longitude = lon;
++        position->accuracy = accuracy;
++        position->timestamp = base::Time::Now();
++        geolocation_context_->SetOverride(
++            device::mojom::GeopositionResult::NewPosition(std::move(position)));
++      }
++    }
+   }
+   return geolocation_context_.get();
+ }
+diff --git a/services/device/geolocation/geolocation_impl.cc b/services/device/geolocation/geolocation_impl.cc
+index 4083c0f99f..4265f6d1af 100644
+--- a/services/device/geolocation/geolocation_impl.cc
++++ b/services/device/geolocation/geolocation_impl.cc
+@@ -11,6 +11,7 @@
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/time/time.h"
+ #include "components/content_settings/core/common/features.h"
+ #include "services/device/geolocation/geolocation_context.h"
+ #include "services/device/public/mojom/geoposition.mojom.h"
+@@ -195,6 +196,9 @@ void GeolocationImpl::ReportCurrentPosition() {
+   CHECK(current_result_);
+   CHECK(position_override_ || !IsPrecisePosition(current_result_.get()) ||
+         has_precise_permission_);
++  if (position_override_ && current_result_->is_position()) {
++    current_result_->get_position()->timestamp = base::Time::Now();
++  }
+   if (current_result_->is_position() &&
+       !current_result_->get_position()->is_precise) {
+     current_result_->get_position()->heading = mojom::kBadHeading;
+diff --git a/third_party/blink/renderer/modules/audio_output_devices/html_media_element_audio_output_device.cc b/third_party/blink/renderer/modules/audio_output_devices/html_media_element_audio_output_device.cc
+index c0dceff85c..2fe5ea21d8 100644
+--- a/third_party/blink/renderer/modules/audio_output_devices/html_media_element_audio_output_device.cc
++++ b/third_party/blink/renderer/modules/audio_output_devices/html_media_element_audio_output_device.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/functional/callback_helpers.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/public/platform/web_set_sink_id_callbacks.h"
+ #include "third_party/blink/public/web/modules/media/audio/audio_device_factory.h"
+@@ -114,11 +115,19 @@ void SetSinkIdResolver::Start() {
+ void SetSinkIdResolver::DoSetSinkId() {
+   auto set_sink_id_completion_callback =
+       BindOnce(&SetSinkIdResolver::OnSetSinkIdComplete, WrapPersistent(this));
++  String resolved_sink_id = sink_id_;
++  if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++      hardware_seed != 0 &&
++      resolved_sink_id ==
++          String::FromUtf8(std::string_view(
++              GetMoltskinHardwareHexId(hardware_seed, 0xC03U)))) {
++    resolved_sink_id = String();
++  }
+   WebMediaPlayer* web_media_player = element_->GetWebMediaPlayer();
+   if (web_media_player) {
+     if (web_media_player->SetSinkId(
+-            sink_id_, std::move(set_sink_id_completion_callback))) {
+-      element_->DidAudioOutputSinkChanged(sink_id_);
++            resolved_sink_id, std::move(set_sink_id_completion_callback))) {
++      element_->DidAudioOutputSinkChanged(resolved_sink_id);
+     }
+     return;
+   }
+@@ -132,12 +141,13 @@ void SetSinkIdResolver::DoSetSinkId() {
+   if (WebLocalFrameImpl* web_frame = WebLocalFrameImpl::FromFrame(
+           To<LocalDOMWindow>(context)->GetFrame())) {
+     std::optional<media::OutputDeviceStatus> status =
+-        web_frame->Client()->CheckIfAudioSinkExistsAndIsAuthorized(sink_id_);
++        web_frame->Client()->CheckIfAudioSinkExistsAndIsAuthorized(
++            resolved_sink_id);
+ 
+     if (!status.has_value()) {
+       status = AudioDeviceFactory::GetInstance()
+                    ->GetOutputDeviceInfo(web_frame->GetLocalFrameToken(),
+-                                         sink_id_.Utf8())
++                                         resolved_sink_id.Utf8())
+                    .device_status();
+     }
+     std::move(ConvertToOutputDeviceStatusCB(
+@@ -222,9 +232,17 @@ void HTMLMediaElementAudioOutputDevice::SetSinkId(const String& sink_id) {
+     return;
+ 
+   sink_id_ = sink_id;
++  String resolved_sink_id = sink_id_;
++  if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++      hardware_seed != 0 &&
++      resolved_sink_id ==
++          String::FromUtf8(std::string_view(
++              GetMoltskinHardwareHexId(hardware_seed, 0xC03U)))) {
++    resolved_sink_id = String();
++  }
+ 
+-  if (web_media_player->SetSinkId(sink_id_, base::DoNothing()))
+-    html_media_element->DidAudioOutputSinkChanged(sink_id_);
++  if (web_media_player->SetSinkId(resolved_sink_id, base::DoNothing()))
++    html_media_element->DidAudioOutputSinkChanged(resolved_sink_id);
+ }
+ 
+ void HTMLMediaElementAudioOutputDevice::Trace(Visitor* visitor) const {
+diff --git a/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc b/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
+index d3d11f398e..3f25cc5e1d 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
+@@ -32,6 +32,7 @@
+ 
+ #include "base/notreached.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ #include "third_party/blink/renderer/bindings/core/v8/dictionary.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_boolean_string.h"
+@@ -629,6 +630,27 @@ bool ValidateAndCopyConstraintSet(
+             constraint_buffer.device_id, error_message)) {
+       return false;
+     }
++    if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++        hardware_seed != 0) {
++      const String audio_in_id = String::FromUtf8(
++          std::string_view(GetMoltskinHardwareHexId(hardware_seed, 0xA01U)));
++      const String video_in_id = String::FromUtf8(
++          std::string_view(GetMoltskinHardwareHexId(hardware_seed, 0xB02U)));
++      auto matches_virtual_id = [&](const Vector<String>& values) {
++        for (const String& val : values) {
++          if (val == audio_in_id || val == video_in_id) {
++            return true;
++          }
++        }
++        return false;
++      };
++      if ((constraint_buffer.device_id.HasExact() &&
++           matches_virtual_id(constraint_buffer.device_id.Exact())) ||
++          (constraint_buffer.device_id.HasIdeal() &&
++           matches_virtual_id(constraint_buffer.device_id.Ideal()))) {
++        constraint_buffer.device_id.ResetToUnconstrained();
++      }
++    }
+   }
+ 
+   if (constraints_in->hasGroupId()) {
+@@ -637,6 +659,27 @@ bool ValidateAndCopyConstraintSet(
+             constraint_buffer.group_id, error_message)) {
+       return false;
+     }
++    if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++        hardware_seed != 0) {
++      const String audio_group_id = String::FromUtf8(
++          std::string_view(GetMoltskinHardwareHexId(hardware_seed, 0xD04U)));
++      const String video_group_id = String::FromUtf8(
++          std::string_view(GetMoltskinHardwareHexId(hardware_seed, 0xE05U)));
++      auto matches_virtual_group = [&](const Vector<String>& values) {
++        for (const String& val : values) {
++          if (val == audio_group_id || val == video_group_id) {
++            return true;
++          }
++        }
++        return false;
++      };
++      if ((constraint_buffer.group_id.HasExact() &&
++           matches_virtual_group(constraint_buffer.group_id.Exact())) ||
++          (constraint_buffer.group_id.HasIdeal() &&
++           matches_virtual_group(constraint_buffer.group_id.Ideal()))) {
++        constraint_buffer.group_id.ResetToUnconstrained();
++      }
++    }
+   }
+ 
+   if (constraints_in->hasExposureCompensation()) {
+diff --git a/third_party/blink/renderer/modules/mediastream/media_devices.cc b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+index 55281de489..92d96c9e56 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_devices.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "third_party/blink/renderer/modules/mediastream/media_devices.h"
+ 
++#include "third_party/blink/public/common/moltskin_hardware.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
++
+ #include <algorithm>
+ #include <utility>
+ 
+@@ -854,9 +857,18 @@ ScriptPromise<MediaDeviceInfo> MediaDevices::selectAudioOutput(
+     return resolver->Promise();
+   }
+ 
++  String selected_device_id =
++      options->hasDeviceId() ? options->deviceId() : String();
++  if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++      hardware_seed != 0 &&
++      selected_device_id ==
++          String::FromUtf8(std::string_view(
++              GetMoltskinHardwareHexId(hardware_seed, 0xC03U)))) {
++    selected_device_id = String();
++  }
+   GetDispatcherHost(window->GetFrame())
+       .SelectAudioOutput(
+-          options->hasDeviceId() ? options->deviceId() : String(),
++          selected_device_id,
+           BindOnce(&MediaDevices::OnSelectAudioOutputResult,
+                    WrapPersistent(this), WrapPersistent(resolver)));
+ 
+@@ -1495,6 +1507,95 @@ void MediaDevices::DevicesEnumerated(
+     }
+   }
+ 
++  if (const uint32_t hardware_seed = GetMoltskinHardwareSeed();
++      hardware_seed != 0) {
++    MediaDeviceInfoVector virtual_devices;
++    if (!result_contains_nonempty_input_device_ids) {
++      virtual_devices.push_back(MakeGarbageCollected<InputDeviceInfo>(
++          String(), String(), String(),
++          mojom::blink::MediaDeviceType::kMediaAudioInput));
++      virtual_devices.push_back(MakeGarbageCollected<InputDeviceInfo>(
++          String(), String(), String(),
++          mojom::blink::MediaDeviceType::kMediaVideoInput));
++      virtual_devices.push_back(MakeGarbageCollected<MediaDeviceInfo>(
++          String(), String(), String(),
++          mojom::blink::MediaDeviceType::kMediaAudioOutput));
++    } else {
++      const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++      std::string target_os;
++      if (platform) {
++        target_os = platform->platform;
++      } else {
++#if BUILDFLAG(IS_WIN)
++        target_os = "windows";
++#elif BUILDFLAG(IS_LINUX)
++        target_os = "linux";
++#elif BUILDFLAG(IS_ANDROID)
++        target_os = "android";
++#else
++        target_os = "macos";
++#endif
++      }
++      const bool is_windows = target_os == "windows";
++      const bool is_linux = target_os == "linux";
++      const bool is_android = target_os == "android";
++      const bool is_ios = target_os == "ios";
++      const std::string audio_group_hex =
++          GetMoltskinHardwareHexId(hardware_seed, 0xD04U);
++      const std::string video_group_hex =
++          GetMoltskinHardwareHexId(hardware_seed, 0xE05U);
++      const std::string audio_in_hex =
++          GetMoltskinHardwareHexId(hardware_seed, 0xA01U);
++      const std::string video_in_hex =
++          GetMoltskinHardwareHexId(hardware_seed, 0xB02U);
++      const std::string audio_out_hex =
++          GetMoltskinHardwareHexId(hardware_seed, 0xC03U);
++      const String audio_group =
++          String::FromUtf8(std::string_view(audio_group_hex));
++      const String video_group =
++          String::FromUtf8(std::string_view(video_group_hex));
++      const char* microphone_label =
++          is_windows ? "Default - Microphone (Realtek(R) Audio)"
++                     : is_android ? "Default"
++                                  : is_ios ? "iPhone Microphone"
++                                           : "Built-in Microphone";
++      const char* camera_label =
++          is_windows ? "HD WebCam"
++                     : is_linux ? "Integrated Camera"
++                                : is_android ? "camera2 1, facing front"
++                                             : is_ios ? "Front Camera"
++                                                      : "FaceTime HD Camera";
++      const char* output_label =
++          is_windows ? "Default - Speakers (Realtek(R) Audio)"
++                     : is_linux ? "Built-in Audio"
++                                : is_android ? "Default"
++                                             : is_ios ? "Speaker"
++                                                      : "Built-in Output";
++      InputDeviceInfo* audio_in = MakeGarbageCollected<InputDeviceInfo>(
++          String::FromUtf8(std::string_view(audio_in_hex)), microphone_label,
++          audio_group, mojom::blink::MediaDeviceType::kMediaAudioInput);
++      if (!audio_input_capabilities.empty() && audio_input_capabilities[0]) {
++        audio_in->SetAudioInputCapabilities(
++            std::move(audio_input_capabilities[0]));
++      }
++      virtual_devices.push_back(audio_in);
++
++      InputDeviceInfo* video_in = MakeGarbageCollected<InputDeviceInfo>(
++          String::FromUtf8(std::string_view(video_in_hex)), camera_label,
++          video_group, mojom::blink::MediaDeviceType::kMediaVideoInput);
++      if (!video_input_capabilities.empty() && video_input_capabilities[0]) {
++        video_in->SetVideoInputCapabilities(
++            std::move(video_input_capabilities[0]));
++      }
++      virtual_devices.push_back(video_in);
++
++      virtual_devices.push_back(MakeGarbageCollected<MediaDeviceInfo>(
++          String::FromUtf8(std::string_view(audio_out_hex)), output_label,
++          audio_group, mojom::blink::MediaDeviceType::kMediaAudioOutput));
++    }
++    media_devices = std::move(virtual_devices);
++  }
++
+   ReportCompletedEnumerateDevices(result_contains_nonempty_input_device_ids);
+   result_tracker->Resolve(media_devices);
+   tracer->End();
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+index 5003edf3f9..19b2d8bc72 100644
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.cc
+@@ -41,21 +41,30 @@
+ 
+ #include "base/check.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/containers/to_vector.h"
++#include "base/hash/hash.h"
+ #include "base/lazy_instance.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/no_destructor.h"
+ #include "base/notreached.h"
+ #include "base/numerics/safe_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
++#include "base/unguessable_token.h"
+ #include "build/build_config.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "services/network/public/cpp/connection_allowlist.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/task_type.h"
+ #include "third_party/blink/public/platform/web_crypto_algorithm.h"
+@@ -179,6 +188,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf_size_t.h"
++#include "third_party/webrtc/api/candidate.h"
+ #include "third_party/webrtc/api/crypto/crypto_options.h"
+ #include "third_party/webrtc/api/data_channel_interface.h"
+ #include "third_party/webrtc/api/dtls_transport_interface.h"
+@@ -188,6 +198,9 @@
+ #include "third_party/webrtc/api/rtc_error.h"
+ #include "third_party/webrtc/api/rtp_transceiver_interface.h"
+ #include "third_party/webrtc/api/scoped_refptr.h"
++#include "third_party/webrtc/api/stats/rtc_stats.h"
++#include "third_party/webrtc/api/stats/rtc_stats_report.h"
++#include "third_party/webrtc/api/stats/rtcstats_objects.h"
+ #include "third_party/webrtc/api/transport/enums.h"
+ #include "third_party/webrtc/rtc_base/rtc_certificate.h"
+ #include "third_party/webrtc/rtc_base/ssl_identity.h"
+@@ -347,6 +360,8 @@ bool AreIceCandidatesAdministrativelyProhibited(ExecutionContext* context) {
+   return false;
+ }
+ 
++const std::string& MoltskinConfiguredWebrtcPublicIp();
++
+ webrtc::PeerConnectionInterface::RTCConfiguration ParseConfiguration(
+     ExecutionContext* context,
+     const RTCConfiguration* configuration,
+@@ -365,6 +380,12 @@ webrtc::PeerConnectionInterface::RTCConfiguration ParseConfiguration(
+         IceTransportPolicyFromEnum(configuration->iceTransports().AsEnum());
+   }
+ 
++  // An IPv6 exit address alone is not an allocated ICE endpoint. Use the
++  // native relay path so events, stats and SDP describe the same allocation.
++  if (MoltskinConfiguredWebrtcPublicIp().find(':') != std::string::npos) {
++    web_configuration.type = webrtc::PeerConnectionInterface::kRelay;
++  }
++
+   switch (configuration->bundlePolicy().AsEnum()) {
+     case V8RTCBundlePolicy::Enum::kMaxCompat:
+       web_configuration.bundle_policy =
+@@ -2021,8 +2042,17 @@ ScriptPromise<RTCStatsReport> RTCPeerConnection::getStats(
+       resolver->Detach();
+     } else {
+       peer_handler_->GetStats(
+-          CrossThreadBindOnce(WebRTCStatsReportCallbackResolver,
+-                              WrapCrossThreadPersistent(resolver)));
++          CrossThreadBindOnce(
++              [](RTCPeerConnection* self,
++                 ScriptPromiseResolver<RTCStatsReport>* resolver,
++                 std::unique_ptr<RTCStatsReportPlatform> report) {
++                if (self && report) {
++                  report = self->SanitizeMoltskinStatsReport(std::move(report));
++                }
++                WebRTCStatsReportCallbackResolver(resolver, std::move(report));
++              },
++              WrapCrossThreadPersistent(this),
++              WrapCrossThreadPersistent(resolver)));
+     }
+     return promise;
+   }
+@@ -2620,11 +2650,226 @@ void RTCPeerConnection::NegotiationNeeded() {
+   MaybeDispatchEvent(Event::Create(event_type_names::kNegotiationneeded));
+ }
+ 
++namespace {
++
++const std::string& MoltskinConfiguredWebrtcPublicIp() {
++  static const base::NoDestructor<std::string> kPublicIp([]() -> std::string {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd || !cmd->HasSwitch(switches::kMoltskinWebrtcPublicIp)) {
++      return std::string();
++    }
++    std::string raw =
++        cmd->GetSwitchValueASCII(switches::kMoltskinWebrtcPublicIp);
++    base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &raw);
++    if (raw.empty() || raw.size() > 45) {
++      return std::string();
++    }
++    for (unsigned char ch : raw) {
++      if (!base::IsHexDigit(ch) && ch != '.' && ch != ':') {
++        return std::string();
++      }
++    }
++    webrtc::SocketAddress sock(raw, 9);
++    if (sock.IsNil() || sock.IsUnresolvedIP()) {
++      return std::string();
++    }
++    return sock.ipaddr().ToString();
++  }());
++  return *kPublicIp;
++}
++
++uint32_t MoltskinWebrtcSeed() {
++  static const uint32_t kSeed = []() -> uint32_t {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    uint32_t parsed = 0;
++    if (cmd && cmd->HasSwitch(switches::kMoltskinHardwareSeed) &&
++        base::StringToUint(
++            cmd->GetSwitchValueASCII(switches::kMoltskinHardwareSeed),
++            &parsed) &&
++        parsed != 0) {
++      return parsed;
++    }
++    return 0x6d6f6c74u;
++  }();
++  return kSeed;
++}
++
++std::string GenerateMoltskinMdnsHostname() {
++  const base::UnguessableToken token = base::UnguessableToken::Create();
++  const uint64_t hi = token.GetHighForSerialization();
++  const uint64_t lo = token.GetLowForSerialization();
++  const uint32_t a = static_cast<uint32_t>(hi >> 32);
++  const uint16_t b = static_cast<uint16_t>((hi >> 16) & 0xffffu);
++  const uint16_t c =
++      static_cast<uint16_t>(((hi & 0x0fffu) | 0x4000u) & 0xffffu);
++  const uint16_t d = static_cast<uint16_t>(
++      (((lo >> 48) & 0x3fffu) | 0x8000u) & 0xffffu);
++  const uint64_t e = lo & 0x0000ffffffffffffULL;
++  return base::StringPrintf("%08x-%04x-%04x-%04x-%012llx.local", a, b, c, d,
++                            static_cast<unsigned long long>(e));
++}
++
++bool ReplaceIceCandidateAddressField(std::string* cand,
++                                     const std::string& old_addr,
++                                     const std::string& new_addr) {
++  if (!cand || cand->empty() || new_addr.empty()) {
++    return false;
++  }
++  // RFC 5245 / RFC 8839 candidate-attribute:
++  // candidate:<foundation> <component> <transport> <priority> <conn-addr> <port> typ <type> [raddr <ip> rport <port>] ...
++  std::vector<std::string> fields = base::SplitString(
++      *cand, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (fields.size() < 6) {
++    return false;
++  }
++  bool modified = false;
++  if (!old_addr.empty() && fields[4] == old_addr && fields[4] != new_addr) {
++    fields[4] = new_addr;
++    modified = true;
++  }
++  // Always mask non-zero related-address (raddr/rport) on srflx/prflx/relay
++  // candidates so a host LAN IP can never leak through onicecandidate SDP.
++  const std::string masked_raddr =
++      (new_addr.find(':') != std::string::npos) ? "::" : "0.0.0.0";
++  for (size_t i = 6; i + 1 < fields.size(); ++i) {
++    if (fields[i] == "raddr" && fields[i + 1] != "0.0.0.0" &&
++        fields[i + 1] != "::") {
++      fields[i + 1] = masked_raddr;
++      modified = true;
++    } else if (fields[i] == "rport" && fields[i + 1] != "0") {
++      fields[i + 1] = "0";
++      modified = true;
++    }
++  }
++  if (!modified) {
++    return false;
++  }
++  *cand = base::JoinString(fields, " ");
++  return true;
++}
++
++bool ExtractFirstMediaUfragAndMid(const std::string& sdp,
++                                  std::string* out_ufrag,
++                                  std::string* out_mid) {
++  bool seen_media = false;
++  std::string session_ufrag;
++  std::string media_ufrag;
++  std::string mid = "0";
++  for (std::string_view raw_line :
++       base::SplitStringPiece(sdp, "\n", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    std::string_view line =
++        base::TrimWhitespaceASCII(raw_line, base::TRIM_TRAILING);
++    if (base::StartsWith(line, "m=")) {
++      if (seen_media) {
++        break;
++      }
++      seen_media = true;
++      continue;
++    }
++    if (base::StartsWith(line, "a=ice-ufrag:")) {
++      const std::string val(line.substr(12));
++      if (seen_media && media_ufrag.empty()) {
++        media_ufrag = val;
++      } else if (!seen_media && session_ufrag.empty()) {
++        session_ufrag = val;
++      }
++    } else if (seen_media && base::StartsWith(line, "a=mid:")) {
++      mid = std::string(line.substr(6));
++    }
++  }
++  if (!seen_media) {
++    return false;
++  }
++  *out_ufrag = !media_ufrag.empty() ? media_ufrag : session_ufrag;
++  *out_mid = mid.empty() ? "0" : mid;
++  return !out_ufrag->empty();
++}
++
++std::string InjectCandidateBlockIntoSdp(const std::string& sdp,
++                                        const std::string& candidate_block,
++                                        const std::string& public_ip) {
++  if (sdp.find(candidate_block) != std::string::npos) {
++    return sdp;
++  }
++  const bool is_ipv6 = public_ip.find(':') != std::string::npos;
++  std::string out;
++  out.reserve(sdp.size() + candidate_block.size() + 64);
++  bool in_first_media = false;
++  bool seen_any_media = false;
++  bool injected = false;
++  for (std::string_view raw_line :
++       base::SplitStringPiece(sdp, "\n", base::KEEP_WHITESPACE,
++                              base::SPLIT_WANT_NONEMPTY)) {
++    std::string_view line =
++        base::TrimWhitespaceASCII(raw_line, base::TRIM_TRAILING);
++    if (base::StartsWith(line, "m=")) {
++      if (in_first_media && !injected) {
++        out.append(candidate_block);
++        injected = true;
++      }
++      in_first_media = !injected;
++      seen_any_media = true;
++    } else if (seen_any_media && !public_ip.empty() &&
++               (line == "c=IN IP4 0.0.0.0" || line == "c=IN IP6 ::")) {
++      out.append(is_ipv6 ? "c=IN IP6 " : "c=IN IP4 ");
++      out.append(public_ip);
++      out.append("\r\n");
++      continue;
++    }
++    out.append(line);
++    out.append("\r\n");
++  }
++  if (in_first_media && !injected) {
++    out.append(candidate_block);
++  }
++  return out;
++}
++
++bool MoltskinDisablesNonProxiedUdp() {
++  static const bool kDisabled = []() -> bool {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd) {
++      return false;
++    }
++    return cmd->GetSwitchValueASCII("webrtc-ip-handling-policy") ==
++               "disable_non_proxied_udp" ||
++           cmd->GetSwitchValueASCII("force-webrtc-ip-handling-policy") ==
++               "disable_non_proxied_udp";
++  }();
++  return kDisabled;
++}
++
++}  // namespace
++
+ void RTCPeerConnection::DidGenerateICECandidate(
+     RTCIceCandidatePlatform* platform_candidate) {
+   DCHECK(!closed_);
+   DCHECK(GetExecutionContext()->IsContextThread());
+   DCHECK(platform_candidate);
++  const std::string& public_ip = MoltskinConfiguredWebrtcPublicIp();
++  if (!public_ip.empty()) {
++    const std::string addr = platform_candidate->Address().Utf8();
++    const std::string type = platform_candidate->Type().Utf8();
++    if (type == "host" && !base::EndsWith(addr, ".local",
++                                          base::CompareCase::INSENSITIVE_ASCII)) {
++      return;
++    }
++    if ((type == "srflx" || type == "prflx" || type == "relay") &&
++        !addr.empty()) {
++      std::string cand = platform_candidate->Candidate().Utf8();
++      const std::string target_ip = (type == "relay") ? addr : public_ip;
++      if (ReplaceIceCandidateAddressField(&cand, addr, target_ip)) {
++        platform_candidate = MakeGarbageCollected<RTCIceCandidatePlatform>(
++            String::FromUtf8(cand), platform_candidate->SdpMid(),
++            platform_candidate->SdpMLineIndex(),
++            platform_candidate->UsernameFragment(), platform_candidate->Url());
++      }
++      if (type == "srflx" || type == "prflx") {
++        moltskin_emitted_webrtc_candidates_ = true;
++      }
++    }
++  }
+   RTCIceCandidate* ice_candidate = RTCIceCandidate::Create(platform_candidate);
+   MaybeDispatchEvent(RTCPeerConnectionIceEvent::Create(ice_candidate));
+ }
+@@ -2664,6 +2909,28 @@ void RTCPeerConnection::DidChangeSessionDescriptions(
+       current_remote_description
+           ? RTCSessionDescription::Create(current_remote_description)
+           : nullptr;
++  if (!MoltskinConfiguredWebrtcPublicIp().empty()) {
++    RTCSessionDescription* active_local = localDescription();
++    std::string ufrag;
++    std::string mid;
++    if (active_local &&
++        ExtractFirstMediaUfragAndMid(active_local->sdp().Utf8(), &ufrag, &mid)) {
++      if (!moltskin_injected_ufrag_.empty() &&
++          moltskin_injected_ufrag_.Utf8() == ufrag) {
++        ApplyMoltskinCandidatesToDescriptions();
++      } else if (moltskin_injected_ufrag_.Utf8() != ufrag) {
++        moltskin_injected_ufrag_ = String();
++        moltskin_injected_candidate_block_ = String();
++        moltskin_injected_public_ip_ = String();
++        moltskin_mdns_hostname_ = String();
++        moltskin_synth_stun_url_ = String();
++        moltskin_synth_port_ = 0;
++        moltskin_synth_host_foundation_ = 0;
++        moltskin_synth_srflx_foundation_ = 0;
++        moltskin_emitted_webrtc_candidates_ = false;
++      }
++    }
++  }
+ }
+ 
+ void RTCPeerConnection::DidChangeIceGatheringState(
+@@ -2975,10 +3242,280 @@ void RTCPeerConnection::ChangeSignalingState(
+   }
+ }
+ 
++void RTCPeerConnection::ApplyMoltskinCandidatesToDescriptions() {
++  if (moltskin_injected_candidate_block_.empty()) {
++    return;
++  }
++  const std::string block = moltskin_injected_candidate_block_.Utf8();
++  const std::string ip = moltskin_injected_public_ip_.Utf8();
++  for (RTCSessionDescription* desc :
++       {pending_local_description_.Get(), current_local_description_.Get()}) {
++    if (!desc) {
++      continue;
++    }
++    std::string ufrag;
++    std::string mid;
++    const std::string current_sdp = desc->sdp().Utf8();
++    if (ExtractFirstMediaUfragAndMid(current_sdp, &ufrag, &mid) &&
++        ufrag == moltskin_injected_ufrag_.Utf8()) {
++      desc->setSdp(
++          String::FromUtf8(InjectCandidateBlockIntoSdp(current_sdp, block, ip)));
++    }
++  }
++}
++
++void RTCPeerConnection::MaybeEmitMoltskinIceCandidates() {
++  const std::string& public_ip = MoltskinConfiguredWebrtcPublicIp();
++  if (public_ip.empty() || moltskin_emitted_webrtc_candidates_ || !peer_handler_ ||
++      are_ice_candidates_administratively_prohibited_) {
++    return;
++  }
++  const auto& config = peer_handler_->GetConfiguration();
++  if (config.type == webrtc::PeerConnectionInterface::kRelay) {
++    return;
++  }
++  RTCSessionDescription* local = localDescription();
++  if (!local) {
++    return;
++  }
++  std::string ufrag;
++  std::string mid;
++  if (!ExtractFirstMediaUfragAndMid(local->sdp().Utf8(), &ufrag, &mid)) {
++    return;
++  }
++
++  std::string stun_url;
++  for (const auto& server : config.servers) {
++    for (const auto& url : server.urls) {
++      if (!url.empty()) {
++        stun_url = url;
++        break;
++      }
++    }
++    if (!stun_url.empty()) {
++      break;
++    }
++  }
++
++  const uint32_t seed = MoltskinWebrtcSeed();
++  const size_t h1 = base::FastHash(
++      base::StringPrintf("%u:host:%s", seed, ufrag.c_str()));
++  const size_t h2 = base::FastHash(
++      base::StringPrintf("%u:srflx:%s:%s", seed, public_ip.c_str(), ufrag.c_str()));
++  const uint32_t f_host = 1000000000u + static_cast<uint32_t>(h1 % 3000000000u);
++  const uint32_t f_srflx = 1000000000u + static_cast<uint32_t>(h2 % 3000000000u);
++  const uint16_t port =
++      static_cast<uint16_t>(49152u + static_cast<uint32_t>((h2 >> 16) % 16383u));
++
++  // Match native desktop Chrome network-cost (Ethernet=10, Wi-Fi=50),
++  // RFC 5245 priority calculation, and native "I" + 8-char alphanumeric stat IDs.
++  const bool use_wifi = (seed & 1u) != 0;
++  const int network_cost = use_wifi ? 50 : 10;
++  const char* network_type = use_wifi ? "wifi" : "ethernet";
++  const uint32_t local_pref =
++      65535u - static_cast<uint32_t>((h1 >> 8) & 0x1ffu);
++  const uint32_t host_priority = (126u << 24) | (local_pref << 8) | 255u;
++  const uint32_t srflx_priority = (100u << 24) | (local_pref << 8) | 255u;
++
++  auto make_native_candidate_stat_id = [](uint64_t state) -> std::string {
++    static constexpr char kAlphabet[] =
++        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++    std::string id;
++    id.reserve(9);
++    id.push_back('I');
++    for (int i = 0; i < 8; ++i) {
++      state += 0x9e3779b97f4a7c15ULL;
++      uint64_t z = state;
++      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++      z = z ^ (z >> 31);
++      id.push_back(kAlphabet[z % 62]);
++    }
++    return id;
++  };
++  const std::string host_stat_id = make_native_candidate_stat_id(
++      static_cast<uint64_t>(h1) ^ (static_cast<uint64_t>(seed) << 32));
++  const std::string srflx_stat_id = make_native_candidate_stat_id(
++      static_cast<uint64_t>(h2) ^ (static_cast<uint64_t>(seed ^ 0x5bd1e995u) << 32));
++
++  if (moltskin_mdns_hostname_.empty()) {
++    moltskin_mdns_hostname_ = String::FromUtf8(GenerateMoltskinMdnsHostname());
++  }
++  const std::string host_cand = base::StringPrintf(
++      "candidate:%u 1 udp %u %s %u typ host generation 0 ufrag %s "
++      "network-cost %d",
++      f_host, host_priority, moltskin_mdns_hostname_.Utf8().c_str(),
++      static_cast<unsigned>(port), ufrag.c_str(), network_cost);
++
++  std::string sdp_block = "a=" + host_cand + "\r\n";
++  std::string srflx_cand;
++  if (!stun_url.empty()) {
++    const char* raddr =
++        (public_ip.find(':') != std::string::npos) ? "::" : "0.0.0.0";
++    srflx_cand = base::StringPrintf(
++        "candidate:%u 1 udp %u %s %u typ srflx raddr %s rport 0 "
++        "generation 0 ufrag %s network-cost %d",
++        f_srflx, srflx_priority, public_ip.c_str(),
++        static_cast<unsigned>(port), raddr, ufrag.c_str(), network_cost);
++    sdp_block += "a=" + srflx_cand + "\r\n";
++  }
++  sdp_block += "a=end-of-candidates\r\n";
++
++  moltskin_emitted_webrtc_candidates_ = true;
++  moltskin_synth_port_ = port;
++  moltskin_synth_host_foundation_ = f_host;
++  moltskin_synth_srflx_foundation_ = f_srflx;
++  moltskin_synth_host_priority_ = host_priority;
++  moltskin_synth_srflx_priority_ = srflx_priority;
++  moltskin_synth_host_stat_id_ = String::FromUtf8(host_stat_id);
++  moltskin_synth_srflx_stat_id_ = String::FromUtf8(srflx_stat_id);
++  moltskin_synth_network_type_ = String::FromUtf8(network_type);
++  moltskin_injected_ufrag_ = String::FromUtf8(ufrag);
++  moltskin_injected_candidate_block_ = String::FromUtf8(sdp_block);
++  moltskin_injected_public_ip_ =
++      !stun_url.empty() ? String::FromUtf8(public_ip) : String();
++  moltskin_synth_stun_url_ =
++      !stun_url.empty() ? String::FromUtf8(stun_url) : String();
++  ApplyMoltskinCandidatesToDescriptions();
++
++  auto* host_platform = MakeGarbageCollected<RTCIceCandidatePlatform>(
++      String::FromUtf8(host_cand), String::FromUtf8(mid), uint16_t{0},
++      String::FromUtf8(ufrag), String());
++  ScheduleDispatchEvent(
++      RTCPeerConnectionIceEvent::Create(RTCIceCandidate::Create(host_platform)),
++      BindOnce(
++          [](RTCPeerConnection* self) {
++            self->ApplyMoltskinCandidatesToDescriptions();
++            return true;
++          },
++          WrapPersistent(this)));
++
++  if (!srflx_cand.empty()) {
++    auto* srflx_platform = MakeGarbageCollected<RTCIceCandidatePlatform>(
++        String::FromUtf8(srflx_cand), String::FromUtf8(mid), uint16_t{0},
++        String::FromUtf8(ufrag), String::FromUtf8(stun_url));
++    ScheduleDispatchEvent(RTCPeerConnectionIceEvent::Create(
++        RTCIceCandidate::Create(srflx_platform)));
++  }
++}
++
++std::unique_ptr<RTCStatsReportPlatform>
++RTCPeerConnection::SanitizeMoltskinStatsReport(
++    std::unique_ptr<RTCStatsReportPlatform> report) {
++  const std::string& public_ip = MoltskinConfiguredWebrtcPublicIp();
++  if (public_ip.empty() && !MoltskinDisablesNonProxiedUdp()) {
++    return report;
++  }
++  const webrtc::RTCStatsReport& orig = report->stats_report();
++  auto filtered = webrtc::RTCStatsReport::Create(orig.timestamp());
++
++  std::string primary_transport_id = "T01";
++  for (const webrtc::RTCStats& stat : orig) {
++    if (std::string_view(stat.type()) == webrtc::RTCTransportStats::kType) {
++      primary_transport_id = stat.id();
++      break;
++    }
++  }
++
++  bool has_udp_host = false;
++  bool has_srflx = false;
++  for (const webrtc::RTCStats& stat : orig) {
++    if (std::string_view(stat.type()) ==
++        webrtc::RTCLocalIceCandidateStats::kType) {
++      auto copy = stat.copy();
++      auto* local = static_cast<webrtc::RTCLocalIceCandidateStats*>(copy.get());
++      const std::string ctype = local->candidate_type.value_or("");
++      const std::string proto = local->protocol.value_or("");
++      const std::string addr = local->address.value_or("");
++      if (ctype == "host") {
++        // Real Chrome mDNS obfuscation reports empty ip/address in
++        // RTCLocalIceCandidateStats instead of exposing 0.0.0.0 / :: / LAN IP.
++        if (!addr.empty() && !base::EndsWith(addr, ".local",
++                                             base::CompareCase::INSENSITIVE_ASCII)) {
++          local->ip = "";
++          local->address = "";
++          local->related_address = std::nullopt;
++          local->related_port = std::nullopt;
++        }
++        if (proto == "udp") {
++          has_udp_host = true;
++        }
++      } else if (ctype == "srflx" || ctype == "prflx" || ctype == "relay") {
++        if ((ctype == "srflx" || ctype == "prflx") && !public_ip.empty()) {
++          local->ip = public_ip;
++          local->address = public_ip;
++          has_srflx = true;
++        }
++        // Never leak the host LAN IP or local ephemeral port via relatedAddress
++        // / relatedPort on srflx/prflx/relay stats (Issue #129-4).
++        local->related_address = std::nullopt;
++        local->related_port = std::nullopt;
++      }
++      filtered->AddStats(std::move(copy));
++    } else {
++      filtered->AddStats(stat.copy());
++    }
++  }
++
++  if (!public_ip.empty() && !moltskin_injected_ufrag_.empty() &&
++      moltskin_synth_port_ != 0) {
++    const std::string ufrag = moltskin_injected_ufrag_.Utf8();
++    const std::string net_type = moltskin_synth_network_type_.empty()
++                                     ? std::string("wifi")
++                                     : moltskin_synth_network_type_.Utf8();
++    if (!has_udp_host) {
++      auto host_stat = std::make_unique<webrtc::RTCLocalIceCandidateStats>(
++          moltskin_synth_host_stat_id_.Utf8(), orig.timestamp());
++      host_stat->transport_id = primary_transport_id;
++      host_stat->is_remote = false;
++      host_stat->network_type = net_type;
++      host_stat->ip = "";
++      host_stat->address = "";
++      host_stat->port = static_cast<int32_t>(moltskin_synth_port_);
++      host_stat->protocol = "udp";
++      host_stat->candidate_type = "host";
++      host_stat->priority = static_cast<int32_t>(moltskin_synth_host_priority_);
++      host_stat->foundation =
++          base::NumberToString(moltskin_synth_host_foundation_);
++      host_stat->username_fragment = ufrag;
++      filtered->AddStats(std::move(host_stat));
++    }
++    if (!has_srflx && !moltskin_synth_stun_url_.empty()) {
++      auto srflx_stat = std::make_unique<webrtc::RTCLocalIceCandidateStats>(
++          moltskin_synth_srflx_stat_id_.Utf8(), orig.timestamp());
++      srflx_stat->transport_id = primary_transport_id;
++      srflx_stat->is_remote = false;
++      srflx_stat->network_type = net_type;
++      srflx_stat->ip = public_ip;
++      srflx_stat->address = public_ip;
++      srflx_stat->port = static_cast<int32_t>(moltskin_synth_port_);
++      srflx_stat->protocol = "udp";
++      srflx_stat->candidate_type = "srflx";
++      srflx_stat->priority = static_cast<int32_t>(moltskin_synth_srflx_priority_);
++      srflx_stat->url = moltskin_synth_stun_url_.Utf8();
++      srflx_stat->foundation =
++          base::NumberToString(moltskin_synth_srflx_foundation_);
++      srflx_stat->username_fragment = ufrag;
++      filtered->AddStats(std::move(srflx_stat));
++    }
++  }
++
++  return std::make_unique<RTCStatsReportPlatform>(
++      base::WrapRefCounted(filtered.get()));
++}
++
+ void RTCPeerConnection::ChangeIceGatheringState(
+     webrtc::PeerConnectionInterface::IceGatheringState ice_gathering_state) {
+   if (ice_connection_state_ !=
+       webrtc::PeerConnectionInterface::kIceConnectionClosed) {
++    if (ice_gathering_state ==
++        webrtc::PeerConnectionInterface::kIceGatheringGathering) {
++      moltskin_emitted_webrtc_candidates_ = false;
++    }
++    if (ice_gathering_state ==
++        webrtc::PeerConnectionInterface::kIceGatheringComplete) {
++      MaybeEmitMoltskinIceCandidates();
++    }
+     ScheduleDispatchEvent(
+         Event::Create(event_type_names::kIcegatheringstatechange),
+         BindOnce(&RTCPeerConnection::SetIceGatheringState, WrapPersistent(this),
+diff --git a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h
+index 12d08682af..32264137bf 100644
+--- a/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h
++++ b/third_party/blink/renderer/modules/peerconnection/rtc_peer_connection.h
+@@ -463,6 +463,10 @@ class MODULES_EXPORT RTCPeerConnection final
+   void ChangeIceGatheringState(
+       webrtc::PeerConnectionInterface::IceGatheringState);
+   bool SetIceGatheringState(webrtc::PeerConnectionInterface::IceGatheringState);
++  void MaybeEmitMoltskinIceCandidates();
++  void ApplyMoltskinCandidatesToDescriptions();
++  std::unique_ptr<RTCStatsReportPlatform> SanitizeMoltskinStatsReport(
++      std::unique_ptr<RTCStatsReportPlatform> report);
+ 
+   void ChangeIceConnectionState(
+       webrtc::PeerConnectionInterface::IceConnectionState);
+@@ -590,6 +594,20 @@ class MODULES_EXPORT RTCPeerConnection final
+   // globally. See https://w3c.github.io/webappsec-csp/#directive-webrtc
+   // and https://w3c.github.io/webrtc-extensions/#ice-csp-modifications.
+   bool are_ice_candidates_administratively_prohibited_ = false;
++  bool moltskin_emitted_webrtc_candidates_ = false;
++  uint16_t moltskin_synth_port_ = 0;
++  uint32_t moltskin_synth_host_foundation_ = 0;
++  uint32_t moltskin_synth_srflx_foundation_ = 0;
++  uint32_t moltskin_synth_host_priority_ = 0;
++  uint32_t moltskin_synth_srflx_priority_ = 0;
++  String moltskin_synth_host_stat_id_;
++  String moltskin_synth_srflx_stat_id_;
++  String moltskin_synth_network_type_;
++  String moltskin_injected_ufrag_;
++  String moltskin_injected_candidate_block_;
++  String moltskin_injected_public_ip_;
++  String moltskin_mdns_hostname_;
++  String moltskin_synth_stun_url_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/websockets/websocket_common.cc b/third_party/blink/renderer/modules/websockets/websocket_common.cc
+index 27fe209fd3..e3519fbb40 100644
+--- a/third_party/blink/renderer/modules/websockets/websocket_common.cc
++++ b/third_party/blink/renderer/modules/websockets/websocket_common.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/websockets/websocket_common.h"
+ 
++#include "third_party/blink/public/common/moltskin_port_scan.h"
++
+ #include <stddef.h>
+ 
+ #include "base/metrics/histogram_macros.h"
+@@ -104,6 +106,20 @@ WebSocketCommon::ConnectResult WebSocketCommon::Connect(
+     return ConnectResult::kAsyncError;
+   }
+ 
++  {
++    const SecurityOrigin* origin = execution_context->GetSecurityOrigin();
++    const std::string initiator_host =
++        origin ? origin->Host().Utf8() : std::string();
++    const std::string target_host = url_.Host().Utf8();
++    const int target_port =
++        url_.HasPort() ? static_cast<int>(url_.Port())
++                       : (url_.ProtocolIs("wss") ? 443 : 80);
++    if (ShouldBlockMoltskinPortScan(initiator_host, target_host, target_port)) {
++      state_ = kClosed;
++      return ConnectResult::kAsyncError;
++    }
++  }
++
+   // Fail if not all elements in |protocols| are valid.
+   for (const String& protocol : protocols) {
+     if (!IsValidSubprotocolString(protocol)) {
+diff --git a/third_party/blink/renderer/platform/network/network_state_notifier.cc b/third_party/blink/renderer/platform/network/network_state_notifier.cc
+index ad1c85e337..e6c96f88f9 100644
+--- a/third_party/blink/renderer/platform/network/network_state_notifier.cc
++++ b/third_party/blink/renderer/platform/network/network_state_notifier.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/platform/network/network_state_notifier.h"
+ 
+ #include <array>
++#include <cmath>
+ #include <memory>
+ 
+ #include "base/synchronization/lock.h"
+@@ -34,6 +35,7 @@
+ #include "net/nqe/network_quality_estimator_params.h"
+ #include "services/network/public/cpp/client_hints.h"
+ #include "third_party/blink/public/common/client_hints/client_hints.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
+ #include "third_party/blink/public/mojom/webpreferences/web_preferences.mojom-blink.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+@@ -385,7 +387,13 @@ double NetworkStateNotifier::GetRandomMultiplier(const String& host) const {
+   if (!host)
+     return 1.0;
+ 
+-  uint32_t hash = GetHash(host) + RandomizationSalt();
++  const uint32_t moltskin_seed = GetMoltskinHardwareSeed();
++  const uint8_t salt =
++      moltskin_seed != 0
++          ? static_cast<uint8_t>(
++                1U + (MoltskinHardwareMix(moltskin_seed ^ 0x4E455431U) % 20U))
++          : RandomizationSalt();
++  uint32_t hash = GetHash(host) + salt;
+   double random_multiplier = 0.9 + static_cast<double>((hash % 21)) * 0.01;
+   DCHECK_LE(0.90, random_multiplier);
+   DCHECK_GE(1.10, random_multiplier);
+@@ -395,7 +403,15 @@ double NetworkStateNotifier::GetRandomMultiplier(const String& host) const {
+ uint32_t NetworkStateNotifier::RoundRtt(
+     const String& host,
+     const std::optional<base::TimeDelta>& rtt) const {
+-  if (!rtt.has_value()) {
++  const uint32_t moltskin_seed = GetMoltskinHardwareSeed();
++  std::optional<base::TimeDelta> effective_rtt = rtt;
++  if (moltskin_seed != 0 &&
++      (!effective_rtt.has_value() || effective_rtt->is_zero())) {
++    const uint32_t tier =
++        1U + (MoltskinHardwareMix(moltskin_seed ^ 0x4E455432U) % 3U);
++    effective_rtt = base::Milliseconds(50 * tier);
++  }
++  if (!effective_rtt.has_value()) {
+     // RTT is unavailable. So, return the fastest value.
+     return 0;
+   }
+@@ -406,10 +422,11 @@ uint32_t NetworkStateNotifier::RoundRtt(
+   constexpr auto kGranularity = base::Milliseconds(50);
+ 
+   const base::TimeDelta modified_rtt =
+-      std::min(rtt.value() * GetRandomMultiplier(host), kMaxRtt);
++      std::min(effective_rtt.value() * GetRandomMultiplier(host), kMaxRtt);
+   DCHECK_GE(modified_rtt, base::TimeDelta());
+-  return static_cast<uint32_t>(
++  const uint32_t rounded_ms = static_cast<uint32_t>(
+       modified_rtt.RoundToMultiple(kGranularity).InMilliseconds());
++  return moltskin_seed != 0 ? std::max<uint32_t>(50U, rounded_ms) : rounded_ms;
+ }
+ 
+ double NetworkStateNotifier::RoundMbps(
+@@ -420,8 +437,15 @@ double NetworkStateNotifier::RoundMbps(
+   static const size_t kBucketSize = 50;
+   static const double kMaxDownlinkKbps = 10.0 * 1000;
+ 
++  const uint32_t moltskin_seed = GetMoltskinHardwareSeed();
+   double downlink_kbps = 0;
+-  if (!downlink_mbps.has_value()) {
++  if (moltskin_seed != 0 &&
++      (!downlink_mbps.has_value() ||
++       std::abs(downlink_mbps.value() - 1.6) < 1e-6)) {
++    downlink_kbps =
++        3600.0 + static_cast<double>(
++                     MoltskinHardwareMix(moltskin_seed ^ 0x4E455433U) % 6000U);
++  } else if (!downlink_mbps.has_value()) {
+     // Throughput is unavailable. So, return the fastest value.
+     downlink_kbps = kMaxDownlinkKbps;
+   } else {

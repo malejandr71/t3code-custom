@@ -1,0 +1,34 @@
+name: Release Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_run:
+        description: "Failed manual publication run ID"
+        type: string
+        required: true
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    name: Retry only the failed publication jobs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and rerun publication
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_RUN: ${{ inputs.publish_run }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PUBLISH_RUN" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected a numeric publication run ID.' >&2
+            exit 1
+          fi
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$PUBLISH_RUN"
+          gh api "$endpoint" | jq -e '
+            .path == ".github/workflows/release.yml" and .event == "workflow_dispatch"
+            and .status == "completed" and .conclusion == "failure"
+          ' >/dev/null
+          gh api --method POST "$endpoint/rerun-failed-jobs"

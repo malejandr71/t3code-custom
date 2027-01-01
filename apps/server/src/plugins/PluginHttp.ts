@@ -32,7 +32,9 @@ import {
   type T3StoreSource,
 } from "./PluginStoreService.ts";
 import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
+import { ensureBuiltInDecepticonInstalled } from "./BuiltInDecepticon.ts";
 import { ensureBuiltInGoogleFlowInstalled } from "./BuiltInGoogleFlow.ts";
+import { ensureBuiltInMoltskinBrowserInstalled } from "./BuiltInMoltskinBrowser.ts";
 
 function parseRequestUrl(request: HttpServerRequest.HttpServerRequest): URL {
   return new URL(request.url, "http://localhost");
@@ -184,8 +186,7 @@ const installLocalRoute = HttpRouter.add(
     const config = yield* ServerConfig;
     const request = yield* HttpServerRequest.HttpServerRequest;
     const body = yield* readJsonBody(request);
-    const directoryPath =
-      typeof body.directoryPath === "string" ? body.directoryPath.trim() : "";
+    const directoryPath = typeof body.directoryPath === "string" ? body.directoryPath.trim() : "";
     if (!directoryPath) {
       return HttpServerResponse.jsonUnsafe(
         { error: "directoryPath is required." },
@@ -212,7 +213,10 @@ const pluginGetSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/plugins/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
 
     if (parts.length === 2 && parts[1] === "icon") {
       const icon = yield* Effect.promise(() => readPluginIcon(config.baseDir, parts[0]!));
@@ -250,7 +254,10 @@ const pluginPostSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/plugins/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
 
     if (parts.length === 2 && parts[1] === "toggle") {
       const body = yield* readJsonBody(request);
@@ -273,7 +280,10 @@ const pluginDeleteSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/plugins/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
 
     if (parts.length === 1 && parts[0]) {
       const catalog = yield* Effect.promise(() => removeLocalPlugin(config.baseDir, parts[0]!));
@@ -330,7 +340,10 @@ const skillsGetSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/skills/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
     if (parts.length === 2 && parts[1] === "content") {
       const data = yield* Effect.promise(() => readGlobalSkillContent(config.baseDir, parts[0]!));
       if (!data) {
@@ -350,7 +363,10 @@ const skillsPostSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/skills/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
     if (parts.length === 2 && parts[1] === "toggle") {
       const body = yield* readJsonBody(request);
       const data = yield* Effect.promise(() =>
@@ -370,7 +386,10 @@ const skillsDeleteSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/skills/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
     if (parts.length === 1 && parts[0]) {
       const data = yield* Effect.promise(() => removeStandaloneSkill(config.baseDir, parts[0]!));
       return HttpServerResponse.jsonUnsafe(data, { status: 200 });
@@ -536,7 +555,10 @@ const mcpsPostSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/mcps/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
     if (parts.length === 2 && parts[1] === "toggle") {
       const body = yield* readJsonBody(request);
       const data = yield* Effect.promise(() =>
@@ -556,7 +578,10 @@ const mcpsDeleteSubRoute = HttpRouter.add(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const pathname = parseRequestUrl(request).pathname.replace(/\/+$/, "");
     const suffix = pathname.slice("/api/mcps/".length);
-    const parts = suffix.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
+    const parts = suffix
+      .split("/")
+      .filter(Boolean)
+      .map((p) => decodeURIComponent(p));
     if (parts.length === 1 && parts[0]) {
       const data = yield* Effect.promise(() => removeCustomMcpServer(config.baseDir, parts[0]!));
       return HttpServerResponse.jsonUnsafe(data, { status: 200 });
@@ -569,12 +594,12 @@ const bootstrapBuiltInPluginsLayer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig;
     if (!process.env.VITEST) {
+      yield* Effect.promise(() => ensureBuiltInColabCliInstalled(config.baseDir).catch(() => {}));
+      yield* Effect.promise(() => ensureBuiltInGoogleFlowInstalled(config.baseDir).catch(() => {}));
       yield* Effect.promise(() =>
-        ensureBuiltInColabCliInstalled(config.baseDir).catch(() => {}),
+        ensureBuiltInMoltskinBrowserInstalled(config.baseDir).catch(() => {}),
       );
-      yield* Effect.promise(() =>
-        ensureBuiltInGoogleFlowInstalled(config.baseDir).catch(() => {}),
-      );
+      yield* Effect.promise(() => ensureBuiltInDecepticonInstalled(config.baseDir).catch(() => {}));
     }
   }),
 );

@@ -1,0 +1,2642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] WebGL, WebGL2 & WebGPU vendor/renderer/parameter parity
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h b/third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h
+new file mode 100644
+index 0000000000..213944e857
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h
+@@ -0,0 +1,482 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_MOLTSKIN_WEBGL_PARAMS_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_MOLTSKIN_WEBGL_PARAMS_H_
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/strings/string_util.h"
++#include "third_party/angle/include/GLES2/gl2.h"
++#include "third_party/angle/include/GLES2/gl2ext.h"
++#include "third_party/angle/include/GLES3/gl3.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++enum class MoltskinWebglFamily {
++  kDisabled,
++  kWindowsIntel,
++  kWindowsNvidia,
++  kWindowsAmd,
++  kMacosApple,
++  kLinuxMesa,
++  kAndroidAdreno,
++  kAndroidMali,
++  kIosApple,
++};
++
++struct MoltskinWebglHardwareProfile {
++  int max_texture_size;
++  int max_cube_map_texture_size;
++  int max_renderbuffer_size;
++  int max_vertex_attribs;
++  int max_vertex_uniform_vectors;
++  int max_varying_vectors;
++  int max_combined_texture_image_units;
++  int max_vertex_texture_image_units;
++  int max_texture_image_units;
++  int max_fragment_uniform_vectors;
++  int max_texture_max_anisotropy;
++  int max_3d_texture_size;
++  int max_array_texture_layers;
++  int max_color_attachments;
++  int max_draw_buffers;
++  int max_samples;
++  int max_uniform_buffer_bindings;
++  int max_vertex_uniform_blocks;
++  int max_fragment_uniform_blocks;
++  int max_combined_uniform_blocks;
++  int uniform_buffer_offset_alignment;
++  int max_vertex_uniform_components;
++  int max_fragment_uniform_components;
++  int max_varying_components;
++  int max_vertex_output_components;
++  int max_fragment_input_components;
++  int64_t max_uniform_block_size;
++  int64_t max_combined_vertex_uniform_components;
++  int64_t max_combined_fragment_uniform_components;
++  int max_viewport_dim;
++  float max_aliased_point_size;
++};
++
++inline MoltskinWebglFamily GetMoltskinWebglFamily() {
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd->HasSwitch(switches::kMoltskinWebglProfile)) {
++    return MoltskinWebglFamily::kDisabled;
++  }
++  const std::string raw = base::ToLowerASCII(
++      cmd->GetSwitchValueASCII(switches::kMoltskinWebglProfile));
++  if (raw == "windows-nvidia" || raw == "nvidia") {
++    return MoltskinWebglFamily::kWindowsNvidia;
++  }
++  if (raw == "windows-amd" || raw == "amd") {
++    return MoltskinWebglFamily::kWindowsAmd;
++  }
++  if (raw == "macos-apple" || raw == "macos" || raw == "apple") {
++    return MoltskinWebglFamily::kMacosApple;
++  }
++  if (raw == "linux-mesa" || raw == "linux" || raw == "mesa") {
++    return MoltskinWebglFamily::kLinuxMesa;
++  }
++  if (raw == "android-adreno" || raw == "android") {
++    return MoltskinWebglFamily::kAndroidAdreno;
++  }
++  if (raw == "android-mali") {
++    return MoltskinWebglFamily::kAndroidMali;
++  }
++  if (raw == "ios-apple" || raw == "ios") {
++    return MoltskinWebglFamily::kIosApple;
++  }
++  // Legacy "windows", "windows-intel", or empty switch value defaults to
++  // Windows ANGLE/D3D11 Intel baseline for full backward compatibility.
++  return MoltskinWebglFamily::kWindowsIntel;
++}
++
++inline bool IsMoltskinWebglProfileEnabled() {
++  return GetMoltskinWebglFamily() != MoltskinWebglFamily::kDisabled;
++}
++
++inline bool IsMoltskinWindowsWebglProfile() {
++  switch (GetMoltskinWebglFamily()) {
++    case MoltskinWebglFamily::kWindowsIntel:
++    case MoltskinWebglFamily::kWindowsNvidia:
++    case MoltskinWebglFamily::kWindowsAmd:
++      return true;
++    default:
++      return false;
++  }
++}
++
++inline const MoltskinWebglHardwareProfile& GetMoltskinWebglHardwareProfile(
++    MoltskinWebglFamily family) {
++  // Windows ANGLE/D3D11 · Intel UHD 630 / Iris Xe baseline.
++  static constexpr MoltskinWebglHardwareProfile kWindowsIntelProfile = {
++      16384, 16384, 16384, 16,   4096,  30,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     4,     24,    12,    12,     24,
++      256,   16384, 4096,  120,  120,   120,   65536, 212992, 200704, 32767,
++      1024.0f,
++  };
++  // Windows ANGLE/D3D11 · NVIDIA GeForce RTX/GTX discrete GPUs.
++  static constexpr MoltskinWebglHardwareProfile kWindowsNvidiaProfile = {
++      16384, 16384, 16384, 16,   4096,  30,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     8,     24,    12,    12,     24,
++      256,   16384, 4096,  120,  120,   120,   65536, 212992, 200704, 32767,
++      1024.0f,
++  };
++  // Windows ANGLE/D3D11 · AMD Radeon RX discrete GPUs.
++  static constexpr MoltskinWebglHardwareProfile kWindowsAmdProfile = {
++      16384, 16384, 16384, 16,   4096,  30,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     8,     24,    12,    12,     24,
++      256,   16384, 4096,  120,  120,   120,   65536, 212992, 200704, 16384,
++      1024.0f,
++  };
++  // macOS ANGLE/Metal · Apple Silicon M-series (measured on native Chromium 159).
++  static constexpr MoltskinWebglHardwareProfile kMacosAppleProfile = {
++      16384, 16384, 16384, 16,   1024,  30,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     8,     32,    16,    16,     32,
++      16,    4096,  4096,  120,  120,   120,   16384, 69632,  69632,  16384,
++      511.0f,
++  };
++  // Linux ANGLE/OpenGL-Vulkan · Mesa Intel/AMD desktop GPUs.
++  static constexpr MoltskinWebglHardwareProfile kLinuxMesaProfile = {
++      16384, 16384, 16384, 16,   4096,  32,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     8,     72,    14,    14,     28,
++      256,   16384, 4096,  128,  128,   128,   65536, 245760, 233472, 16384,
++      2047.0f,
++  };
++  // Android OpenGL ES 3.2 · Qualcomm Adreno 7xx mobile GPUs.
++  static constexpr MoltskinWebglHardwareProfile kAndroidAdrenoProfile = {
++      16384, 16384, 16384, 16,   256,   31,    32,    16,    16,     256,
++      16,    2048,  2048,  8,    8,     4,     24,    14,    14,     28,
++      256,   1024,  1024,  124,  128,   128,   65536, 230400, 230400, 16384,
++      1023.5f,
++  };
++  // Android OpenGL ES 3.2 · ARM Mali Valhall mobile GPUs.
++  static constexpr MoltskinWebglHardwareProfile kAndroidMaliProfile = {
++      8192,  8192,  8192,  16,   1024,  15,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     4,     24,    12,    12,     24,
++      256,   4096,  4096,  60,   64,    64,    65536, 200704, 200704, 8192,
++      1024.0f,
++  };
++  // iOS Metal · Apple A-series mobile GPUs.
++  static constexpr MoltskinWebglHardwareProfile kIosAppleProfile = {
++      16384, 16384, 16384, 16,   1024,  30,    32,    16,    16,     1024,
++      16,    2048,  2048,  8,    8,     4,     32,    14,    14,     28,
++      16,    4096,  4096,  120,  120,   120,   16384, 61440,  61440,  16384,
++      511.0f,
++  };
++
++  switch (family) {
++    case MoltskinWebglFamily::kWindowsNvidia:
++      return kWindowsNvidiaProfile;
++    case MoltskinWebglFamily::kWindowsAmd:
++      return kWindowsAmdProfile;
++    case MoltskinWebglFamily::kMacosApple:
++      return kMacosAppleProfile;
++    case MoltskinWebglFamily::kLinuxMesa:
++      return kLinuxMesaProfile;
++    case MoltskinWebglFamily::kAndroidAdreno:
++      return kAndroidAdrenoProfile;
++    case MoltskinWebglFamily::kAndroidMali:
++      return kAndroidMaliProfile;
++    case MoltskinWebglFamily::kIosApple:
++      return kIosAppleProfile;
++    case MoltskinWebglFamily::kWindowsIntel:
++    case MoltskinWebglFamily::kDisabled:
++    default:
++      return kWindowsIntelProfile;
++  }
++}
++
++inline std::optional<int> GetMoltskinWebglIntParameter(
++    GLenum pname,
++    bool is_webgl2 = true,
++    bool aniso_enabled = true,
++    bool draw_buffers_enabled = true) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return std::nullopt;
++  }
++  const auto& p = GetMoltskinWebglHardwareProfile(family);
++  switch (pname) {
++    case GL_MAX_TEXTURE_SIZE:
++      return p.max_texture_size;
++    case GL_MAX_CUBE_MAP_TEXTURE_SIZE:
++      return p.max_cube_map_texture_size;
++    case GL_MAX_RENDERBUFFER_SIZE:
++      return p.max_renderbuffer_size;
++    case GL_MAX_VERTEX_ATTRIBS:
++      return p.max_vertex_attribs;
++    case GL_MAX_VERTEX_UNIFORM_VECTORS:
++      return p.max_vertex_uniform_vectors;
++    case GL_MAX_VARYING_VECTORS:
++      return p.max_varying_vectors;
++    case GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS:
++      return p.max_combined_texture_image_units;
++    case GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS:
++      return p.max_vertex_texture_image_units;
++    case GL_MAX_TEXTURE_IMAGE_UNITS:
++      return p.max_texture_image_units;
++    case GL_MAX_FRAGMENT_UNIFORM_VECTORS:
++      return p.max_fragment_uniform_vectors;
++    case GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT:
++      return aniso_enabled ? std::optional<int>(p.max_texture_max_anisotropy)
++                           : std::nullopt;
++    case GL_MAX_COLOR_ATTACHMENTS:
++      return (is_webgl2 || draw_buffers_enabled)
++                 ? std::optional<int>(p.max_color_attachments)
++                 : std::nullopt;
++    case GL_MAX_DRAW_BUFFERS:
++      return (is_webgl2 || draw_buffers_enabled)
++                 ? std::optional<int>(p.max_draw_buffers)
++                 : std::nullopt;
++    case GL_MAX_3D_TEXTURE_SIZE:
++      return is_webgl2 ? std::optional<int>(p.max_3d_texture_size)
++                       : std::nullopt;
++    case GL_MAX_ARRAY_TEXTURE_LAYERS:
++      return is_webgl2 ? std::optional<int>(p.max_array_texture_layers)
++                       : std::nullopt;
++    case GL_MAX_SAMPLES:
++      return is_webgl2 ? std::optional<int>(p.max_samples) : std::nullopt;
++    case GL_MAX_UNIFORM_BUFFER_BINDINGS:
++      return is_webgl2 ? std::optional<int>(p.max_uniform_buffer_bindings)
++                       : std::nullopt;
++    case GL_MAX_VERTEX_UNIFORM_BLOCKS:
++      return is_webgl2 ? std::optional<int>(p.max_vertex_uniform_blocks)
++                       : std::nullopt;
++    case GL_MAX_FRAGMENT_UNIFORM_BLOCKS:
++      return is_webgl2 ? std::optional<int>(p.max_fragment_uniform_blocks)
++                       : std::nullopt;
++    case GL_MAX_COMBINED_UNIFORM_BLOCKS:
++      return is_webgl2 ? std::optional<int>(p.max_combined_uniform_blocks)
++                       : std::nullopt;
++    case GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT:
++      return is_webgl2 ? std::optional<int>(p.uniform_buffer_offset_alignment)
++                       : std::nullopt;
++    case GL_MAX_VERTEX_UNIFORM_COMPONENTS:
++      return is_webgl2 ? std::optional<int>(p.max_vertex_uniform_components)
++                       : std::nullopt;
++    case GL_MAX_FRAGMENT_UNIFORM_COMPONENTS:
++      return is_webgl2 ? std::optional<int>(p.max_fragment_uniform_components)
++                       : std::nullopt;
++    case GL_MAX_VARYING_COMPONENTS:
++      return is_webgl2 ? std::optional<int>(p.max_varying_components)
++                       : std::nullopt;
++    case GL_MAX_VERTEX_OUTPUT_COMPONENTS:
++      return is_webgl2 ? std::optional<int>(p.max_vertex_output_components)
++                       : std::nullopt;
++    case GL_MAX_FRAGMENT_INPUT_COMPONENTS:
++      return is_webgl2 ? std::optional<int>(p.max_fragment_input_components)
++                       : std::nullopt;
++    default:
++      return std::nullopt;
++  }
++}
++
++inline std::optional<int64_t> GetMoltskinWebglInt64Parameter(GLenum pname) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return std::nullopt;
++  }
++  const auto& p = GetMoltskinWebglHardwareProfile(family);
++  switch (pname) {
++    case GL_MAX_UNIFORM_BLOCK_SIZE:
++      return p.max_uniform_block_size;
++    case GL_MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS:
++      return p.max_combined_vertex_uniform_components;
++    case GL_MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS:
++      return p.max_combined_fragment_uniform_components;
++    default:
++      return std::nullopt;
++  }
++}
++
++inline std::optional<std::array<int32_t, 2>> GetMoltskinWebglInt2Parameter(
++    GLenum pname) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return std::nullopt;
++  }
++  if (pname == GL_MAX_VIEWPORT_DIMS) {
++    const int32_t d = GetMoltskinWebglHardwareProfile(family).max_viewport_dim;
++    return std::array<int32_t, 2>{d, d};
++  }
++  return std::nullopt;
++}
++
++inline std::optional<std::array<float, 2>> GetMoltskinWebglFloat2Parameter(
++    GLenum pname) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return std::nullopt;
++  }
++  if (pname == GL_ALIASED_LINE_WIDTH_RANGE) {
++    return std::array<float, 2>{1.0f, 1.0f};
++  }
++  if (pname == GL_ALIASED_POINT_SIZE_RANGE) {
++    const float max_pt =
++        GetMoltskinWebglHardwareProfile(family).max_aliased_point_size;
++    return std::array<float, 2>{1.0f, max_pt};
++  }
++  return std::nullopt;
++}
++
++inline std::optional<std::array<GLint, 3>> GetMoltskinShaderPrecision(
++    GLenum precision_type) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return std::nullopt;
++  }
++  const bool is_mobile = family == MoltskinWebglFamily::kAndroidAdreno ||
++                         family == MoltskinWebglFamily::kAndroidMali ||
++                         family == MoltskinWebglFamily::kIosApple;
++  switch (precision_type) {
++    case GL_LOW_FLOAT:
++    case GL_MEDIUM_FLOAT:
++      return is_mobile ? std::array<GLint, 3>{15, 15, 10}
++                       : std::array<GLint, 3>{127, 127, 23};
++    case GL_HIGH_FLOAT:
++      return std::array<GLint, 3>{127, 127, 23};
++    case GL_LOW_INT:
++    case GL_MEDIUM_INT:
++    case GL_HIGH_INT:
++      return std::array<GLint, 3>{31, 30, 0};
++    default:
++      return std::nullopt;
++  }
++}
++
++inline bool IsMoltskinWebglExtensionAllowed(const String& name) {
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  if (family == MoltskinWebglFamily::kDisabled) {
++    return true;
++  }
++  const bool is_mobile = family == MoltskinWebglFamily::kAndroidAdreno ||
++                         family == MoltskinWebglFamily::kAndroidMali ||
++                         family == MoltskinWebglFamily::kIosApple;
++  // Core WebGL1 + WebGL2 extensions shared across desktop and mobile GPUs.
++  static constexpr const char* kCommonCoreExtensions[] = {
++      "ANGLE_instanced_arrays",
++      "EXT_blend_minmax",
++      "EXT_clip_control",
++      "EXT_color_buffer_float",
++      "EXT_color_buffer_half_float",
++      "EXT_conservative_depth",
++      "EXT_depth_clamp",
++      "EXT_disjoint_timer_query",
++      "EXT_disjoint_timer_query_webgl2",
++      "EXT_float_blend",
++      "EXT_frag_depth",
++      "EXT_polygon_offset_clamp",
++      "EXT_render_snorm",
++      "EXT_shader_texture_lod",
++      "EXT_sRGB",
++      "EXT_texture_filter_anisotropic",
++      "EXT_texture_mirror_clamp_to_edge",
++      "KHR_parallel_shader_compile",
++      "NV_shader_noperspective_interpolation",
++      "OES_draw_buffers_indexed",
++      "OES_element_index_uint",
++      "OES_fbo_render_mipmap",
++      "OES_sample_variables",
++      "OES_shader_multisample_interpolation",
++      "OES_standard_derivatives",
++      "OES_texture_float",
++      "OES_texture_float_linear",
++      "OES_texture_half_float",
++      "OES_texture_half_float_linear",
++      "OES_vertex_array_object",
++      "WEBGL_blend_func_extended",
++      "WEBGL_clip_cull_distance",
++      "WEBGL_color_buffer_float",
++      "WEBGL_debug_renderer_info",
++      "WEBGL_debug_shaders",
++      "WEBGL_depth_texture",
++      "WEBGL_draw_buffers",
++      "WEBGL_lose_context",
++      "WEBGL_multi_draw",
++      "WEBGL_provoking_vertex",
++      "WEBGL_stencil_texturing",
++  };
++  for (const char* allowed : kCommonCoreExtensions) {
++    if (EqualIgnoringAsciiCase(name, allowed)) {
++      return true;
++    }
++  }
++  if (!is_mobile) {
++    // Desktop-only compressed texture & geometry extensions (never exposed on
++    // mobile Adreno/Mali/Apple iOS GPUs).
++    static constexpr const char* kDesktopOnlyExtensions[] = {
++        "EXT_texture_compression_bptc",
++        "EXT_texture_compression_rgtc",
++        "EXT_texture_norm16",
++        "WEBGL_compressed_texture_s3tc",
++        "WEBGL_compressed_texture_s3tc_srgb",
++        "WEBGL_polygon_mode",
++    };
++    for (const char* allowed : kDesktopOnlyExtensions) {
++      if (EqualIgnoringAsciiCase(name, allowed)) {
++        return true;
++      }
++    }
++  }
++  if (family == MoltskinWebglFamily::kMacosApple ||
++      family == MoltskinWebglFamily::kIosApple) {
++    static constexpr const char* kMacosAppleExtras[] = {
++        "WEBGL_compressed_texture_astc",
++        "WEBGL_compressed_texture_etc",
++        "WEBGL_compressed_texture_etc1",
++        "WEBGL_compressed_texture_pvrtc",
++        "WEBGL_render_shared_exponent",
++        "WEBGL_shader_pixel_local_storage",
++    };
++    for (const char* allowed : kMacosAppleExtras) {
++      if (EqualIgnoringAsciiCase(name, allowed)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  if (family == MoltskinWebglFamily::kAndroidAdreno ||
++      family == MoltskinWebglFamily::kAndroidMali) {
++    static constexpr const char* kAndroidMobileExtras[] = {
++        "OVR_multiview2",
++        "WEBGL_compressed_texture_astc",
++        "WEBGL_compressed_texture_etc",
++        "WEBGL_compressed_texture_etc1",
++        "WEBGL_render_shared_exponent",
++    };
++    for (const char* allowed : kAndroidMobileExtras) {
++      if (EqualIgnoringAsciiCase(name, allowed)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  if (family == MoltskinWebglFamily::kLinuxMesa) {
++    static constexpr const char* kLinuxMesaExtras[] = {
++        "OVR_multiview2",
++        "WEBGL_compressed_texture_etc",
++        "WEBGL_render_shared_exponent",
++    };
++    for (const char* allowed : kLinuxMesaExtras) {
++      if (EqualIgnoringAsciiCase(name, allowed)) {
++        return true;
++      }
++    }
++    return false;
++  }
++  // Windows ANGLE/D3D11 extras (excludes Metal/mobile ASTC/ETC/PVRTC/PLS).
++  return EqualIgnoringAsciiCase(name, "OVR_multiview2");
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGL_MOLTSKIN_WEBGL_PARAMS_H_
+diff --git a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+index e1a2649107..ff44fc1d4d 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.h"
++#include "third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h"
+ 
+ #include <memory>
+ 
+@@ -1882,6 +1883,9 @@ void WebGL2RenderingContextBase::texStorage2D(GLenum target,
+   }
+ 
+   ContextGL()->TexStorage2DEXT(target, levels, internalformat, width, height);
++  if (tex) {
++    tex->SetMoltskinBaseSize(width, height);
++  }
+ }
+ 
+ void WebGL2RenderingContextBase::texStorage3D(GLenum target,
+@@ -4847,6 +4851,24 @@ ScriptValue WebGL2RenderingContextBase::getParameter(ScriptState* script_state,
+                                                      GLenum pname) {
+   if (isContextLost())
+     return ScriptValue::CreateNull(script_state->GetIsolate());
++  if (const std::optional<int> value = GetMoltskinWebglIntParameter(
++          pname, true,
++          ExtensionEnabled(kEXTTextureFilterAnisotropicName),
++          true)) {
++    return WebGLAny(script_state, *value);
++  }
++  if (const std::optional<int64_t> value =
++          GetMoltskinWebglInt64Parameter(pname)) {
++    return WebGLAny(script_state, *value);
++  }
++  if (const std::optional<std::array<int32_t, 2>> value =
++          GetMoltskinWebglInt2Parameter(pname)) {
++    return WebGLAny(script_state, DOMInt32Array::Create(*value));
++  }
++  if (const std::optional<std::array<float, 2>> value =
++          GetMoltskinWebglFloat2Parameter(pname)) {
++    return WebGLAny(script_state, DOMFloat32Array::Create(*value));
++  }
+   switch (pname) {
+     case GL_SHADING_LANGUAGE_VERSION: {
+       return WebGLAny(
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc b/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc
+index 0871be88f2..b51769c868 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.cc
+@@ -25,6 +25,9 @@
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_renderer_info.h"
+ 
++#include "base/command_line.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++
+ namespace blink {
+ 
+ WebGLDebugRendererInfo::WebGLDebugRendererInfo(
+@@ -37,7 +40,8 @@ WebGLExtensionName WebGLDebugRendererInfo::GetName() const {
+ }
+ 
+ bool WebGLDebugRendererInfo::Supported(WebGLRenderingContextBase*) {
+-  return true;
++  return !base::CommandLine::ForCurrentProcess()->HasSwitch(
++      switches::kMoltskinBlockWebGLDebugInfo);
+ }
+ 
+ const char* WebGLDebugRendererInfo::ExtensionName() {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc b/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
+index 0bd94e997d..e65a86f53f 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_debug_shaders.cc
+@@ -25,13 +25,1120 @@
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_debug_shaders.h"
+ 
++#include <algorithm>
++#include <cctype>
++#include <set>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
+ #include "third_party/blink/renderer/modules/webgl/gl_string_query.h"
++#include "third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_shader.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+ 
+ namespace blink {
+ 
++namespace {
++
++bool IsIdentChar(char c) {
++  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++         (c >= '0' && c <= '9') || c == '_';
++}
++
++bool IsIdentStart(char c) {
++  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
++}
++
++const char* MapGlslTypeToHlsl(const std::string& glsl_type) {
++  if (glsl_type == "float") return "float";
++  if (glsl_type == "vec2") return "float2";
++  if (glsl_type == "vec3") return "float3";
++  if (glsl_type == "vec4") return "float4";
++  if (glsl_type == "int") return "int";
++  if (glsl_type == "ivec2") return "int2";
++  if (glsl_type == "ivec3") return "int3";
++  if (glsl_type == "ivec4") return "int4";
++  if (glsl_type == "uint") return "uint";
++  if (glsl_type == "uvec2") return "uint2";
++  if (glsl_type == "uvec3") return "uint3";
++  if (glsl_type == "uvec4") return "uint4";
++  if (glsl_type == "bool") return "bool";
++  if (glsl_type == "bvec2") return "bool2";
++  if (glsl_type == "bvec3") return "bool3";
++  if (glsl_type == "bvec4") return "bool4";
++  if (glsl_type == "mat2") return "float2x2";
++  if (glsl_type == "mat3") return "float3x3";
++  if (glsl_type == "mat4") return "float4x4";
++  if (glsl_type == "sampler2D") return "Texture2D";
++  if (glsl_type == "samplerCube") return "TextureCube";
++  return nullptr;
++}
++
++bool IsSamplerHlslType(const std::string& hlsl_type) {
++  return hlsl_type == "Texture2D" || hlsl_type == "TextureCube";
++}
++
++struct ShaderDecl {
++  std::string qualifier;
++  std::string hlsl_type;
++  std::string name;
++};
++
++std::string StripCommentsAndPreprocessor(const std::string& src) {
++  std::string out;
++  out.reserve(src.size());
++  size_t i = 0;
++  const size_t n = src.size();
++  while (i < n) {
++    if (src[i] == '/' && i + 1 < n && src[i + 1] == '/') {
++      while (i < n && src[i] != '\n') ++i;
++      continue;
++    }
++    if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') {
++      i += 2;
++      while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) ++i;
++      i = std::min(i + 2, n);
++      out.push_back(' ');
++      continue;
++    }
++    if (src[i] == '#') {
++      while (i < n && src[i] != '\n') ++i;
++      continue;
++    }
++    out.push_back(src[i++]);
++  }
++  return out;
++}
++
++std::vector<std::string> TokenizeShaderHeader(const std::string& clean_src) {
++  std::vector<std::string> tokens;
++  size_t i = 0;
++  const size_t n = clean_src.size();
++  while (i < n) {
++    if (IsIdentChar(clean_src[i])) {
++      size_t start = i;
++      while (i < n && IsIdentChar(clean_src[i])) ++i;
++      tokens.emplace_back(clean_src.substr(start, i - start));
++      continue;
++    }
++    if (clean_src[i] == ';' || clean_src[i] == '{' || clean_src[i] == '}' ||
++        clean_src[i] == '(' || clean_src[i] == ')' || clean_src[i] == ',') {
++      tokens.emplace_back(1, clean_src[i]);
++    }
++    ++i;
++  }
++  return tokens;
++}
++
++std::vector<ShaderDecl> ExtractShaderDecls(const std::string& clean_src,
++                                           const std::string& metal_utf8) {
++  std::vector<ShaderDecl> out;
++  std::set<std::string> seen_names;
++  std::vector<std::string> toks = TokenizeShaderHeader(clean_src);
++  int brace_depth = 0;
++  for (size_t i = 0; i < toks.size(); ++i) {
++    if (toks[i] == "{") {
++      ++brace_depth;
++      continue;
++    }
++    if (toks[i] == "}") {
++      if (brace_depth > 0) --brace_depth;
++      continue;
++    }
++    if (brace_depth != 0) continue;
++    // Skip layout(...) prefix before in/out/uniform.
++    if (toks[i] == "layout" && i + 1 < toks.size() && toks[i + 1] == "(") {
++      int pdepth = 0;
++      while (i < toks.size()) {
++        if (toks[i] == "(") ++pdepth;
++        else if (toks[i] == ")") {
++          --pdepth;
++          if (pdepth <= 0) break;
++        }
++        ++i;
++      }
++      continue;
++    }
++    const std::string& q = toks[i];
++    if (q != "uniform" && q != "attribute" && q != "in" && q != "varying" &&
++        q != "out") {
++      continue;
++    }
++    size_t j = i + 1;
++    while (j < toks.size() &&
++           (toks[j] == "lowp" || toks[j] == "mediump" || toks[j] == "highp" ||
++            toks[j] == "flat" || toks[j] == "smooth" ||
++            toks[j] == "centroid" || toks[j] == "invariant")) {
++      ++j;
++    }
++    if (j + 1 >= toks.size()) continue;
++    const char* mapped = MapGlslTypeToHlsl(toks[j]);
++    if (!mapped) continue;
++    const std::string& ident = toks[j + 1];
++    if (ident.empty() || !IsIdentStart(ident[0]) || seen_names.count(ident)) {
++      continue;
++    }
++    // Respect ANGLE dead-variable elimination when Metal output already pruned
++    // unused symbols (keep samplers and varyings/outputs when referenced).
++    if (!metal_utf8.empty() &&
++        metal_utf8.find("_u" + ident) == std::string::npos &&
++        metal_utf8.find(ident) == std::string::npos) {
++      continue;
++    }
++    seen_names.insert(ident);
++    out.push_back({q, mapped, ident});
++    if (out.size() >= 24) break;
++  }
++  return out;
++}
++
++std::string ExtractMainBody(const std::string& clean_src) {
++  size_t pos = 0;
++  while (pos < clean_src.size()) {
++    size_t found = clean_src.find("main", pos);
++    if (found == std::string::npos) return "";
++    bool left_ok = (found == 0 || !IsIdentChar(clean_src[found - 1]));
++    bool right_ok = (found + 4 >= clean_src.size() ||
++                     !IsIdentChar(clean_src[found + 4]));
++    if (left_ok && right_ok) {
++      size_t p = found + 4;
++      while (p < clean_src.size() &&
++             std::isspace(static_cast<unsigned char>(clean_src[p]))) {
++        ++p;
++      }
++      if (p < clean_src.size() && clean_src[p] == '(') {
++        size_t close_p = clean_src.find(')', p);
++        if (close_p != std::string::npos) {
++          size_t brace = close_p + 1;
++          while (brace < clean_src.size() &&
++                 std::isspace(static_cast<unsigned char>(clean_src[brace]))) {
++            ++brace;
++          }
++          if (brace < clean_src.size() && clean_src[brace] == '{') {
++            int depth = 0;
++            size_t end = brace;
++            while (end < clean_src.size()) {
++              if (clean_src[end] == '{') ++depth;
++              else if (clean_src[end] == '}') {
++                --depth;
++                if (depth == 0) {
++                  return clean_src.substr(brace + 1, end - brace - 1);
++                }
++              }
++              ++end;
++            }
++          }
++        }
++      }
++    }
++    pos = found + 4;
++  }
++  return "";
++}
++
++std::string TrimAscii(const std::string& s) {
++  size_t b = 0;
++  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
++  size_t e = s.size();
++  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
++  return s.substr(b, e - b);
++}
++
++// Conservative GLSL->HLSL token translator for straight-line statements inside
++// main(). Returns empty string if the statement contains unsupported control
++// flow or helper calls so the caller can fall back to a guaranteed-valid HLSL
++// expression referencing the declared shader inputs and uniforms.
++std::string TranslateGlslStatementToHlsl(
++    const std::string& stmt,
++    const std::unordered_map<std::string, std::string>& symbol_map,
++    const std::set<std::string>& sampler_names,
++    const std::set<std::string>& local_vars,
++    bool is_vertex) {
++  static constexpr std::pair<const char*, const char*> kTypeAndBuiltinMap[] = {
++      {"vec2", "float2"},        {"vec3", "float3"},
++      {"vec4", "float4"},        {"ivec2", "int2"},
++      {"ivec3", "int3"},         {"ivec4", "int4"},
++      {"uvec2", "uint2"},        {"uvec3", "uint3"},
++      {"uvec4", "uint4"},        {"bvec2", "bool2"},
++      {"bvec3", "bool3"},        {"bvec4", "bool4"},
++      {"mat2", "float2x2"},      {"mat3", "float3x3"},
++      {"mat4", "float4x4"},      {"mix", "lerp"},
++      {"fract", "frac"},         {"inversesqrt", "rsqrt"},
++      {"dFdx", "ddx"},           {"dFdy", "ddy"},
++      {"mod", "fmod"},
++  };
++  static constexpr const char* kAllowedBuiltins[] = {
++      "float",      "int",         "uint",      "bool",         "const",
++      "sin",        "cos",         "tan",       "asin",         "acos",
++      "atan",       "pow",         "exp",       "log",          "exp2",
++      "log2",       "sqrt",        "abs",       "sign",         "floor",
++      "ceil",       "min",         "max",       "clamp",        "step",
++      "smoothstep", "length",      "distance",  "dot",          "cross",
++      "normalize",  "reflect",     "refract",   "radians",      "degrees",
++      "true",       "false",       "gl_Position", "gl_FragColor",
++      "gl_FragCoord", "gl_PointSize",
++  };
++  auto find_mapped_builtin = [](const std::string& name) -> const char* {
++    for (const auto& entry : kTypeAndBuiltinMap) {
++      if (name == entry.first) return entry.second;
++    }
++    return nullptr;
++  };
++  auto is_allowed_builtin = [](const std::string& name) -> bool {
++    for (const char* entry : kAllowedBuiltins) {
++      if (name == entry) return true;
++    }
++    return false;
++  };
++
++  // Reject compound blocks/loops/conditionals/ternary complexity or indexing
++  // that could yield invalid HLSL without a full AST.
++  if (stmt.find('{') != std::string::npos ||
++      stmt.find('}') != std::string::npos ||
++      stmt.find('[') != std::string::npos ||
++      stmt.find('?') != std::string::npos) {
++    return "";
++  }
++
++  std::string out;
++  out.reserve(stmt.size() + 32);
++  size_t i = 0;
++  const size_t n = stmt.size();
++  while (i < n) {
++    if (IsIdentStart(stmt[i])) {
++      size_t start = i;
++      while (i < n && IsIdentChar(stmt[i])) ++i;
++      std::string tok = stmt.substr(start, i - start);
++      const bool after_dot = (!out.empty() && out.back() == '.');
++      if (after_dot) {
++        out.append(tok);
++        continue;
++      }
++      if (tok == "if" || tok == "for" || tok == "while" || tok == "switch" ||
++          tok == "return" || tok == "discard" || tok == "struct") {
++        return "";
++      }
++      if (tok == "lowp" || tok == "mediump" || tok == "highp") {
++        continue;
++      }
++      // Translate texture2D(sampler, uv) / texture(sampler, uv) into HLSL
++      // Sample() call on the matching Texture2D/SamplerState pair.
++      if (tok == "texture2D" || tok == "texture" || tok == "textureCube") {
++        size_t p = i;
++        while (p < n && std::isspace(static_cast<unsigned char>(stmt[p]))) ++p;
++        if (p >= n || stmt[p] != '(') return "";
++        ++p;
++        while (p < n && std::isspace(static_cast<unsigned char>(stmt[p]))) ++p;
++        size_t s_start = p;
++        while (p < n && IsIdentChar(stmt[p])) ++p;
++        std::string sampler_tok = stmt.substr(s_start, p - s_start);
++        if (!sampler_names.count(sampler_tok)) return "";
++        while (p < n && std::isspace(static_cast<unsigned char>(stmt[p]))) ++p;
++        if (p >= n || stmt[p] != ',') return "";
++        ++p;
++        out.append("_");
++        out.append(sampler_tok);
++        out.append(".Sample(sampler_");
++        out.append(sampler_tok);
++        out.append(", ");
++        i = p;
++        continue;
++      }
++      if (tok == "atan") {
++        // GLSL atan(x) maps to HLSL atan(x); 2-arg GLSL atan(y, x) maps to HLSL atan2(y, x).
++        size_t p = i;
++        while (p < n && std::isspace(static_cast<unsigned char>(stmt[p]))) ++p;
++        bool has_two_args = false;
++        if (p < n && stmt[p] == '(') {
++          int depth = 1;
++          ++p;
++          while (p < n && depth > 0) {
++            if (stmt[p] == '(') {
++              ++depth;
++            } else if (stmt[p] == ')') {
++              --depth;
++            } else if (stmt[p] == ',' && depth == 1) {
++              has_two_args = true;
++              break;
++            }
++            ++p;
++          }
++        }
++        out.append(has_two_args ? "atan2" : "atan");
++        continue;
++      }
++      if (tok == "gl_FragCoord") {
++        if (is_vertex) return "";
++        out.append("input.dx_Position");
++        continue;
++      }
++      if (tok == "gl_FragColor") {
++        if (is_vertex) return "";
++        out.append("gl_Color0");
++        continue;
++      }
++      if (auto it = symbol_map.find(tok); it != symbol_map.end()) {
++        out.append(it->second);
++        continue;
++      }
++      if (const char* mapped = find_mapped_builtin(tok)) {
++        out.append(mapped);
++        continue;
++      }
++      if (local_vars.count(tok) || is_allowed_builtin(tok)) {
++        out.append(tok);
++        continue;
++      }
++      // Unknown helper function or undeclared symbol: abort statement
++      // translation and fall back to structured interface wiring.
++      return "";
++    }
++    out.push_back(stmt[i++]);
++  }
++  return TrimAscii(out);
++}
++
++std::string PromoteExprToFloat4(const std::string& expr,
++                                const std::string& hlsl_type) {
++  if (hlsl_type == "float4") return expr;
++  if (hlsl_type == "float3") return "float4(" + expr + ", 1.0)";
++  if (hlsl_type == "float2") return "float4(" + expr + ", 0.0, 1.0)";
++  if (hlsl_type == "float") return "float4(" + expr + ", " + expr + ", " + expr + ", 1.0)";
++  if (hlsl_type == "int" || hlsl_type == "uint") {
++    return "float4(float(" + expr + "), 0.0, 0.0, 1.0)";
++  }
++  return "float4(0.0, 0.0, 0.0, 1.0)";
++}
++
++std::string ZeroInitForHlslType(const std::string& hlsl_type) {
++  if (hlsl_type == "float") return "0.0";
++  if (hlsl_type == "float2") return "float2(0.0, 0.0)";
++  if (hlsl_type == "float3") return "float3(0.0, 0.0, 0.0)";
++  if (hlsl_type == "float4") return "float4(0.0, 0.0, 0.0, 1.0)";
++  return "(" + hlsl_type + ")0";
++}
++
++String BuildDynamicD3D11Hlsl(WebGLShader* shader,
++                             const String& metal_translated) {
++  const std::string clean_src =
++      StripCommentsAndPreprocessor(shader->Source().Utf8());
++  const std::vector<ShaderDecl> decls =
++      ExtractShaderDecls(clean_src, metal_translated.Utf8());
++  const bool is_vertex = shader->GetType() == GL_VERTEX_SHADER;
++
++  std::vector<ShaderDecl> uniforms;
++  std::vector<ShaderDecl> samplers;
++  std::vector<ShaderDecl> inputs;
++  std::vector<ShaderDecl> outputs;
++  std::unordered_map<std::string, std::string> symbol_map;
++  std::set<std::string> sampler_names;
++
++  for (const auto& d : decls) {
++    if (d.qualifier == "uniform") {
++      if (IsSamplerHlslType(d.hlsl_type)) {
++        samplers.push_back(d);
++        sampler_names.insert(d.name);
++        symbol_map[d.name] = "_" + d.name;
++      } else {
++        uniforms.push_back(d);
++        symbol_map[d.name] = "_" + d.name;
++      }
++    } else if (is_vertex &&
++               (d.qualifier == "attribute" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      symbol_map[d.name] = "input._" + d.name;
++    } else if (is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "out")) {
++      outputs.push_back(d);
++      symbol_map[d.name] = "output._" + d.name;
++    } else if (!is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      symbol_map[d.name] = "input._" + d.name;
++    } else if (!is_vertex && d.qualifier == "out") {
++      outputs.push_back(d);
++      symbol_map[d.name] = "output._" + d.name;
++    }
++  }
++
++  // Extract and conservatively translate straight-line statements from main().
++  const std::string main_body = ExtractMainBody(clean_src);
++  std::vector<std::string> translated_stmts;
++  std::set<std::string> local_vars;
++  bool wrote_primary_output = false;
++  if (!main_body.empty()) {
++    size_t start = 0;
++    while (start < main_body.size()) {
++      size_t semi = main_body.find(';', start);
++      if (semi == std::string::npos) break;
++      std::string raw_stmt = TrimAscii(main_body.substr(start, semi - start));
++      start = semi + 1;
++      if (raw_stmt.empty()) continue;
++
++      // Record local variable name if this statement is a typed declaration
++      // like "vec3 col = ..." or "const float a = ...".
++      std::vector<std::string> stoks = TokenizeShaderHeader(raw_stmt);
++      size_t ti = 0;
++      while (ti < stoks.size() &&
++             (stoks[ti] == "const" || stoks[ti] == "lowp" ||
++              stoks[ti] == "mediump" || stoks[ti] == "highp")) {
++        ++ti;
++      }
++      if (ti + 1 < stoks.size() && MapGlslTypeToHlsl(stoks[ti]) != nullptr &&
++          IsIdentStart(stoks[ti + 1][0]) &&
++          !symbol_map.count(stoks[ti + 1])) {
++        local_vars.insert(stoks[ti + 1]);
++      }
++
++      std::string hlsl_stmt = TranslateGlslStatementToHlsl(
++          raw_stmt, symbol_map, sampler_names, local_vars, is_vertex);
++      if (hlsl_stmt.empty()) {
++        translated_stmts.clear();
++        wrote_primary_output = false;
++        break;
++      }
++      if (is_vertex && hlsl_stmt.find("gl_Position") != std::string::npos) {
++        wrote_primary_output = true;
++      }
++      if (!is_vertex &&
++          (hlsl_stmt.find("gl_Color0") != std::string::npos ||
++           (!outputs.empty() &&
++            hlsl_stmt.find("output._" + outputs[0].name) !=
++                std::string::npos))) {
++        wrote_primary_output = true;
++      }
++      translated_stmts.push_back(hlsl_stmt + ";");
++      if (translated_stmts.size() >= 24) {
++        break;
++      }
++    }
++  }
++
++  StringBuilder sb;
++  sb.Append("// INITIAL HLSL END\n\n");
++  sb.Append("#pragma warning(disable: 3556 3571)\n\n");
++
++  if (!uniforms.empty()) {
++    sb.Append("// Uniforms\n\ncbuffer _Globals : register(b0)\n{\n");
++    for (const auto& d : uniforms) {
++      sb.Append("    ");
++      sb.Append(d.hlsl_type.c_str());
++      sb.Append(" _");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    }
++    sb.Append("};\n\n");
++  }
++
++  for (size_t s_idx = 0; s_idx < samplers.size(); ++s_idx) {
++    sb.Append(samplers[s_idx].hlsl_type.c_str());
++    sb.Append(" _");
++    sb.Append(samplers[s_idx].name.c_str());
++    sb.Append(" : register(t");
++    sb.AppendNumber(s_idx);
++    sb.Append(");\nSamplerState sampler_");
++    sb.Append(samplers[s_idx].name.c_str());
++    sb.Append(" : register(s");
++    sb.AppendNumber(s_idx);
++    sb.Append(");\n");
++  }
++  if (!samplers.empty()) {
++    sb.Append("\n");
++  }
++
++  if (is_vertex) {
++    sb.Append(
++        "cbuffer DriverConstants : register(b1)\n{\n"
++        "    float4 dx_ViewAdjust : packoffset(c1);\n"
++        "    float2 dx_ViewCoords : packoffset(c2);\n"
++        "    float2 dx_ViewScale  : packoffset(c3);\n"
++        "};\n\n");
++    if (!inputs.empty()) {
++      sb.Append("struct VS_INPUT\n{\n");
++      for (size_t idx = 0; idx < inputs.size(); ++idx) {
++        sb.Append("    ");
++        sb.Append(inputs[idx].hlsl_type.c_str());
++        sb.Append(" _");
++        sb.Append(inputs[idx].name.c_str());
++        sb.Append(" : TEXCOORD");
++        sb.AppendNumber(idx);
++        sb.Append(";\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct VS_OUTPUT\n{\n");
++    for (size_t idx = 0; idx < outputs.size(); ++idx) {
++      sb.Append("    ");
++      sb.Append(outputs[idx].hlsl_type.c_str());
++      sb.Append(" _");
++      sb.Append(outputs[idx].name.c_str());
++      sb.Append(" : TEXCOORD");
++      sb.AppendNumber(idx);
++      sb.Append(";\n");
++    }
++    sb.Append("    float4 gl_Position : SV_Position;\n};\n\n");
++    sb.Append(!inputs.empty() ? "VS_OUTPUT main(VS_INPUT input)\n{\n"
++                              : "VS_OUTPUT main()\n{\n");
++    sb.Append("    VS_OUTPUT output;\n");
++    sb.Append("    float4 gl_Position = float4(0.0, 0.0, 0.0, 1.0);\n");
++    for (const auto& d : outputs) {
++      sb.Append("    output._");
++      sb.Append(d.name.c_str());
++      sb.Append(" = ");
++      sb.Append(ZeroInitForHlslType(d.hlsl_type).c_str());
++      sb.Append(";\n");
++    }
++    if (!translated_stmts.empty() && wrote_primary_output) {
++      for (const auto& stmt : translated_stmts) {
++        sb.Append("    ");
++        sb.Append(stmt.c_str());
++        sb.Append("\n");
++      }
++    } else {
++      // Structured fallback: wire declared inputs/uniforms into gl_Position
++      // and varyings so distinct shaders never collapse to an identical shell.
++      for (const auto& out_d : outputs) {
++        for (const auto& in_d : inputs) {
++          if (in_d.hlsl_type == out_d.hlsl_type) {
++            sb.Append("    output._");
++            sb.Append(out_d.name.c_str());
++            sb.Append(" = input._");
++            sb.Append(in_d.name.c_str());
++            sb.Append(";\n");
++            break;
++          }
++        }
++      }
++      if (!inputs.empty()) {
++        sb.Append("    gl_Position = ");
++        sb.Append(PromoteExprToFloat4("input._" + inputs[0].name,
++                                      inputs[0].hlsl_type)
++                      .c_str());
++        sb.Append(";\n");
++      }
++      for (const auto& u : uniforms) {
++        if (u.hlsl_type == "float4x4") {
++          sb.Append("    gl_Position = mul(gl_Position, _");
++          sb.Append(u.name.c_str());
++          sb.Append(");\n");
++          break;
++        }
++      }
++    }
++    sb.Append(
++        "    gl_Position.x = gl_Position.x * dx_ViewScale.x;\n"
++        "    gl_Position.y = gl_Position.y * dx_ViewScale.y;\n"
++        "    output.gl_Position.x = gl_Position.x * dx_ViewAdjust.z + "
++        "gl_Position.w * dx_ViewAdjust.x;\n"
++        "    output.gl_Position.y = -(gl_Position.y * dx_ViewAdjust.w + "
++        "gl_Position.w * dx_ViewAdjust.y);\n"
++        "    output.gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n"
++        "    output.gl_Position.w = gl_Position.w;\n"
++        "    return output;\n"
++        "}\n");
++  } else {
++    sb.Append(
++        "cbuffer DriverConstants : register(b1)\n{\n"
++        "    float3 dx_DepthRange : packoffset(c0);\n"
++        "};\n\n");
++    const bool has_ps_input = !inputs.empty() ||
++                              clean_src.find("gl_FragCoord") !=
++                                  std::string::npos;
++    if (has_ps_input) {
++      sb.Append("struct PS_INPUT\n{\n");
++      sb.Append("    float4 dx_Position : SV_Position;\n");
++      for (size_t idx = 0; idx < inputs.size(); ++idx) {
++        sb.Append("    ");
++        sb.Append(inputs[idx].hlsl_type.c_str());
++        sb.Append(" _");
++        sb.Append(inputs[idx].name.c_str());
++        sb.Append(" : TEXCOORD");
++        sb.AppendNumber(idx);
++        sb.Append(";\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct PS_OUTPUT\n{\n");
++    if (!outputs.empty()) {
++      for (size_t idx = 0; idx < outputs.size(); ++idx) {
++        sb.Append("    ");
++        sb.Append(outputs[idx].hlsl_type.c_str());
++        sb.Append(" _");
++        sb.Append(outputs[idx].name.c_str());
++        sb.Append(" : SV_Target");
++        sb.AppendNumber(idx);
++        sb.Append(";\n");
++      }
++    } else {
++      sb.Append("    float4 gl_Color0 : SV_Target0;\n");
++    }
++    sb.Append("};\n\n");
++    sb.Append(has_ps_input ? "PS_OUTPUT main(PS_INPUT input)\n{\n"
++                           : "PS_OUTPUT main()\n{\n");
++    sb.Append("    PS_OUTPUT output;\n");
++    if (outputs.empty()) {
++      sb.Append("    float4 gl_Color0 = float4(0.0, 0.0, 0.0, 1.0);\n");
++    } else {
++      for (const auto& d : outputs) {
++        sb.Append("    output._");
++        sb.Append(d.name.c_str());
++        sb.Append(" = ");
++        sb.Append(ZeroInitForHlslType(d.hlsl_type).c_str());
++        sb.Append(";\n");
++      }
++    }
++    if (!translated_stmts.empty() && wrote_primary_output) {
++      for (const auto& stmt : translated_stmts) {
++        sb.Append("    ");
++        sb.Append(stmt.c_str());
++        sb.Append("\n");
++      }
++    } else {
++      // Structured fallback: synthesize a valid color expression from declared
++      // samplers, varyings, or uniforms so each fragment shader stays distinct.
++      std::string color_expr;
++      if (!samplers.empty() && !inputs.empty() &&
++          inputs[0].hlsl_type == "float2") {
++        color_expr = "_" + samplers[0].name + ".Sample(sampler_" +
++                     samplers[0].name + ", input._" + inputs[0].name + ")";
++      } else if (!inputs.empty()) {
++        color_expr =
++            PromoteExprToFloat4("input._" + inputs[0].name, inputs[0].hlsl_type);
++      } else if (!uniforms.empty()) {
++        color_expr = PromoteExprToFloat4("_" + uniforms[0].name,
++                                         uniforms[0].hlsl_type);
++      }
++      if (!color_expr.empty()) {
++        if (outputs.empty()) {
++          sb.Append("    gl_Color0 = ");
++          sb.Append(color_expr.c_str());
++          sb.Append(";\n");
++        } else {
++          sb.Append("    output._");
++          sb.Append(outputs[0].name.c_str());
++          sb.Append(" = ");
++          sb.Append(color_expr.c_str());
++          sb.Append(";\n");
++        }
++      }
++    }
++    if (outputs.empty()) {
++      sb.Append("    output.gl_Color0 = gl_Color0;\n");
++    }
++    sb.Append("    return output;\n}\n");
++  }
++  return sb.ToString();
++}
++
++const char* MapHlslTypeToMsl(const std::string& hlsl_type) {
++  if (hlsl_type == "float") return "float";
++  if (hlsl_type == "float2") return "float2";
++  if (hlsl_type == "float3") return "float3";
++  if (hlsl_type == "float4") return "float4";
++  if (hlsl_type == "int") return "int";
++  if (hlsl_type == "int2") return "int2";
++  if (hlsl_type == "int3") return "int3";
++  if (hlsl_type == "int4") return "int4";
++  if (hlsl_type == "uint") return "uint";
++  if (hlsl_type == "uint2") return "uint2";
++  if (hlsl_type == "uint3") return "uint3";
++  if (hlsl_type == "uint4") return "uint4";
++  if (hlsl_type == "bool") return "bool";
++  if (hlsl_type == "bool2") return "bool2";
++  if (hlsl_type == "bool3") return "bool3";
++  if (hlsl_type == "bool4") return "bool4";
++  if (hlsl_type == "float2x2") return "float2x2";
++  if (hlsl_type == "float3x3") return "float3x3";
++  if (hlsl_type == "float4x4") return "float4x4";
++  if (hlsl_type == "Texture2D") return "texture2d<float>";
++  if (hlsl_type == "TextureCube") return "texturecube<float>";
++  return "float4";
++}
++
++const char* MapHlslTypeToGlsl(const std::string& hlsl_type) {
++  if (hlsl_type == "float") return "float";
++  if (hlsl_type == "float2") return "vec2";
++  if (hlsl_type == "float3") return "vec3";
++  if (hlsl_type == "float4") return "vec4";
++  if (hlsl_type == "int") return "int";
++  if (hlsl_type == "int2") return "ivec2";
++  if (hlsl_type == "int3") return "ivec3";
++  if (hlsl_type == "int4") return "ivec4";
++  if (hlsl_type == "uint") return "uint";
++  if (hlsl_type == "uint2") return "uvec2";
++  if (hlsl_type == "uint3") return "uvec3";
++  if (hlsl_type == "uint4") return "uvec4";
++  if (hlsl_type == "bool") return "bool";
++  if (hlsl_type == "bool2") return "bvec2";
++  if (hlsl_type == "bool3") return "bvec3";
++  if (hlsl_type == "bool4") return "bvec4";
++  if (hlsl_type == "float2x2") return "mat2";
++  if (hlsl_type == "float3x3") return "mat3";
++  if (hlsl_type == "float4x4") return "mat4";
++  if (hlsl_type == "Texture2D") return "sampler2D";
++  if (hlsl_type == "TextureCube") return "samplerCube";
++  return "vec4";
++}
++
++// Synthesize authentic ANGLE Metal Shading Language (MSL) when a non-Apple host
++// (Windows D3D11 / Linux OpenGL) spoofs a macOS or iOS Apple GPU (#129-2).
++String BuildDynamicMetalMsl(WebGLShader* shader,
++                            const String& native_translated) {
++  const std::string clean_src =
++      StripCommentsAndPreprocessor(shader->Source().Utf8());
++  const std::vector<ShaderDecl> decls =
++      ExtractShaderDecls(clean_src, native_translated.Utf8());
++  const bool is_vertex = shader->GetType() == GL_VERTEX_SHADER;
++
++  std::vector<ShaderDecl> uniforms;
++  std::vector<ShaderDecl> samplers;
++  std::vector<ShaderDecl> inputs;
++  std::vector<ShaderDecl> outputs;
++  for (const auto& d : decls) {
++    if (d.qualifier == "uniform") {
++      if (IsSamplerHlslType(d.hlsl_type)) {
++        samplers.push_back(d);
++      } else {
++        uniforms.push_back(d);
++      }
++    } else if (is_vertex &&
++               (d.qualifier == "attribute" || d.qualifier == "in")) {
++      inputs.push_back(d);
++    } else if (is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "out")) {
++      outputs.push_back(d);
++    } else if (!is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "in")) {
++      inputs.push_back(d);
++    } else if (!is_vertex && d.qualifier == "out") {
++      outputs.push_back(d);
++    }
++  }
++
++  StringBuilder sb;
++  sb.Append("#include <metal_stdlib>\nusing namespace metal;\n\n");
++  sb.Append("struct ANGLE_DriverUniforms\n{\n");
++  sb.Append("  float4 viewport;\n");
++  sb.Append("  float2 halfRenderArea;\n");
++  sb.Append("  float2 flipXY;\n");
++  sb.Append("  float2 negFlipXY;\n");
++  sb.Append("  uint clipDistancesEnabled;\n");
++  sb.Append("};\n\n");
++
++  if (!uniforms.empty()) {
++    sb.Append("struct ANGLE_UserUniforms\n{\n");
++    for (const auto& u : uniforms) {
++      sb.Append("  ");
++      sb.Append(MapHlslTypeToMsl(u.hlsl_type));
++      sb.Append(" _u");
++      sb.Append(u.name.c_str());
++      sb.Append(";\n");
++    }
++    sb.Append("};\n\n");
++  }
++
++  if (is_vertex) {
++    if (!inputs.empty()) {
++      sb.Append("struct ANGLE_VertexIn\n{\n");
++      for (size_t i = 0; i < inputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(inputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(inputs[i].name.c_str());
++        sb.Append(" [[attribute(");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct ANGLE_VertexOut\n{\n");
++    for (size_t i = 0; i < outputs.size(); ++i) {
++      sb.Append("  ");
++      sb.Append(MapHlslTypeToMsl(outputs[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(outputs[i].name.c_str());
++      sb.Append(" [[user(locn");
++      sb.AppendNumber(i);
++      sb.Append(")]];\n");
++    }
++    sb.Append("  float4 gl_Position [[position]];\n};\n\n");
++    sb.Append("vertex ANGLE_VertexOut main0(");
++    bool first_param = true;
++    if (!inputs.empty()) {
++      sb.Append("ANGLE_VertexIn ANGLE_vertexIn [[stage_in]]");
++      first_param = false;
++    }
++    if (!uniforms.empty()) {
++      if (!first_param) sb.Append(", ");
++      sb.Append("constant ANGLE_UserUniforms& ANGLE_userUniforms [[buffer(1)]]");
++      first_param = false;
++    }
++    if (!first_param) sb.Append(", ");
++    sb.Append("constant ANGLE_DriverUniforms& ANGLE_driverUniforms [[buffer(0)]]");
++    for (size_t i = 0; i < samplers.size(); ++i) {
++      sb.Append(", ");
++      sb.Append(MapHlslTypeToMsl(samplers[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append(" [[texture(");
++      sb.AppendNumber(i);
++      sb.Append(")]], sampler _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append("_sampler [[sampler(");
++      sb.AppendNumber(i);
++      sb.Append(")]]");
++    }
++    sb.Append(")\n{\n  ANGLE_VertexOut ANGLE_vertexOut = {};\n");
++    if (!inputs.empty()) {
++      sb.Append("  float4 ANGLE_pos = ");
++      sb.Append(PromoteExprToFloat4("ANGLE_vertexIn._u" + inputs[0].name,
++                                    inputs[0].hlsl_type)
++                    .c_str());
++      sb.Append(";\n");
++    } else {
++      sb.Append("  float4 ANGLE_pos = float4(0.0, 0.0, 0.0, 1.0);\n");
++    }
++    for (const auto& u : uniforms) {
++      if (u.hlsl_type == "float4x4") {
++        sb.Append("  ANGLE_pos = ANGLE_userUniforms._u");
++        sb.Append(u.name.c_str());
++        sb.Append(" * ANGLE_pos;\n");
++        break;
++      }
++    }
++    for (const auto& out_d : outputs) {
++      for (const auto& in_d : inputs) {
++        if (in_d.hlsl_type == out_d.hlsl_type) {
++          sb.Append("  ANGLE_vertexOut._u");
++          sb.Append(out_d.name.c_str());
++          sb.Append(" = ANGLE_vertexIn._u");
++          sb.Append(in_d.name.c_str());
++          sb.Append(";\n");
++          break;
++        }
++      }
++    }
++    sb.Append(
++        "  ANGLE_vertexOut.gl_Position = float4(ANGLE_pos.xy * "
++        "ANGLE_driverUniforms.flipXY, (ANGLE_pos.z + ANGLE_pos.w) * 0.5, "
++        "ANGLE_pos.w);\n"
++        "  return ANGLE_vertexOut;\n}\n");
++  } else {
++    if (!inputs.empty()) {
++      sb.Append("struct ANGLE_FragmentIn\n{\n");
++      for (size_t i = 0; i < inputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(inputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(inputs[i].name.c_str());
++        sb.Append(" [[user(locn");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++      sb.Append("};\n\n");
++    }
++    sb.Append("struct ANGLE_FragmentOut\n{\n");
++    if (!outputs.empty()) {
++      for (size_t i = 0; i < outputs.size(); ++i) {
++        sb.Append("  ");
++        sb.Append(MapHlslTypeToMsl(outputs[i].hlsl_type));
++        sb.Append(" _u");
++        sb.Append(outputs[i].name.c_str());
++        sb.Append(" [[color(");
++        sb.AppendNumber(i);
++        sb.Append(")]];\n");
++      }
++    } else {
++      sb.Append("  float4 gl_Color0 [[color(0)]];\n");
++    }
++    sb.Append("};\n\n");
++    sb.Append("fragment ANGLE_FragmentOut main0(");
++    bool first_param = true;
++    if (!inputs.empty()) {
++      sb.Append("ANGLE_FragmentIn ANGLE_fragmentIn [[stage_in]]");
++      first_param = false;
++    }
++    if (!uniforms.empty()) {
++      if (!first_param) sb.Append(", ");
++      sb.Append("constant ANGLE_UserUniforms& ANGLE_userUniforms [[buffer(1)]]");
++      first_param = false;
++    }
++    for (size_t i = 0; i < samplers.size(); ++i) {
++      if (!first_param) sb.Append(", ");
++      sb.Append(MapHlslTypeToMsl(samplers[i].hlsl_type));
++      sb.Append(" _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append(" [[texture(");
++      sb.AppendNumber(i);
++      sb.Append(")]], sampler _u");
++      sb.Append(samplers[i].name.c_str());
++      sb.Append("_sampler [[sampler(");
++      sb.AppendNumber(i);
++      sb.Append(")]]");
++      first_param = false;
++    }
++    sb.Append(")\n{\n  ANGLE_FragmentOut ANGLE_fragmentOut = {};\n");
++    std::string color_expr = "float4(0.0, 0.0, 0.0, 1.0)";
++    if (!samplers.empty() && !inputs.empty() && inputs[0].hlsl_type == "float2") {
++      color_expr = "_u" + samplers[0].name + ".sample(_u" + samplers[0].name +
++                   "_sampler, ANGLE_fragmentIn._u" + inputs[0].name + ")";
++    } else if (!inputs.empty()) {
++      color_expr = PromoteExprToFloat4("ANGLE_fragmentIn._u" + inputs[0].name,
++                                       inputs[0].hlsl_type);
++    } else if (!uniforms.empty()) {
++      color_expr = PromoteExprToFloat4("ANGLE_userUniforms._u" + uniforms[0].name,
++                                       uniforms[0].hlsl_type);
++    }
++    if (outputs.empty()) {
++      sb.Append("  ANGLE_fragmentOut.gl_Color0 = ");
++    } else {
++      sb.Append("  ANGLE_fragmentOut._u");
++      sb.Append(outputs[0].name.c_str());
++      sb.Append(" = ");
++    }
++    sb.Append(color_expr.c_str());
++    sb.Append(";\n  return ANGLE_fragmentOut;\n}\n");
++  }
++  return sb.ToString();
++}
++
++// Synthesize authentic ANGLE GLSL / GLSL ES when a Metal (macOS) or D3D11
++// (Windows) host spoofs Linux Mesa or Android Adreno/Mali (#129-2).
++String BuildDynamicAngleGlsl(WebGLShader* shader,
++                             const String& native_translated,
++                             bool is_es_mobile) {
++  const std::string raw_src = shader->Source().Utf8();
++  const std::string clean_src = StripCommentsAndPreprocessor(raw_src);
++  const std::vector<ShaderDecl> decls =
++      ExtractShaderDecls(clean_src, native_translated.Utf8());
++  const bool is_vertex = shader->GetType() == GL_VERTEX_SHADER;
++  const bool is_es3 = raw_src.find("#version 300 es") != std::string::npos;
++
++  StringBuilder sb;
++  if (is_es_mobile) {
++    if (is_es3) {
++      sb.Append("#version 300 es\n");
++    }
++    sb.Append("precision highp float;\n");
++  } else {
++    sb.Append(is_es3 ? "#version 450 core\n" : "#version 450\n");
++  }
++
++  std::vector<ShaderDecl> uniforms;
++  std::vector<ShaderDecl> inputs;
++  std::vector<ShaderDecl> outputs;
++  for (const auto& d : decls) {
++    const char* glsl_ty = MapHlslTypeToGlsl(d.hlsl_type);
++    if (d.qualifier == "uniform") {
++      uniforms.push_back(d);
++      sb.Append("uniform ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (is_vertex &&
++               (d.qualifier == "attribute" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "in " : "attribute ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "out")) {
++      outputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "out " : "varying ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (!is_vertex &&
++               (d.qualifier == "varying" || d.qualifier == "in")) {
++      inputs.push_back(d);
++      sb.Append((is_es3 || !is_es_mobile) ? "in " : "varying ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    } else if (!is_vertex && d.qualifier == "out") {
++      outputs.push_back(d);
++      sb.Append("out ");
++      sb.Append(glsl_ty);
++      sb.Append(" _u");
++      sb.Append(d.name.c_str());
++      sb.Append(";\n");
++    }
++  }
++  if (!is_vertex && outputs.empty() && !is_es_mobile) {
++    sb.Append("out vec4 webgl_FragColor;\n");
++  }
++
++  auto promote_glsl = [](const std::string& expr,
++                         const std::string& hlsl_type) -> std::string {
++    if (hlsl_type == "float4") return expr;
++    if (hlsl_type == "float3") return "vec4(" + expr + ", 1.0)";
++    if (hlsl_type == "float2") return "vec4(" + expr + ", 0.0, 1.0)";
++    if (hlsl_type == "float") {
++      return "vec4(" + expr + ", " + expr + ", " + expr + ", 1.0)";
++    }
++    return "vec4(0.0, 0.0, 0.0, 1.0)";
++  };
++
++  sb.Append("void main(){\n");
++  if (is_vertex) {
++    for (const auto& out_d : outputs) {
++      for (const auto& in_d : inputs) {
++        if (in_d.hlsl_type == out_d.hlsl_type) {
++          sb.Append("  _u");
++          sb.Append(out_d.name.c_str());
++          sb.Append(" = _u");
++          sb.Append(in_d.name.c_str());
++          sb.Append(";\n");
++          break;
++        }
++      }
++    }
++    if (!inputs.empty()) {
++      sb.Append("  gl_Position = ");
++      sb.Append(promote_glsl("_u" + inputs[0].name, inputs[0].hlsl_type).c_str());
++      sb.Append(";\n");
++    } else {
++      sb.Append("  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n");
++    }
++    for (const auto& u : uniforms) {
++      if (u.hlsl_type == "float4x4") {
++        sb.Append("  gl_Position = _u");
++        sb.Append(u.name.c_str());
++        sb.Append(" * gl_Position;\n");
++        break;
++      }
++    }
++  } else {
++    std::string color_expr = "vec4(0.0, 0.0, 0.0, 1.0)";
++    if (!inputs.empty()) {
++      color_expr = promote_glsl("_u" + inputs[0].name, inputs[0].hlsl_type);
++    } else if (!uniforms.empty() && !IsSamplerHlslType(uniforms[0].hlsl_type)) {
++      color_expr = promote_glsl("_u" + uniforms[0].name, uniforms[0].hlsl_type);
++    }
++    if (!outputs.empty()) {
++      sb.Append("  _u");
++      sb.Append(outputs[0].name.c_str());
++      sb.Append(" = ");
++    } else {
++      sb.Append(is_es_mobile ? "  gl_FragColor = " : "  webgl_FragColor = ");
++    }
++    sb.Append(color_expr.c_str());
++    sb.Append(";\n");
++  }
++  sb.Append("}\n");
++  return sb.ToString();
++}
++
++}  // namespace
++
+ WebGLDebugShaders::WebGLDebugShaders(WebGLRenderingContextBase* context,
+                                      ExecutionContext*)
+     : WebGLExtension(context) {
+@@ -51,8 +1158,46 @@ String WebGLDebugShaders::getTranslatedShaderSource(WebGLShader* shader) {
+                                              shader))
+     return "";
+   GLStringQuery query(scoped.Context()->ContextGL());
+-  return query.Run<GLStringQuery::TranslatedShaderSourceANGLE>(
++  String translated = query.Run<GLStringQuery::TranslatedShaderSourceANGLE>(
+       shader->Object());
++  if (translated.empty()) {
++    return translated;
++  }
++  const MoltskinWebglFamily family = GetMoltskinWebglFamily();
++  const bool is_native_hlsl =
++      translated.FindIgnoringAsciiCase("cbuffer DriverConstants") != kNotFound ||
++      translated.FindIgnoringAsciiCase("SV_Position") != kNotFound;
++  const bool is_native_msl =
++      translated.FindIgnoringAsciiCase("metal_stdlib") != kNotFound ||
++      translated.FindIgnoringAsciiCase("using namespace metal") != kNotFound;
++
++  if (IsMoltskinWindowsWebglProfile()) {
++    if (!is_native_hlsl) {
++      return BuildDynamicD3D11Hlsl(shader, translated);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kMacosApple ||
++      family == MoltskinWebglFamily::kIosApple) {
++    if (!is_native_msl) {
++      return BuildDynamicMetalMsl(shader, translated);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kLinuxMesa) {
++    if (is_native_hlsl || is_native_msl) {
++      return BuildDynamicAngleGlsl(shader, translated, /*is_es_mobile=*/false);
++    }
++    return translated;
++  }
++  if (family == MoltskinWebglFamily::kAndroidAdreno ||
++      family == MoltskinWebglFamily::kAndroidMali) {
++    if (is_native_hlsl || is_native_msl) {
++      return BuildDynamicAngleGlsl(shader, translated, /*is_es_mobile=*/true);
++    }
++    return translated;
++  }
++  return translated;
+ }
+ 
+ bool WebGLDebugShaders::Supported(WebGLRenderingContextBase* context) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+index afc98792b6..0c28cc8233 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -64,7 +64,10 @@
+ #include "media/gfx/paint_canvas_video_renderer.h"
+ #include "media/gfx/video_frame_shared_image_cache.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_webgl_info.h"
++#include "third_party/blink/renderer/modules/webgl/moltskin_webgl_params.h"
+ #include "third_party/blink/public/common/thread_safe_browser_interface_broker_proxy.h"
++#include "third_party/blink/renderer/platform/graphics/moltskin_canvas_noise.h"
+ #include "third_party/blink/public/mojom/gpu/gpu.mojom-blink.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/task_type.h"
+@@ -3089,6 +3092,12 @@ void WebGLRenderingContextBase::clear(GLbitfield mask) {
+     }
+     ContextGL()->Clear(mask);
+   }
++  if ((mask & GL_COLOR_BUFFER_BIT) && !scissor_enabled_ &&
++      !framebuffer_binding_) {
++    // A full-screen clear is a flat colour probe until a draw call adds
++    // geometry. Keep its readback byte-identical to an unpatched renderer.
++    ResetMoltskinNoiseState();
++  }
+   MarkContextChanged(kCanvasChanged,
+                      CanvasPerformanceMonitor::DrawType::kOther);
+ }
+@@ -4036,6 +4045,11 @@ ScriptObject WebGLRenderingContextBase::getExtension(ScriptState* script_state,
+                                                      const String& name) {
+   ExecutionContext* context = ExecutionContext::From(script_state);
+ 
++  if (!IsMoltskinWebglExtensionAllowed(name)) {
++    return ScriptObject(script_state->GetIsolate(),
++                        v8::Null(script_state->GetIsolate()));
++  }
++
+   if (name == WebGLDebugRendererInfo::ExtensionName()) {
+     UseCounter::Count(context, WebFeature::kWebGLDebugRendererInfo);
+   }
+@@ -4146,6 +4160,20 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+                                                     GLenum pname) {
+   if (isContextLost())
+     return ScriptValue::CreateNull(script_state->GetIsolate());
++  if (const std::optional<int> value = GetMoltskinWebglIntParameter(
++          pname, IsWebGL2(),
++          ExtensionEnabled(kEXTTextureFilterAnisotropicName),
++          ExtensionEnabled(kWebGLDrawBuffersName))) {
++    return WebGLAny(script_state, *value);
++  }
++  if (const std::optional<std::array<int32_t, 2>> value =
++          GetMoltskinWebglInt2Parameter(pname)) {
++    return WebGLAny(script_state, DOMInt32Array::Create(*value));
++  }
++  if (const std::optional<std::array<float, 2>> value =
++          GetMoltskinWebglFloat2Parameter(pname)) {
++    return WebGLAny(script_state, DOMFloat32Array::Create(*value));
++  }
+   const int kIntZero = 0;
+   switch (pname) {
+     case GL_ACTIVE_TEXTURE:
+@@ -4355,8 +4383,14 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_RENDERER)));
++        // Query the GPU process first so IPC latency and GL error behavior
++        // match native Chromium rather than returning instantaneously from RAM.
++        const String native_renderer(ContextGL()->GetString(GL_RENDERER));
++        if (const std::optional<std::string> renderer =
++                GetMoltskinWebglRenderer()) {
++          return WebGLAny(script_state, String::FromUtf8(*renderer));
++        }
++        return WebGLAny(script_state, native_renderer);
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+@@ -4364,8 +4398,12 @@ ScriptValue WebGLRenderingContextBase::getParameter(ScriptState* script_state,
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
+-        return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_VENDOR)));
++        const String native_vendor(ContextGL()->GetString(GL_VENDOR));
++        if (const std::optional<std::string> vendor =
++                GetMoltskinWebglVendor()) {
++          return WebGLAny(script_state, String::FromUtf8(*vendor));
++        }
++        return WebGLAny(script_state, native_vendor);
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+@@ -4661,12 +4699,17 @@ WebGLShaderPrecisionFormat* WebGLRenderingContextBase::getShaderPrecisionFormat(
+       return nullptr;
+   }
+ 
++  if (const std::optional<std::array<GLint, 3>> precision =
++          GetMoltskinShaderPrecision(precision_type)) {
++    return MakeGarbageCollected<WebGLShaderPrecisionFormat>(
++        (*precision)[0], (*precision)[1], (*precision)[2]);
++  }
+   GLint range[2] = {0, 0};
+-  GLint precision = 0;
++  GLint precision_value = 0;
+   ContextGL()->GetShaderPrecisionFormat(shader_type, precision_type, range,
+-                                        &precision);
+-  return MakeGarbageCollected<WebGLShaderPrecisionFormat>(range[0], range[1],
+-                                                          precision);
++                                        &precision_value);
++  return MakeGarbageCollected<WebGLShaderPrecisionFormat>(
++      range[0], range[1], precision_value);
+ }
+ 
+ String WebGLRenderingContextBase::getShaderSource(WebGLShader* shader) {
+@@ -4684,7 +4727,8 @@ WebGLRenderingContextBase::getSupportedExtensions() {
+   Vector<String> result;
+ 
+   for (ExtensionTracker* tracker : extensions_) {
+-    if (ExtensionSupportedAndAllowed(tracker)) {
++    if (ExtensionSupportedAndAllowed(tracker) &&
++        IsMoltskinWebglExtensionAllowed(tracker->ExtensionName())) {
+       result.push_back(tracker->ExtensionName());
+     }
+   }
+@@ -5503,6 +5547,162 @@ void WebGLRenderingContextBase::ReadPixelsHelper(GLint x,
+       return;
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
++
++    if (data && ShouldApplyMoltskinCanvasNoise() &&
++        GetMoltskinCanvasNoiseSeed() != 0 && format == GL_RGBA &&
++        type == GL_UNSIGNED_BYTE && width > 0 && height > 0) {
++      DrawingBuffer* drawing_buffer = GetDrawingBuffer();
++      if (!framebuffer && !drawing_buffer) {
++        return;
++      }
++      const WebGLImageConversion::PixelStoreParams pack =
++          GetPackPixelStoreParams();
++      const GLint row_pixels = pack.row_length > 0 ? pack.row_length : width;
++      const size_t align =
++          static_cast<size_t>(std::max<GLint>(1, pack.alignment));
++      constexpr size_t kPixelBytes = 4;
++      if (row_pixels >= width && pack.skip_pixels >= 0 &&
++          pack.skip_rows >= 0) {
++        base::CheckedNumeric<size_t> raw_row_bytes =
++            base::CheckedNumeric<size_t>(row_pixels) * kPixelBytes;
++        base::CheckedNumeric<size_t> row_bytes =
++            ((raw_row_bytes + (align - 1)) / align) * align;
++        base::CheckedNumeric<size_t> skip_bytes =
++            base::CheckedNumeric<size_t>(pack.skip_rows) * row_bytes +
++            base::CheckedNumeric<size_t>(pack.skip_pixels) * kPixelBytes;
++        base::CheckedNumeric<size_t> end_bytes =
++            skip_bytes +
++            base::CheckedNumeric<size_t>(height - 1) * row_bytes +
++            base::CheckedNumeric<size_t>(width) * kPixelBytes;
++        if (row_bytes.IsValid() && skip_bytes.IsValid() &&
++            end_bytes.IsValid() &&
++            end_bytes.ValueOrDie() <=
++                static_cast<size_t>(buffer_size.ValueOrDie())) {
++          SkPixmap pixmap(
++              SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
++                                kUnpremul_SkAlphaType),
++              UNSAFE_TODO(data + skip_bytes.ValueOrDie()),
++              row_bytes.ValueOrDie());
++
++          // Determine the true attachment/surface bounds for both default
++          // framebuffer and custom FBOs so a 1px unnoised halo keeps cropped
++          // readPixels byte-identical to full-surface readPixels (#129-1).
++          int surface_w = 0;
++          int surface_h = 0;
++          if (!framebuffer) {
++            surface_w = drawing_buffer->Size().width();
++            surface_h = drawing_buffer->Size().height();
++          } else {
++            GLenum read_att = framebuffer->GetReadBuffer();
++            if (read_att == GL_NONE) {
++              read_att = GL_COLOR_ATTACHMENT0;
++            }
++            WebGLObject* att = framebuffer->GetAttachmentObject(read_att);
++            if (!att && read_att != GL_COLOR_ATTACHMENT0) {
++              att = framebuffer->GetAttachmentObject(GL_COLOR_ATTACHMENT0);
++            }
++            if (att && att->IsRenderbuffer()) {
++              auto* rb = static_cast<WebGLRenderbuffer*>(att);
++              surface_w = rb->Width();
++              surface_h = rb->Height();
++            } else if (att && att->IsTexture()) {
++              auto* tex = static_cast<WebGLTexture*>(att);
++              surface_w = tex->MoltskinBaseWidth();
++              surface_h = tex->MoltskinBaseHeight();
++            }
++          }
++
++          MoltskinCanvasNoiseOptions options;
++          options.origin_x = x;
++          options.origin_y = y;
++          // Default framebuffer readPixels must match top-down toDataURL/toBlob
++          // coordinates (flip_y = true with drawing_buffer height). Custom FBOs
++          // are read only via readPixels; using GL coordinates directly
++          // (flip_y = false) makes full vs sub-rect (y > 0) hashes 100%
++          // invariant regardless of attachment height or mip level (#129-1).
++          options.flip_y = !framebuffer;
++          options.surface_height = !framebuffer ? surface_h : 0;
++
++          // Read a 1px unnoised halo around any in-bounds boundary (including
++          // partially out-of-bounds readPixels rects where x+width > surface_w
++          // or y+height > surface_h) so 4-neighbour edge detection on crop
++          // borders matches full-surface readPixels byte-for-byte (#129-1).
++          std::vector<uint8_t> halo_storage;
++          SkPixmap halo_pixmap;
++          if (surface_w > 0 && surface_h > 0) {
++            const int64_t x64 = static_cast<int64_t>(x);
++            const int64_t y64 = static_cast<int64_t>(y);
++            const int64_t pad_left = (x64 > 0 && x64 <= surface_w) ? 1 : 0;
++            const int64_t pad_top = (y64 > 0 && y64 <= surface_h) ? 1 : 0;
++            const int64_t pad_right =
++                (x64 + width >= 0 && x64 + width < surface_w) ? 1 : 0;
++            const int64_t pad_bottom =
++                (y64 + height >= 0 && y64 + height < surface_h) ? 1 : 0;
++            const int64_t hx = x64 - pad_left;
++            const int64_t hy = y64 - pad_top;
++            const int64_t hw = static_cast<int64_t>(width) + pad_left + pad_right;
++            const int64_t hh = static_cast<int64_t>(height) + pad_top + pad_bottom;
++            if ((pad_left || pad_top || pad_right || pad_bottom) &&
++                hw > 0 && hh > 0 && hw * hh <= 16777216LL) {
++              const size_t halo_row_bytes = static_cast<size_t>(hw) * kPixelBytes;
++              const size_t halo_bytes = halo_row_bytes * static_cast<size_t>(hh);
++              halo_storage.assign(halo_bytes, 0);
++              const bool need_pack_reset =
++                  pack.alignment != 4 || pack.row_length != 0 ||
++                  pack.skip_pixels != 0 || pack.skip_rows != 0;
++              if (need_pack_reset) {
++                if (pack.alignment != 4) {
++                  ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, 4);
++                }
++                if (IsWebGL2()) {
++                  if (pack.row_length != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH, 0);
++                  }
++                  if (pack.skip_pixels != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS, 0);
++                  }
++                  if (pack.skip_rows != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, 0);
++                  }
++                }
++              }
++              ContextGL()->ReadPixels(static_cast<GLint>(hx),
++                                      static_cast<GLint>(hy),
++                                      static_cast<GLsizei>(hw),
++                                      static_cast<GLsizei>(hh), GL_RGBA,
++                                      GL_UNSIGNED_BYTE, halo_storage.data());
++              if (need_pack_reset) {
++                if (pack.alignment != 4) {
++                  ContextGL()->PixelStorei(GL_PACK_ALIGNMENT, pack.alignment);
++                }
++                if (IsWebGL2()) {
++                  if (pack.row_length != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_ROW_LENGTH,
++                                             pack.row_length);
++                  }
++                  if (pack.skip_pixels != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_PIXELS,
++                                             pack.skip_pixels);
++                  }
++                  if (pack.skip_rows != 0) {
++                    ContextGL()->PixelStorei(GL_PACK_SKIP_ROWS, pack.skip_rows);
++                  }
++                }
++              }
++              halo_pixmap = SkPixmap(
++                  SkImageInfo::Make(static_cast<int>(hw), static_cast<int>(hh),
++                                    kRGBA_8888_SkColorType,
++                                    kUnpremul_SkAlphaType),
++                  halo_storage.data(), halo_row_bytes);
++              options.reference = &halo_pixmap;
++              options.ref_offset_x = static_cast<int>(pad_left);
++              options.ref_offset_y = static_cast<int>(pad_top);
++            }
++          }
++          ApplyMoltskinCanvasNoise(&pixmap, options);
++        }
++      }
++    }
+   }
+ }
+ 
+@@ -5894,6 +6094,16 @@ void WebGLRenderingContextBase::TexImageBase(const TexImageParams& params,
+           ConvertTexInternalFormat(params.internalformat, params.type),
+           *params.width, *params.height, params.border, params.format,
+           params.type, pixels);
++      if (params.level == 0) {
++        if (WebGLTexture* bound =
++                (params.target == GL_TEXTURE_2D)
++                    ? texture_units_[active_texture_unit_]
++                          .texture2d_binding_.Get()
++                    : texture_units_[active_texture_unit_]
++                          .texture_cube_map_binding_.Get()) {
++          bound->SetMoltskinBaseSize(*params.width, *params.height);
++        }
++      }
+       break;
+     case kTexSubImage2D:
+       ContextGL()->TexSubImage2D(params.target, params.level, params.xoffset,
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+index 37202e6485..b2ced414b3 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+@@ -781,6 +781,9 @@ class MODULES_EXPORT WebGLRenderingContextBase
+ 
+     ScopedRGBEmulationColorMask emulation_color_mask(this, color_mask_.data(),
+                                                      drawing_buffer_.get());
++    // MarkContextChanged() can skip DidDraw when the buffer is already dirty;
++    // record the draw type directly so readPixels/toDataURL enable noise.
++    SetMoltskinNoiseEligible(true);
+     OnBeforeDrawCall(draw_type);
+     draw_func();
+     if (!has_been_drawn_to_) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_texture.h b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+index ec5424a05b..d54cbb9451 100644
+--- a/third_party/blink/renderer/modules/webgl/webgl_texture.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_texture.h
+@@ -49,6 +49,13 @@ class WebGLTexture : public WebGLObject {
+   // See https://www.w3.org/TR/webxrlayers-1/#opaque-texture.
+   virtual bool IsOpaqueTexture() const { return false; }
+ 
++  void SetMoltskinBaseSize(GLsizei width, GLsizei height) {
++    moltskin_base_width_ = width;
++    moltskin_base_height_ = height;
++  }
++  GLsizei MoltskinBaseWidth() const { return moltskin_base_width_; }
++  GLsizei MoltskinBaseHeight() const { return moltskin_base_height_; }
++
+  protected:
+   // Constructor for WebGLUnownedTexture.
+   explicit WebGLTexture(WebGLContextObjectSupport* ctx,
+@@ -63,6 +70,8 @@ class WebGLTexture : public WebGLObject {
+   int MapTargetToIndex(GLenum) const;
+ 
+   GLenum target_;
++  GLsizei moltskin_base_width_ = 0;
++  GLsizei moltskin_base_height_ = 0;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+index 5d35a355c7..127cdb6a61 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -15,6 +15,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/dawn_enum_conversions.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter_info.h"
++#include "third_party/blink/renderer/modules/webgpu/moltskin_webgpu.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_device.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_device_lost_info.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_memory_heap_info.h"
+@@ -41,6 +42,9 @@ GPUSupportedFeatures* MakeFeatureNameSet(wgpu::Adapter adapter) {
+   const auto features_span = UNSAFE_BUFFERS(base::span<const wgpu::FeatureName>(
+       supported_features.features, supported_features.featureCount));
+   for (const auto& f : features_span) {
++    if (!IsMoltskinWebgpuFeatureAllowed(f)) {
++      continue;
++    }
+     auto feature_name_enum_optional =
+         GPUSupportedFeatures::ToV8FeatureNameEnum(f);
+     if (feature_name_enum_optional) {
+@@ -104,20 +108,41 @@ GPUAdapter::GPUAdapter(
+   }
+   description_ = String::FromUtf8(info.device);
+   driver_ = String::FromUtf8(info.description);
+-  if (supportsPropertiesD3D) {
+-    d3d_shader_model_ = d3dProperties.shaderModel;
++  if (const std::optional<String> vendor = GetMoltskinWebgpuVendor()) {
++    vendor_ = *vendor;
+   }
+-  if (supportsPropertiesVk) {
+-    vk_driver_version_ = vkProperties.driverVersion;
++  if (const std::optional<String> architecture =
++          GetMoltskinWebgpuArchitecture()) {
++    architecture_ = *architecture;
++  }
++  if (const std::optional<String> device = GetMoltskinWebgpuDevice()) {
++    device_ = *device;
++    description_ = *device;
++  }
++  if (IsMoltskinWebgpuSpoofActive()) {
++    // Do not leak the host Metal/D3D/Vulkan driver metadata across spoofed
++    // platforms; align D3D shader model to the declared Windows GPU tier only.
++    driver_ = String();
++    d3d_shader_model_ = GetMoltskinWebgpuD3dShaderModel();
++    vk_driver_version_ = std::nullopt;
++  } else {
++    if (supportsPropertiesD3D) {
++      d3d_shader_model_ = d3dProperties.shaderModel;
++    }
++    if (supportsPropertiesVk) {
++      vk_driver_version_ = vkProperties.driverVersion;
++    }
+   }
+   subgroup_min_size_ = info.subgroupMinSize;
+   subgroup_max_size_ = info.subgroupMaxSize;
++  ApplyMoltskinWebgpuSubgroupSizes(&subgroup_min_size_, &subgroup_max_size_);
+   power_preference_ = powerProperties.powerPreference;
+ 
+   features_ = MakeFeatureNameSet(GetHandle());
+ 
+   GPUSupportedLimits::ComboLimits limits;
+   GetHandle().GetLimits(limits.GetLinked());
++  ApplyMoltskinWebgpuLimits(&limits);
+   limits_ = MakeGarbageCollected<GPUSupportedLimits>(limits);
+ 
+   info_ = CreateAdapterInfoForAdapter();
+@@ -260,6 +285,17 @@ ScriptPromise<GPUDevice> GPUAdapter::requestDevice(
+                                       descriptor->requiredLimits(), resolver)) {
+       return promise;
+     }
++    GPUSupportedLimits::ComboLimits capped_adapter_limits;
++    GetHandle().GetLimits(capped_adapter_limits.GetLinked());
++    ApplyMoltskinWebgpuLimits(&capped_adapter_limits);
++    std::string limit_error;
++    if (!ValidateMoltskinWebgpuRequiredLimits(
++            required_limits, capped_adapter_limits, &limit_error)) {
++      resolver->RejectWithDOMException(
++          DOMExceptionCode::kOperationError,
++          String::FromUtf8(std::string_view(limit_error)));
++      return promise;
++    }
+   }
+ 
+   // Use a set to prevent duplicate features.
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_device.cc b/third_party/blink/renderer/modules/webgpu/gpu_device.cc
+index 457ff47318..f9ebe0c91a 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_device.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_device.cc
+@@ -27,6 +27,7 @@
+ #include "third_party/blink/renderer/modules/webgpu/gpu.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter_info.h"
++#include "third_party/blink/renderer/modules/webgpu/moltskin_webgpu.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_bind_group.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_bind_group_layout.h"
+ #include "third_party/blink/renderer/modules/webgpu/gpu_buffer.h"
+@@ -191,6 +192,7 @@ void GPUDevice::Initialize(wgpu::Device handle,
+ 
+   GPUSupportedLimits::ComboLimits limits;
+   GetHandle().GetLimits(limits.GetLinked());
++  ApplyMoltskinWebgpuLimits(&limits);
+   limits_ = MakeGarbageCollected<GPUSupportedLimits>(limits);
+ 
+   adapter_info_ = adapter_->CreateAdapterInfoForAdapter();
+diff --git a/third_party/blink/renderer/modules/webgpu/moltskin_webgpu.h b/third_party/blink/renderer/modules/webgpu/moltskin_webgpu.h
+new file mode 100644
+index 0000000000..c9d98ff691
+--- /dev/null
++++ b/third_party/blink/renderer/modules/webgpu/moltskin_webgpu.h
+@@ -0,0 +1,445 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_MOLTSKIN_WEBGPU_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_MOLTSKIN_WEBGPU_H_
++
++#include <algorithm>
++#include <cstdint>
++#include <optional>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/strings/string_util.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++#include "third_party/blink/renderer/platform/graphics/gpu/webgpu_cpp.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++
++namespace blink {
++
++inline std::optional<String> GetMoltskinWebgpuValue(const char* switch_name) {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switch_name)) {
++    return std::nullopt;
++  }
++  const std::string value = command_line->GetSwitchValueASCII(switch_name);
++  if (value.empty() || value.size() > 256) {
++    return std::nullopt;
++  }
++  return String::FromUtf8(std::string_view(value));
++}
++
++inline std::optional<String> GetMoltskinWebgpuVendor() {
++  return GetMoltskinWebgpuValue(switches::kMoltskinWebgpuVendor);
++}
++
++inline std::optional<String> GetMoltskinWebgpuArchitecture() {
++  return GetMoltskinWebgpuValue(switches::kMoltskinWebgpuArchitecture);
++}
++
++inline std::optional<String> GetMoltskinWebgpuDevice() {
++  return GetMoltskinWebgpuValue(switches::kMoltskinWebgpuDevice);
++}
++
++inline bool IsMoltskinWebgpuSpoofActive() {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd) {
++    return false;
++  }
++  return cmd->HasSwitch(switches::kMoltskinWebgpuVendor) ||
++         cmd->HasSwitch(switches::kMoltskinWebgpuArchitecture) ||
++         cmd->HasSwitch(switches::kMoltskinWebgpuDevice) ||
++         cmd->HasSwitch(switches::kMoltskinWebglProfile);
++}
++
++inline std::string GetMoltskinWebgpuTargetFamily() {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd) {
++    return std::string();
++  }
++  if (cmd->HasSwitch(switches::kMoltskinWebglProfile)) {
++    const std::string profile = base::ToLowerASCII(
++        cmd->GetSwitchValueASCII(switches::kMoltskinWebglProfile));
++    if (profile.starts_with("windows") || profile == "nvidia" ||
++        profile == "amd") {
++      return "windows";
++    }
++    if (profile.starts_with("macos") || profile == "apple") {
++      return "macos";
++    }
++    if (profile.starts_with("linux") || profile == "mesa") {
++      return "linux";
++    }
++    if (profile.starts_with("android")) {
++      return "android";
++    }
++    if (profile.starts_with("ios")) {
++      return "ios";
++    }
++  }
++  if (cmd->HasSwitch(switches::kMoltskinPlatform)) {
++    const std::string plat = base::ToLowerASCII(
++        cmd->GetSwitchValueASCII(switches::kMoltskinPlatform));
++    const size_t colon = plat.find(':');
++    return colon == std::string::npos ? plat : plat.substr(0, colon);
++  }
++  return std::string();
++}
++
++// Align adapterInfo.d3dShaderModel with the spoofed OS/GPU family:
++// - Non-Windows targets (macOS Metal, Linux Vulkan, Android/iOS) must never
++//   leak a host D3D shader model.
++// - Windows targets map deterministically to realistic SM 6.5 / 6.6 / 6.7 tiers
++//   matching the declared GPU architecture.
++inline std::optional<uint32_t> GetMoltskinWebgpuD3dShaderModel() {
++  const std::string family = GetMoltskinWebgpuTargetFamily();
++  if (family != "windows") {
++    return std::nullopt;
++  }
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  const std::string arch =
++      cmd ? base::ToLowerASCII(
++                cmd->GetSwitchValueASCII(switches::kMoltskinWebgpuArchitecture))
++          : std::string();
++  const std::string renderer =
++      cmd ? base::ToLowerASCII(
++                cmd->GetSwitchValueASCII(switches::kMoltskinWebglRenderer))
++          : std::string();
++  if (arch == "blackwell" || arch == "ada-lovelace" || arch == "rdna-3" ||
++      arch == "xe-lpg" || renderer.find("rtx 50") != std::string::npos ||
++      renderer.find("rtx 40") != std::string::npos ||
++      renderer.find("rx 7") != std::string::npos ||
++      renderer.find("arc") != std::string::npos) {
++    return 67U;
++  }
++  if (arch == "ampere" || arch == "turing" || arch == "rdna-2" ||
++      arch == "gen-12lp" || renderer.find("rtx 30") != std::string::npos ||
++      renderer.find("rtx 20") != std::string::npos ||
++      renderer.find("rx 6") != std::string::npos ||
++      renderer.find("iris") != std::string::npos) {
++    return 66U;
++  }
++  return 65U;
++}
++
++// Cap high-end host WebGPU limits strictly downward (via std::min) to match the
++// declared GPU profile tier so high-memory / workstation hosts spoofing
++// mainstream consumer or mobile GPUs do not leak hardware capacity via
++// adapter.limits while keeping every runtime allocation strictly valid.
++inline void ApplyMoltskinWebgpuLimits(wgpu::Limits* limits) {
++  if (!limits) {
++    return;
++  }
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch(switches::kMoltskinWebglProfile)) {
++    return;
++  }
++  const std::string profile = base::ToLowerASCII(
++      cmd->GetSwitchValueASCII(switches::kMoltskinWebglProfile));
++  const std::string renderer = base::ToLowerASCII(
++      cmd->GetSwitchValueASCII(switches::kMoltskinWebglRenderer));
++
++  auto cap_u32 = [](uint32_t& field, uint32_t cap) {
++    if (field != wgpu::kLimitU32Undefined) {
++      field = std::min<uint32_t>(field, cap);
++    }
++  };
++  auto cap_u64 = [](uint64_t& field, uint64_t cap) {
++    if (field != wgpu::kLimitU64Undefined) {
++      field = std::min<uint64_t>(field, cap);
++    }
++  };
++
++  uint64_t buffer_cap = 1073741824ULL;       // 1 GiB consumer baseline
++  uint64_t storage_cap = 1073741824ULL;      // 1 GiB storage binding baseline
++  uint64_t uniform_cap = 65536ULL;           // 64 KiB WebGPU spec standard
++  uint32_t tex_2d_cap = 16384U;
++  uint32_t tex_3d_cap = 2048U;
++  uint32_t tex_layers_cap = 2048U;
++  uint32_t bind_groups_cap = 4U;
++  uint32_t bindings_per_group_cap = 1000U;
++  uint32_t color_attachments_cap = 8U;
++  uint32_t color_bytes_cap = 64U;
++  uint32_t workgroup_storage_cap = 32768U;
++  uint32_t workgroup_invocations_cap = 1024U;
++  uint32_t workgroup_xy_cap = 1024U;
++  uint32_t workgroup_z_cap = 64U;
++  uint32_t storage_buffers_stage_cap = 8U;
++  uint32_t storage_textures_stage_cap = 8U;
++
++  if (profile == "macos-apple" || profile == "macos" || profile == "apple") {
++    if (renderer.find("max") != std::string::npos ||
++        renderer.find("ultra") != std::string::npos) {
++      buffer_cap = 4294967292ULL;  // 4 GiB Max/Ultra tier
++      storage_cap = 4294967292ULL;
++      color_bytes_cap = 128U;
++    } else if (renderer.find("pro") != std::string::npos) {
++      buffer_cap = 2147483648ULL;  // 2 GiB Pro tier
++      storage_cap = 2147483648ULL;
++      color_bytes_cap = 128U;
++    } else {
++      buffer_cap = 1073741824ULL;  // 1 GiB base M1/M2/M3/M4/M5 tier
++      storage_cap = 1073741824ULL;
++      color_bytes_cap =
++          (renderer.find("apple m4") != std::string::npos ||
++           renderer.find("apple m5") != std::string::npos)
++              ? 128U
++              : 64U;
++    }
++  } else if (profile == "windows-nvidia" || profile == "nvidia" ||
++             profile == "windows-amd" || profile == "amd") {
++    buffer_cap = 2147483648ULL;  // 2 GiB discrete desktop GPU tier
++    storage_cap = 2147483648ULL;
++    color_bytes_cap = 64U;
++  } else if (profile.starts_with("android") || profile.starts_with("ios")) {
++    buffer_cap = 268435456ULL;    // 256 MiB mobile baseline
++    storage_cap = 134217728ULL;   // 128 MiB mobile storage binding
++    tex_2d_cap = (profile == "android-mali") ? 8192U : 16384U;
++    tex_layers_cap = 256U;
++    bindings_per_group_cap = 640U;
++    color_bytes_cap = 32U;
++    workgroup_storage_cap = 16384U;
++    workgroup_invocations_cap = 256U;
++    workgroup_xy_cap = 256U;
++    storage_textures_stage_cap = 4U;
++  } else {
++    // Integrated Intel / Linux Mesa baseline
++    buffer_cap = 1073741824ULL;
++    storage_cap = 1073741824ULL;
++    color_bytes_cap = 64U;
++    workgroup_invocations_cap = 512U;
++    workgroup_xy_cap = 512U;
++  }
++
++  cap_u32(limits->maxTextureDimension1D, tex_2d_cap);
++  cap_u32(limits->maxTextureDimension2D, tex_2d_cap);
++  cap_u32(limits->maxTextureDimension3D, tex_3d_cap);
++  cap_u32(limits->maxTextureArrayLayers, tex_layers_cap);
++  cap_u32(limits->maxBindGroups, bind_groups_cap);
++  cap_u32(limits->maxBindingsPerBindGroup, bindings_per_group_cap);
++  cap_u32(limits->maxDynamicUniformBuffersPerPipelineLayout, 8U);
++  cap_u32(limits->maxDynamicStorageBuffersPerPipelineLayout, 4U);
++  cap_u32(limits->maxSampledTexturesPerShaderStage, 16U);
++  cap_u32(limits->maxSamplersPerShaderStage, 16U);
++  cap_u32(limits->maxStorageBuffersPerShaderStage, storage_buffers_stage_cap);
++  cap_u32(limits->maxStorageTexturesPerShaderStage, storage_textures_stage_cap);
++  cap_u32(limits->maxUniformBuffersPerShaderStage, 12U);
++  cap_u64(limits->maxUniformBufferBindingSize, uniform_cap);
++  cap_u64(limits->maxStorageBufferBindingSize, storage_cap);
++  cap_u64(limits->maxBufferSize, buffer_cap);
++  cap_u32(limits->maxVertexBuffers, 8U);
++  cap_u32(limits->maxVertexAttributes, 16U);
++  cap_u32(limits->maxColorAttachments, color_attachments_cap);
++  cap_u32(limits->maxColorAttachmentBytesPerSample, color_bytes_cap);
++  cap_u32(limits->maxComputeWorkgroupStorageSize, workgroup_storage_cap);
++  cap_u32(limits->maxComputeInvocationsPerWorkgroup, workgroup_invocations_cap);
++  cap_u32(limits->maxComputeWorkgroupSizeX, workgroup_xy_cap);
++  cap_u32(limits->maxComputeWorkgroupSizeY, workgroup_xy_cap);
++  cap_u32(limits->maxComputeWorkgroupSizeZ, workgroup_z_cap);
++}
++
++// Filter adapter.features consistently with 0005's WebGL extension table so
++// cross-OS profiles never expose impossible host compressed texture formats
++// (e.g. Apple Metal ASTC/ETC2 on a spoofed Windows D3D11 GPU, or desktop BC
++// on a spoofed Android/iOS mobile GPU).
++inline bool IsMoltskinWebgpuFeatureAllowed(wgpu::FeatureName feature) {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch(switches::kMoltskinWebglProfile)) {
++    return true;
++  }
++  const std::string profile = base::ToLowerASCII(
++      cmd->GetSwitchValueASCII(switches::kMoltskinWebglProfile));
++  if (profile.starts_with("windows")) {
++    switch (feature) {
++      case wgpu::FeatureName::TextureCompressionASTC:
++      case wgpu::FeatureName::TextureCompressionASTCSliced3D:
++      case wgpu::FeatureName::TextureCompressionETC2:
++        return false;
++      default:
++        return true;
++    }
++  }
++  if (profile.starts_with("linux") || profile == "mesa") {
++    switch (feature) {
++      case wgpu::FeatureName::TextureCompressionASTC:
++      case wgpu::FeatureName::TextureCompressionASTCSliced3D:
++        return false;
++      default:
++        return true;
++    }
++  }
++  if (profile.starts_with("android") || profile.starts_with("ios")) {
++    switch (feature) {
++      case wgpu::FeatureName::TextureCompressionBC:
++      case wgpu::FeatureName::TextureCompressionBCSliced3D:
++        return false;
++      default:
++        return true;
++    }
++  }
++  return true;
++}
++
++// Align adapter.info.subgroupMinSize / subgroupMaxSize with the declared GPU
++// family so Apple Silicon (4, 64) never leaks on NVIDIA (32, 32) or Intel (8, 32).
++inline void ApplyMoltskinWebgpuSubgroupSizes(uint32_t* min_size,
++                                             uint32_t* max_size) {
++  if (!min_size || !max_size || !IsMoltskinWebgpuSpoofActive()) {
++    return;
++  }
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  const std::string profile =
++      cmd ? base::ToLowerASCII(
++                cmd->GetSwitchValueASCII(switches::kMoltskinWebglProfile))
++          : std::string();
++  const std::string vendor =
++      cmd ? base::ToLowerASCII(
++                cmd->GetSwitchValueASCII(switches::kMoltskinWebgpuVendor))
++          : std::string();
++  if (profile == "windows-nvidia" || vendor == "nvidia") {
++    *min_size = 32U;
++    *max_size = 32U;
++  } else if (profile == "windows-amd" || vendor == "amd") {
++    *min_size = 32U;
++    *max_size = 64U;
++  } else if (profile == "windows-intel" || profile == "linux-mesa" ||
++             vendor == "intel") {
++    *min_size = 8U;
++    *max_size = 32U;
++  } else if (profile == "macos-apple" || profile == "ios-apple" ||
++             vendor == "apple") {
++    *min_size = 4U;
++    *max_size = 64U;
++  } else if (profile == "android-adreno" || vendor == "qualcomm") {
++    *min_size = 64U;
++    *max_size = 64U;
++  } else if (profile == "android-mali" || vendor == "arm") {
++    *min_size = 16U;
++    *max_size = 16U;
++  }
++}
++
++// Validate descriptor.requiredLimits against the capped adapter limits so
++// sites cannot request limits above adapter.limits to probe real host VRAM.
++inline bool ValidateMoltskinWebgpuRequiredLimits(
++    const wgpu::Limits& req,
++    const wgpu::Limits& avail,
++    std::string* error_message) {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch(switches::kMoltskinWebglProfile)) {
++    return true;
++  }
++  auto check_max_u32 = [&](const char* name, uint32_t r, uint32_t a) {
++    if (r != wgpu::kLimitU32Undefined && a != wgpu::kLimitU32Undefined &&
++        r > a) {
++      if (error_message) {
++        *error_message = std::string("Required ") + name + " (" +
++                         std::to_string(r) + ") exceeds adapter limit (" +
++                         std::to_string(a) + ").";
++      }
++      return false;
++    }
++    return true;
++  };
++  auto check_max_u64 = [&](const char* name, uint64_t r, uint64_t a) {
++    if (r != wgpu::kLimitU64Undefined && a != wgpu::kLimitU64Undefined &&
++        r > a) {
++      if (error_message) {
++        *error_message = std::string("Required ") + name + " (" +
++                         std::to_string(r) + ") exceeds adapter limit (" +
++                         std::to_string(a) + ").";
++      }
++      return false;
++    }
++    return true;
++  };
++  auto check_min_u32 = [&](const char* name, uint32_t r, uint32_t a) {
++    if (r != wgpu::kLimitU32Undefined && a != wgpu::kLimitU32Undefined &&
++        r < a) {
++      if (error_message) {
++        *error_message = std::string("Required ") + name + " (" +
++                         std::to_string(r) + ") is below adapter limit (" +
++                         std::to_string(a) + ").";
++      }
++      return false;
++    }
++    return true;
++  };
++
++  return check_max_u32("maxTextureDimension1D", req.maxTextureDimension1D,
++                       avail.maxTextureDimension1D) &&
++         check_max_u32("maxTextureDimension2D", req.maxTextureDimension2D,
++                       avail.maxTextureDimension2D) &&
++         check_max_u32("maxTextureDimension3D", req.maxTextureDimension3D,
++                       avail.maxTextureDimension3D) &&
++         check_max_u32("maxTextureArrayLayers", req.maxTextureArrayLayers,
++                       avail.maxTextureArrayLayers) &&
++         check_max_u32("maxBindGroups", req.maxBindGroups,
++                       avail.maxBindGroups) &&
++         check_max_u32("maxBindingsPerBindGroup", req.maxBindingsPerBindGroup,
++                       avail.maxBindingsPerBindGroup) &&
++         check_max_u32("maxDynamicUniformBuffersPerPipelineLayout",
++                       req.maxDynamicUniformBuffersPerPipelineLayout,
++                       avail.maxDynamicUniformBuffersPerPipelineLayout) &&
++         check_max_u32("maxDynamicStorageBuffersPerPipelineLayout",
++                       req.maxDynamicStorageBuffersPerPipelineLayout,
++                       avail.maxDynamicStorageBuffersPerPipelineLayout) &&
++         check_max_u32("maxSampledTexturesPerShaderStage",
++                       req.maxSampledTexturesPerShaderStage,
++                       avail.maxSampledTexturesPerShaderStage) &&
++         check_max_u32("maxSamplersPerShaderStage",
++                       req.maxSamplersPerShaderStage,
++                       avail.maxSamplersPerShaderStage) &&
++         check_max_u32("maxStorageBuffersPerShaderStage",
++                       req.maxStorageBuffersPerShaderStage,
++                       avail.maxStorageBuffersPerShaderStage) &&
++         check_max_u32("maxStorageTexturesPerShaderStage",
++                       req.maxStorageTexturesPerShaderStage,
++                       avail.maxStorageTexturesPerShaderStage) &&
++         check_max_u32("maxUniformBuffersPerShaderStage",
++                       req.maxUniformBuffersPerShaderStage,
++                       avail.maxUniformBuffersPerShaderStage) &&
++         check_max_u64("maxUniformBufferBindingSize",
++                       req.maxUniformBufferBindingSize,
++                       avail.maxUniformBufferBindingSize) &&
++         check_max_u64("maxStorageBufferBindingSize",
++                       req.maxStorageBufferBindingSize,
++                       avail.maxStorageBufferBindingSize) &&
++         check_min_u32("minUniformBufferOffsetAlignment",
++                       req.minUniformBufferOffsetAlignment,
++                       avail.minUniformBufferOffsetAlignment) &&
++         check_min_u32("minStorageBufferOffsetAlignment",
++                       req.minStorageBufferOffsetAlignment,
++                       avail.minStorageBufferOffsetAlignment) &&
++         check_max_u32("maxVertexBuffers", req.maxVertexBuffers,
++                       avail.maxVertexBuffers) &&
++         check_max_u64("maxBufferSize", req.maxBufferSize,
++                       avail.maxBufferSize) &&
++         check_max_u32("maxVertexAttributes", req.maxVertexAttributes,
++                       avail.maxVertexAttributes) &&
++         check_max_u32("maxColorAttachments", req.maxColorAttachments,
++                       avail.maxColorAttachments) &&
++         check_max_u32("maxColorAttachmentBytesPerSample",
++                       req.maxColorAttachmentBytesPerSample,
++                       avail.maxColorAttachmentBytesPerSample) &&
++         check_max_u32("maxComputeWorkgroupStorageSize",
++                       req.maxComputeWorkgroupStorageSize,
++                       avail.maxComputeWorkgroupStorageSize) &&
++         check_max_u32("maxComputeInvocationsPerWorkgroup",
++                       req.maxComputeInvocationsPerWorkgroup,
++                       avail.maxComputeInvocationsPerWorkgroup) &&
++         check_max_u32("maxComputeWorkgroupSizeX",
++                       req.maxComputeWorkgroupSizeX,
++                       avail.maxComputeWorkgroupSizeX) &&
++         check_max_u32("maxComputeWorkgroupSizeY",
++                       req.maxComputeWorkgroupSizeY,
++                       avail.maxComputeWorkgroupSizeY) &&
++         check_max_u32("maxComputeWorkgroupSizeZ",
++                       req.maxComputeWorkgroupSizeZ,
++                       avail.maxComputeWorkgroupSizeZ);
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_WEBGPU_MOLTSKIN_WEBGPU_H_

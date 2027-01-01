@@ -227,11 +227,48 @@ try {
     `  Wrote new app.asar (${(NodeFS.statSync(asarPath).size / (1024 * 1024)).toFixed(1)} MB)`,
   );
 
-  console.log("[3/5] Clearing stale server-compile-cache...");
+  console.log("[3/5] Clearing stale server-compile-cache and stamping Okaab Code icons...");
   NodeFS.rmSync(NodePath.join(squashDir, "resources", "server-compile-cache"), {
     recursive: true,
     force: true,
   });
+
+  const okaabIconsDir = NodePath.join(REPO_ROOT, "apps", "desktop", "resources", "okaab");
+  const okaab512 = NodePath.join(okaabIconsDir, "okaab-512.png");
+  if (NodeFS.existsSync(okaab512)) {
+    const dirIcon = NodePath.join(squashDir, ".DirIcon");
+    try {
+      if (NodeFS.lstatSync(dirIcon).isSymbolicLink()) NodeFS.unlinkSync(dirIcon);
+    } catch {
+      // Ignore missing .DirIcon.
+    }
+    NodeFS.copyFileSync(okaab512, dirIcon);
+    for (const entry of NodeFS.readdirSync(squashDir)) {
+      if (entry.endsWith(".png")) {
+        NodeFS.copyFileSync(okaab512, NodePath.join(squashDir, entry));
+      } else if (entry.endsWith(".desktop")) {
+        const desktopPath = NodePath.join(squashDir, entry);
+        const raw = NodeFS.readFileSync(desktopPath, "utf8");
+        const updated = raw.replace(/^Name=.*$/m, "Name=Okaab Code");
+        NodeFS.writeFileSync(desktopPath, updated, "utf8");
+      }
+    }
+    const hicolorDir = NodePath.join(squashDir, "usr", "share", "icons", "hicolor");
+    if (NodeFS.existsSync(hicolorDir)) {
+      for (const sizeDir of NodeFS.readdirSync(hicolorDir)) {
+        const match = /^(\d+)x\1$/.exec(sizeDir);
+        if (!match) continue;
+        const srcIcon = NodePath.join(okaabIconsDir, `okaab-${match[1]}.png`);
+        const appsDir = NodePath.join(hicolorDir, sizeDir, "apps");
+        if (!NodeFS.existsSync(srcIcon) || !NodeFS.existsSync(appsDir)) continue;
+        for (const iconFile of NodeFS.readdirSync(appsDir)) {
+          if (iconFile.endsWith(".png")) {
+            NodeFS.copyFileSync(srcIcon, NodePath.join(appsDir, iconFile));
+          }
+        }
+      }
+    }
+  }
 
   console.log("[4/5] Building new zstd squashfs...");
   const newSqfs = NodePath.join(WORK_DIR, "new.sqfs");

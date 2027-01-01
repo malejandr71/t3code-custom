@@ -1,0 +1,58 @@
+{
+  "name": "moltskin",
+  "version": "1.0.20",
+  "description": "Open-source anti-detect Chromium browser (10 C++ patches) with profile isolation, proxy bridge & Playwright/Puppeteer/Stagehand CDP integration for AI Agents",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "main": "./src/index.cjs",
+  "module": "./src/index.mjs",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/index.cjs"
+    }
+  },
+  "bin": {
+    "moltskin": "bin/moltskin.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "types/",
+    "kernels_catalog.json",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "sync-catalog": "node -e \"const fs=require('fs'); fs.copyFileSync('../../chromium/kernels_catalog.json','./kernels_catalog.json'); fs.copyFileSync('../../LICENSE','./LICENSE');\""
+  },
+  "keywords": [
+    "antidetect",
+    "anti-detect",
+    "browser",
+    "chromium",
+    "fingerprint",
+    "playwright",
+    "puppeteer",
+    "stagehand",
+    "cdp",
+    "ai-agent",
+    "stealth",
+    "automation"
+  ],
+  "homepage": "https://moltskin.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yushui2022/Moltskin-Browser.git",
+    "directory": "packages/js"
+  },
+  "bugs": {
+    "url": "https://github.com/yushui2022/Moltskin-Browser/issues"
+  }
+}

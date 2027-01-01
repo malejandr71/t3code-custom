@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f5f7fb">
+<meta name="moltskin-token" content="__MOLTSKIN_TOKEN__">
+<meta name="moltskin-version" content="__MOLTSKIN_VERSION__">
+<meta name="moltskin-extensions" content="__MOLTSKIN_EXTENSIONS_JSON__">
+<link rel="preload" href="/fonts/moltskin-wordmark.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/inter-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin>
+<title>Moltskin</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/favicon-16.png" sizes="16x16" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/styles/tokens.css">
+<link rel="stylesheet" href="/styles/layout.css">
+<!-- @extensions styles -->
+<link rel="stylesheet" href="/styles/modals.css">
+<link rel="stylesheet" href="/styles/agent.css">
+<link rel="stylesheet" href="/styles/settings.css">
+<link rel="stylesheet" href="/styles/rtl.css">
+</head>
+<body>
+
+<!-- @include partials/svg-sprites.html -->
+
+<a class="skip-content" id="skipContent" href="#mainContent">跳到主要内容</a>
+<div class="shell">
+<!-- @include partials/sidebar.html -->
+
+  <dialog class="mobile-nav-drawer" id="mobileNavDrawer" closedby="any" aria-label="主导航">
+    <div class="mobile-nav-head camo-header">
+      <span class="camo-print" aria-hidden="true"></span>
+      <div class="brand"><img src="/logo.svg" width="29" height="27" alt=""><span class="brand-name" translate="no">Moltskin</span></div>
+      <button class="icon-btn" id="mobileNavClose" type="button" commandfor="mobileNavDrawer" command="close" aria-label="关闭导航" autofocus><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+  </dialog>
+  <main class="main" id="mainContent" tabindex="-1">
+    <div class="error-banner" id="errorBanner" role="alert" style="display:none;margin:12px 24px 0;padding:9px 12px;border:1px solid #f2c7c3;background:#fdf3f2;border-radius:8px;color:#a5362d;font-size:12px;align-items:center;justify-content:space-between">
+      <span>无法连接本地服务，请确认 Moltskin 正在运行。</span>
+      <button class="btn small" id="retryBtn">重试</button>
+    </div>
+    <div class="ai-discover-banner" id="aiDiscoverBanner" role="region" aria-label="外部 AI 技能快速接入" hidden>
+      <div class="ai-discover-copy">
+        <span class="ai-discover-badge" data-no-i18n>AI</span>
+        <span class="ai-discover-text">
+          <span>检测到本机已安装</span>
+          <strong class="ai-discover-agents" id="aiDiscoverAgents" data-no-i18n></strong>
+          <span>— 点一下即可让 AI 自动认识并调用 Moltskin（仅注册只读技能与 CLI，不改 MCP 密钥配置）。</span>
+        </span>
+      </div>
+      <div class="ai-discover-actions">
+        <button class="btn primary small" id="aiDiscoverConnectBtn" type="button">一键接入 AI 技能</button>
+        <button class="btn ghost small" id="aiDiscoverDismissBtn" type="button">不再提示</button>
+      </div>
+    </div>
+
+<!-- @include partials/pages/core.html -->
+<!-- @include partials/pages/settings.html -->
+<!-- @include partials/pages/memory-pool.html -->
+<!-- @extensions pages -->
+  </main>
+
+<!-- @include partials/agent-dock.html -->
+</div>
+
+<button type="button" class="agent-edge-handle" id="agentEdgeHandle" title="从右侧拉出 AI 中控栏 (⌘J)"><svg class="i" aria-hidden="true"><use href="#i-panel-open"/></svg><span>AI 中控</span></button>
+
+<!-- 弹出层容器 -->
+<div class="pop" id="pop"></div>
+
+<!-- @include partials/modals-core.html -->
+<!-- @extensions modals -->
+<script src="/js/core.js" defer></script>
+<script src="/js/profiles.js" defer></script>
+<script src="/js/profiles-list.js" defer></script>
+<script src="/js/profiles-actions.js" defer></script>
+<script src="/js/profiles-batch.js" defer></script>
+<script src="/js/table-import.js" defer></script>
+<script src="/js/proxies.js" defer></script>
+<script src="/js/logs.js" defer></script>
+<script src="/js/settings-kernels-updates.js" defer></script>
+<script src="/js/settings-ai-security.js" defer></script>
+<script src="/js/settings.js" defer></script>
+<script src="/js/extensions-center.js" defer></script>
+<script src="/js/local-dir-import.js" defer></script>
+<script src="/js/cookies-schedules.js" defer></script>
+<script src="/js/dashboard-runtime.js" defer></script>
+<script src="/js/team-sync.js" defer></script>
+<script src="/js/social-suite.js" defer></script>
+<script src="/js/agent-state.js" defer></script>
+<script src="/js/agent-monitor.js" defer></script>
+<script src="/js/agent-history.js" defer></script>
+<script src="/js/agent-provider-hub.js" defer></script>
+<script src="/js/agent-cards.js" defer></script>
+<script src="/js/agent.js" defer></script>
+<script src="/js/live-view.js" defer></script>
+<script src="/js/workspaces.js" defer></script>
+<!-- @extensions scripts -->
+<script src="/js/i18n-patterns.js" defer></script>
+<script src="/i18n.js" defer></script>
+<script src="/js/appearance-usage.js" defer></script>
+</body>
+</html>

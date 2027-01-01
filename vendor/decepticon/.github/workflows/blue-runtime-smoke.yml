@@ -1,0 +1,144 @@
+name: Blue runtime smoke
+
+on:
+  pull_request:
+    paths:
+      - 'docker-compose.yml'
+      - 'containers/quantum-agent.Dockerfile'
+      - 'runtime/quantum-agent/**'
+      - '.github/workflows/blue-runtime-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  blue-startup:
+    name: AutoBot installs and LangGraph starts
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Fixture-only values so the required (${VAR:?…}) secret interpolations
+    # render in CI. Never commit real secrets.
+    env:
+      LITELLM_MASTER_KEY: ci-fixture-master-key
+      LITELLM_SALT_KEY: ci-fixture-salt-key
+      POSTGRES_PASSWORD: ci-fixture-postgres
+      NEO4J_PASSWORD: ci-fixture-neo4j
+      BHCE_POSTGRES_PASSWORD: ci-fixture-bhce-postgres
+      BHCE_NEO4J_PASSWORD: ci-fixture-bhce-neo4j
+      BHCE_DEFAULT_ADMIN_PASSWORD: ci-fixture-bhce-admin
+      BHCE_JWT_SIGNING_KEY: ci-fixture-bhce-jwt
+      DECEPTICON_QUANTUM_API_TOKEN: ci-fixture-quantum-api-token
+      DECEPTICON_ENABLE_BLUE: "1"
+      DECEPTICON_BLUE_MODEL: ollama_chat/qwen2.5:0.5b
+      OLLAMA_MODEL: qwen2.5:0.5b
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - name: Render default Compose and require the Quantum start path
+        run: |
+          # Current LiteLLM drops catalog routes unless a provider credential
+          # or OLLAMA_MODEL is configured. This fixture registers one local
+          # route so Quantum can start. It does not start a model server.
+          python - <<'PY'
+          from pathlib import Path
+          Path('.env').write_text(
+              '\n'.join([
+                  'LITELLM_MASTER_KEY=ci-fixture-master-key',
+                  'LITELLM_SALT_KEY=ci-fixture-salt-key',
+                  'POSTGRES_PASSWORD=ci-fixture-postgres',
+                  'NEO4J_PASSWORD=ci-fixture-neo4j',
+                  'BHCE_POSTGRES_PASSWORD=ci-fixture-bhce-postgres',
+                  'BHCE_NEO4J_PASSWORD=ci-fixture-bhce-neo4j',
+                  'BHCE_DEFAULT_ADMIN_PASSWORD=ci-fixture-bhce-admin',
+                  'BHCE_JWT_SIGNING_KEY=ci-fixture-bhce-jwt',
+                  'DECEPTICON_QUANTUM_API_TOKEN=ci-fixture-quantum-api-token',
+                  'OLLAMA_MODEL=qwen2.5:0.5b',
+                  '',
+              ]),
+              encoding='utf-8',
+          )
+          PY
+          docker compose config --format json > /tmp/decepticon-blue-compose.json
+          python - <<'PY'
+          import json
+
+          with open('/tmp/decepticon-blue-compose.json', encoding='utf-8') as handle:
+              rendered = json.load(handle)
+          langgraph = rendered['services']['langgraph']
+          command = langgraph['command']
+          entrypoint = langgraph.get('entrypoint')
+          image = langgraph.get('image', '')
+          dockerfile = (langgraph.get('build') or {}).get('dockerfile', '')
+          secrets = langgraph.get('secrets') or []
+          command_text = command[0] if isinstance(command, list) and command else str(command)
+          assert entrypoint == ['/bin/sh', '-ec'], entrypoint
+          assert isinstance(command, list) and len(command) == 1, command
+          assert command_text.startswith('test -r /run/secrets/decepticon_litellm_key'), command
+          assert 'decepticon-quantum-server --host 0.0.0.0 --port 2024' in command_text, command
+          assert 'langgraph dev' not in command_text, command
+          assert 'decepticon-quantum-agent' in image, image
+          assert 'decepticon-langgraph' not in image, image
+          assert dockerfile.endswith('containers/quantum-agent.Dockerfile'), dockerfile
+          secret_names = {
+              item if isinstance(item, str) else item.get('source')
+              for item in secrets
+          }
+          assert 'decepticon_litellm_key' in secret_names, secrets
+          print('Default Compose starts Quantum with the LiteLLM key secret')
+          PY
+      - name: Start default Compose with Blue enabled
+        run: |
+          smoke_home="$PWD/.blue-runtime-smoke-home"
+          mkdir -p "$smoke_home/workspace"
+          sudo chown -R 10001:10001 "$smoke_home/workspace"
+          export DECEPTICON_HOME="$smoke_home"
+          export DECEPTICON_ENGAGEMENT_WORKSPACE="$smoke_home/workspace"
+          docker compose up -d --build --wait --wait-timeout 720
+      - name: Confirm live Quantum Blue graph
+        run: |
+          docker compose exec -T langgraph /bin/sh -ec \
+            'test -r /run/secrets/decepticon_litellm_key'
+          docker compose exec -T langgraph /bin/sh -ec \
+            'tr "\0" " " < /proc/1/cmdline | grep -q decepticon-quantum-server'
+          ready=0
+          for attempt in {1..90}; do
+            if ! docker compose ps --status running --services | grep -qx langgraph; then
+              echo 'Quantum langgraph service exited before readiness' >&2
+              docker compose logs langgraph >&2 || true
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:2024/ok >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" -eq 1
+          printf 'Quantum API ready after probe %s\n' "$attempt"
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -H "x-api-key: $DECEPTICON_QUANTUM_API_TOKEN" \
+            -d '{"graph_id":"autobot","limit":1}' http://127.0.0.1:2024/assistants/search \
+            > /tmp/decepticon-blue-assistants.json
+          python - <<'PY'
+          import json
+
+          with open('/tmp/decepticon-blue-assistants.json', encoding='utf-8') as handle:
+              assistants = json.load(handle)
+          assert any(item.get('graph_id') == 'autobot' for item in assistants), assistants
+          print('Live API advertises AutoBot assistant')
+          PY
+          curl -fsS -H "x-api-key: $DECEPTICON_QUANTUM_API_TOKEN" \
+            http://127.0.0.1:2024/_decepticon/roles/autobot/purpose \
+            > /tmp/decepticon-blue-purpose.json
+          python - <<'PY'
+          import json
+
+          with open('/tmp/decepticon-blue-purpose.json', encoding='utf-8') as handle:
+              purpose = json.load(handle)
+          assert purpose == {'role': 'autobot', 'purpose': 'observation'}, purpose
+          print('Live API reports AutoBot observation purpose')
+          PY
+      - name: Logs and cleanup
+        if: always()
+        run: |
+          docker compose logs langgraph || true
+          docker compose down --volumes --remove-orphans || true

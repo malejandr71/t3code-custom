@@ -1,0 +1,7 @@
+node_modules/
+.venv/
+dist/
+build/
+.next/
+**/CHANGELOG.md
+packages/decepticon/decepticon/skills/standard/decepticon/engagement-bundle/

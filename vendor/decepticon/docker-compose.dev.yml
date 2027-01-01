@@ -1,0 +1,24 @@
+# Docker Compose override for development workflows.
+#
+# Auto-merge behaviour:
+#   - This file is merged with `docker-compose.yml` only when a Makefile
+#     target passes it explicitly (`-f docker-compose.dev.yml`); it is the
+#     contributor convenience layer. `make dev`, `make cli-dev`, and
+#     `make infra` merge it via the COMPOSE_DEV/COMPOSE_WATCH vars.
+#   - The OSS installer (`scripts/install.sh`) does NOT download this
+#     file, so end users running the launcher (`decepticon start`) get
+#     only the base `docker-compose.yml` from `~/.decepticon/`.
+#
+# The merged stack keeps the default Quantum server on service `langgraph`.
+# This overlay does not change image, command, build, or Postgres.
+# Source rebuild rules live in `docker-compose.watch.yml`.
+#
+# Where to put YOUR overrides depends on which stack you are running:
+#   - **Launcher / OSS install** (`decepticon start`): drop a
+#     `docker-compose.override.yml` into `~/.decepticon/`.
+#   - **Repo dev clone** (`make dev`): add Quantum service overrides below
+#     only when the change is still valid for `decepticon-quantum-server`.
+#
+# See also: docs/proposals/156-compose-architecture.md.
+
+services: {}

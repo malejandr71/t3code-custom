@@ -1,0 +1,23 @@
+[package]
+name = "decepticon-python-checkpoint-migrate"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[[bin]]
+name = "python_checkpoint_migrate"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+quantum-agent-api = { version = "=0.0.5", git = "https://github.com/BitterSecurity/QuantumAgent", rev = "e4cf08c32830a0594a8a1d466cbcd7be0f122535", default-features = false, features = ["postgres"] }
+quantum-agent-checkpoint = { version = "=0.0.5", git = "https://github.com/BitterSecurity/QuantumAgent", rev = "e4cf08c32830a0594a8a1d466cbcd7be0f122535" }
+quantum-agent-checkpoint-postgres = { version = "=0.0.5", git = "https://github.com/BitterSecurity/QuantumAgent", rev = "e4cf08c32830a0594a8a1d466cbcd7be0f122535" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+uuid = { version = "1", features = ["v5"] }

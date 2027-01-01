@@ -1,0 +1,1639 @@
+{
+ "specs": {
+  "think": {
+   "description": "Use this tool to think through a problem step by step.\n\nWHEN TO USE: When you need to reason through a complex decision,\nplan an attack chain, or work through exploit logic without taking\nany action. This tool has NO side effects.\n\nArgs:\n    thought: Your reasoning/analysis",
+   "properties": {
+    "thought": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "thought"
+   ]
+  },
+  "analyze_objective_parallelism": {
+   "description": "Analyze an OPPLAN's objectives for parallel execution opportunities.\n\nWHEN TO USE: Before dispatching objectives to sub-agents. Identifies\nwhich objectives can run concurrently based on their dependency graph.\n\nArgs:\n    opplan_json: JSON string of the OPPLAN containing objectives with\n                 'id' and 'depends_on' fields.\n\nReturns:\n    JSON with parallel execution waves, estimated speedup, and\n    the dependency graph visualization.",
+   "properties": {
+    "opplan_json": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "opplan_json"
+   ]
+  },
+  "track_parallel_execution": {
+   "description": "Track the status of a parallel execution wave.\n\nWHEN TO USE: During parallel objective execution to monitor which\nobjectives in the current wave have completed.\n\nArgs:\n    wave_json: JSON with objective IDs and their statuses.",
+   "properties": {
+    "wave_json": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "wave_json"
+   ]
+  },
+  "finish_engagement": {
+   "description": "Complete the engagement with a structured final report.\n\nWHEN TO USE: Only when ALL testing is complete. This is the ONLY\nway to properly end an engagement. Will REFUSE to complete if:\n- Child agents are still active\n- Coverage has gaps\n- Attack chaining was not considered\n- Required report sections are empty\n\nArgs:\n    executive_summary: High-level summary for leadership\n    methodology: Testing methodology and scope\n    technical_analysis: Detailed technical findings analysis\n    recommendations: Prioritized remediation recommendations\n    attack_chaining_considered: Must be True — confirms you considered chaining findings\n    attack_chaining_notes: How you evaluated chaining confirmed findings",
+   "properties": {
+    "executive_summary": {
+     "type": "string"
+    },
+    "methodology": {
+     "type": "string"
+    },
+    "technical_analysis": {
+     "type": "string"
+    },
+    "recommendations": {
+     "type": "string"
+    },
+    "attack_chaining_considered": {
+     "type": "boolean",
+     "default": false
+    },
+    "attack_chaining_notes": {
+     "type": "string",
+     "default": ""
+    }
+   },
+   "required": [
+    "executive_summary",
+    "methodology",
+    "technical_analysis",
+    "recommendations"
+   ]
+  },
+  "send_operator_guidance": {
+   "description": "Write operator guidance to the inbox for the running engagement.\n\nWHEN TO USE: Called by the operator (via CLI /guide or web dashboard)\nto steer the agent mid-run without restarting.\n\nArgs:\n    text: The guidance message.\n    kind: One of: guidance, reprioritize, exclude, credential, hint, abort_objective\n    priority: One of: low, normal, high, critical",
+   "properties": {
+    "text": {
+     "type": "string"
+    },
+    "kind": {
+     "type": "string",
+     "default": "guidance"
+    },
+    "priority": {
+     "type": "string",
+     "default": "normal"
+    }
+   },
+   "required": [
+    "text"
+   ]
+  },
+  "list_operator_guidance": {
+   "description": "List any pending operator guidance messages without consuming them.\n\nWHEN TO USE: To check if the operator has sent any guidance that has\nnot yet been consumed by the steering middleware.",
+   "properties": {},
+   "required": null
+  },
+  "acknowledge_guidance": {
+   "description": "Acknowledge that operator guidance has been received and acted upon.\n\nWHEN TO USE: After the agent has processed operator guidance, call this\nto record an acknowledgment so the operator can see the agent acted on it.\n\nArgs:\n    message_id: The id of the guidance message to acknowledge.\n    action_taken: Optional description of what the agent did in response.",
+   "properties": {
+    "message_id": {
+     "type": "string"
+    },
+    "action_taken": {
+     "type": "string",
+     "default": ""
+    }
+   },
+   "required": [
+    "message_id"
+   ]
+  }
+ },
+ "cases": [
+  {
+   "tool": "think",
+   "name": "any thought",
+   "args": {
+    "thought": "step by step"
+   },
+   "files": {},
+   "expected": {
+    "output": "Thought recorded. Continue with your next action.",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "invalid JSON",
+   "args": {
+    "opplan_json": "{"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "invalid JSON"
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "not an object",
+   "args": {
+    "opplan_json": "[]"
+   },
+   "files": {},
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "no objectives",
+   "args": {
+    "opplan_json": "{}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "no objectives found",
+     "waves": []
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "null objectives",
+   "args": {
+    "opplan_json": "{\"objectives\": null}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "no objectives found",
+     "waves": []
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "waves by dependency",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"C\", \"depends_on\": [\"A\", \"B\"], \"name\": \"last\"}, {\"id\": \"B\", \"depends_on\": [], \"name\": \"second\"}, {\"id\": \"A\", \"name\": \"first\"}, {\"id\": \"D\", \"depends_on\": [\"C\", \"A\", \"C\"]}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 4,
+     "total_waves": 3,
+     "theoretical_speedup": "1.33x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "first",
+         "depends_on": []
+        },
+        {
+         "id": "B",
+         "name": "second",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "C",
+         "name": "last",
+         "depends_on": [
+          "A",
+          "B"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 3,
+       "objectives": [
+        {
+         "id": "D",
+         "name": "D",
+         "depends_on": [
+          "A",
+          "C"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "cycle is broken at the first objective",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"X\", \"depends_on\": [\"Y\"]}, {\"id\": \"Y\", \"depends_on\": [\"X\"]}, {\"id\": \"Z\", \"depends_on\": [\"Y\"]}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 3,
+     "total_waves": 3,
+     "theoretical_speedup": "1.0x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "X",
+         "name": "X",
+         "depends_on": [
+          "Y"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "Y",
+         "name": "Y",
+         "depends_on": [
+          "X"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 3,
+       "objectives": [
+        {
+         "id": "Z",
+         "name": "Z",
+         "depends_on": [
+          "Y"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "unknown dependency",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\", \"depends_on\": [\"missing\"]}, {\"id\": \"B\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 2,
+     "total_waves": 2,
+     "theoretical_speedup": "1.0x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "B",
+         "name": "B",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "A",
+         "depends_on": [
+          "missing"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "duplicate ids keep the last dependencies",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\", \"depends_on\": [], \"name\": \"one\"}, {\"id\": \"B\", \"depends_on\": []}, {\"id\": \"A\", \"depends_on\": [\"B\"], \"name\": \"two\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 3,
+     "total_waves": 2,
+     "theoretical_speedup": "1.5x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "B",
+         "name": "B",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "one",
+         "depends_on": [
+          "B"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "missing id",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"name\": \"anonymous\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 1,
+     "total_waves": 1,
+     "theoretical_speedup": "1.0x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "",
+         "name": "",
+         "depends_on": []
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "numeric ids sort as numbers",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": 10}, {\"id\": 9}, {\"id\": 2, \"depends_on\": [9]}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 3,
+     "total_waves": 2,
+     "theoretical_speedup": "1.5x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": 9,
+         "name": 9,
+         "depends_on": []
+        },
+        {
+         "id": 10,
+         "name": 10,
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": 2,
+         "name": 2,
+         "depends_on": [
+          9
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "mixed id types",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": 1}, {\"id\": \"A\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "raises": "TypeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "text dependency is split into characters",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\"}, {\"id\": \"B\"}, {\"id\": \"C\", \"depends_on\": \"AB\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 3,
+     "total_waves": 2,
+     "theoretical_speedup": "1.5x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "A",
+         "depends_on": []
+        },
+        {
+         "id": "B",
+         "name": "B",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "C",
+         "name": "C",
+         "depends_on": [
+          "A",
+          "B"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "speedup is rounded",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\"}, {\"id\": \"B\"}, {\"id\": \"C\"}, {\"id\": \"D\"}, {\"id\": \"E\", \"depends_on\": [\"A\"]}, {\"id\": \"F\", \"depends_on\": [\"E\"]}, {\"id\": \"G\", \"depends_on\": [\"F\"]}, {\"id\": \"H\", \"depends_on\": [\"F\"]}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 8,
+     "total_waves": 4,
+     "theoretical_speedup": "2.0x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "A",
+         "depends_on": []
+        },
+        {
+         "id": "B",
+         "name": "B",
+         "depends_on": []
+        },
+        {
+         "id": "C",
+         "name": "C",
+         "depends_on": []
+        },
+        {
+         "id": "D",
+         "name": "D",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "E",
+         "name": "E",
+         "depends_on": [
+          "A"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 3,
+       "objectives": [
+        {
+         "id": "F",
+         "name": "F",
+         "depends_on": [
+          "E"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 4,
+       "objectives": [
+        {
+         "id": "G",
+         "name": "G",
+         "depends_on": [
+          "F"
+         ]
+        },
+        {
+         "id": "H",
+         "name": "H",
+         "depends_on": [
+          "F"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "speedup rounds a repeating fraction",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\"}, {\"id\": \"B\"}, {\"id\": \"C\"}, {\"id\": \"D\", \"depends_on\": [\"A\"]}, {\"id\": \"E\", \"depends_on\": [\"D\"]}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "total_objectives": 5,
+     "total_waves": 3,
+     "theoretical_speedup": "1.67x",
+     "waves": [
+      {
+       "wave": 1,
+       "objectives": [
+        {
+         "id": "A",
+         "name": "A",
+         "depends_on": []
+        },
+        {
+         "id": "B",
+         "name": "B",
+         "depends_on": []
+        },
+        {
+         "id": "C",
+         "name": "C",
+         "depends_on": []
+        }
+       ]
+      },
+      {
+       "wave": 2,
+       "objectives": [
+        {
+         "id": "D",
+         "name": "D",
+         "depends_on": [
+          "A"
+         ]
+        }
+       ]
+      },
+      {
+       "wave": 3,
+       "objectives": [
+        {
+         "id": "E",
+         "name": "E",
+         "depends_on": [
+          "D"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "numeric dependency",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": \"A\", \"depends_on\": 5}]}"
+   },
+   "files": {},
+   "expected": {
+    "raises": "TypeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "list id",
+   "args": {
+    "opplan_json": "{\"objectives\": [{\"id\": [\"A\"]}]}"
+   },
+   "files": {},
+   "expected": {
+    "raises": "TypeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "analyze_objective_parallelism",
+   "name": "objective that is not an object",
+   "args": {
+    "opplan_json": "{\"objectives\": [\"A\"]}"
+   },
+   "files": {},
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "invalid JSON",
+   "args": {
+    "wave_json": "nope"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "invalid JSON"
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "empty wave",
+   "args": {
+    "wave_json": "{}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "wave_complete": true,
+     "total": 0,
+     "completed": 0,
+     "failed": 0,
+     "running": 0,
+     "pending": 0,
+     "can_proceed_to_next_wave": true,
+     "failed_objectives": []
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "null objectives",
+   "args": {
+    "wave_json": "{\"objectives\": null}"
+   },
+   "files": {},
+   "expected": {
+    "raises": "TypeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "not an object",
+   "args": {
+    "wave_json": "3"
+   },
+   "files": {},
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "mixed statuses",
+   "args": {
+    "wave_json": "{\"objectives\": [{\"id\": \"A\", \"status\": \"completed\"}, {\"id\": \"B\", \"status\": \"failed\"}, {\"id\": \"C\", \"status\": \"running\"}, {\"id\": \"D\", \"status\": \"pending\"}, {\"id\": \"E\"}, {\"id\": \"F\", \"status\": \"skipped\"}, {\"status\": \"failed\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "wave_complete": false,
+     "total": 7,
+     "completed": 1,
+     "failed": 2,
+     "running": 1,
+     "pending": 2,
+     "can_proceed_to_next_wave": false,
+     "failed_objectives": [
+      "B",
+      null
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "track_parallel_execution",
+   "name": "finished wave",
+   "args": {
+    "wave_json": "{\"objectives\": [{\"id\": \"A\", \"status\": \"completed\"}, {\"id\": \"B\", \"status\": \"failed\"}]}"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "wave_complete": true,
+     "total": 2,
+     "completed": 1,
+     "failed": 1,
+     "running": 0,
+     "pending": 0,
+     "can_proceed_to_next_wave": true,
+     "failed_objectives": [
+      "B"
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "clean workspace",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "finished": true,
+     "findings": 0,
+     "severity_counts": {},
+     "coverage_gaps_remaining": 0,
+     "open_frontier_remaining": 0,
+     "report_path": "<workspace>/final_report.json"
+    },
+    "files_after": {
+     "final_report.json": {
+      "status": "completed",
+      "completed_at": "<time>",
+      "completed_at_iso": "<time>",
+      "report": {
+       "executive_summary": "Résumé",
+       "methodology": "m",
+       "technical_analysis": "t",
+       "recommendations": "r"
+      },
+      "attack_chaining": {
+       "considered": true,
+       "notes": "none chain"
+      },
+      "findings_summary": {
+       "total": 0,
+       "severity_counts": {}
+      },
+      "coverage_gaps": [],
+      "open_frontier": []
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "blank sections",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": " \u001c\n",
+    "technical_analysis": "t",
+    "recommendations": "",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "required sections are empty",
+     "empty_sections": [
+      "methodology",
+      "recommendations"
+     ]
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "chaining not considered",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": false,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {},
+   "expected": {
+    "output": {
+     "error": "attack_chaining_considered must be True",
+     "hint": "Before finishing, review all confirmed findings and genuinely consider whether any can be chained for higher impact. Set attack_chaining_considered=True and provide notes."
+    },
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "running agents",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "agents/graph.json": "{\"agents\": {\"a\": {\"id\": \"a\", \"name\": \"recon\", \"status\": \"running\"}, \"b\": {\"id\": \"b\", \"status\": \"running\"}, \"c\": {\"id\": \"c\", \"status\": \"completed\"}}}"
+   },
+   "expected": {
+    "output": {
+     "error": "2 agents still active",
+     "active_agents": [
+      {
+       "id": "a",
+       "name": "recon"
+      },
+      {
+       "id": "b",
+       "name": null
+      }
+     ],
+     "hint": "Stop or wait for all agents to complete before finishing."
+    },
+    "files_after": {
+     "agents/graph.json": {
+      "agents": {
+       "a": {
+        "id": "a",
+        "name": "recon",
+        "status": "running"
+       },
+       "b": {
+        "id": "b",
+        "status": "running"
+       },
+       "c": {
+        "id": "c",
+        "status": "completed"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "stopped agents",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "agents/graph.json": "{\"agents\": {\"a\": {\"id\": \"a\", \"status\": \"completed\"}}}"
+   },
+   "expected": {
+    "output": {
+     "finished": true,
+     "findings": 0,
+     "severity_counts": {},
+     "coverage_gaps_remaining": 0,
+     "open_frontier_remaining": 0,
+     "report_path": "<workspace>/final_report.json"
+    },
+    "files_after": {
+     "agents/graph.json": {
+      "agents": {
+       "a": {
+        "id": "a",
+        "status": "completed"
+       }
+      }
+     },
+     "final_report.json": {
+      "status": "completed",
+      "completed_at": "<time>",
+      "completed_at_iso": "<time>",
+      "report": {
+       "executive_summary": "Résumé",
+       "methodology": "m",
+       "technical_analysis": "t",
+       "recommendations": "r"
+      },
+      "attack_chaining": {
+       "considered": true,
+       "notes": "none chain"
+      },
+      "findings_summary": {
+       "total": 0,
+       "severity_counts": {}
+      },
+      "coverage_gaps": [],
+      "open_frontier": []
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "invalid JSON agent graph is ignored",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "agents/graph.json": "{"
+   },
+   "expected": {
+    "output": {
+     "finished": true,
+     "findings": 0,
+     "severity_counts": {},
+     "coverage_gaps_remaining": 0,
+     "open_frontier_remaining": 0,
+     "report_path": "<workspace>/final_report.json"
+    },
+    "files_after": {
+     "agents/graph.json": "{",
+     "final_report.json": {
+      "status": "completed",
+      "completed_at": "<time>",
+      "completed_at_iso": "<time>",
+      "report": {
+       "executive_summary": "Résumé",
+       "methodology": "m",
+       "technical_analysis": "t",
+       "recommendations": "r"
+      },
+      "attack_chaining": {
+       "considered": true,
+       "notes": "none chain"
+      },
+      "findings_summary": {
+       "total": 0,
+       "severity_counts": {}
+      },
+      "coverage_gaps": [],
+      "open_frontier": []
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "running agent without an id",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "agents/graph.json": "{\"agents\": {\"a\": {\"status\": \"running\"}}}"
+   },
+   "expected": {
+    "raises": "KeyError",
+    "files_after": {
+     "agents/graph.json": {
+      "agents": {
+       "a": {
+        "status": "running"
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "agent graph that is a list",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "agents/graph.json": "[]"
+   },
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {
+     "agents/graph.json": []
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "follow-ups remain",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"entries\": [{\"surface\": \"/a\", \"risk_area\": \"idor\", \"outcome\": \"needs_follow_up\"}, {\"surface\": \"/b\", \"risk_area\": \"x\", \"outcome\": \"no_issue_found\"}]}"
+   },
+   "expected": {
+    "output": {
+     "error": "coverage follow-ups remain",
+     "coverage_gaps": [
+      {
+       "surface": "/a",
+       "risk_area": "idor"
+      }
+     ]
+    },
+    "files_after": {
+     "coverage.json": {
+      "entries": [
+       {
+        "surface": "/a",
+        "risk_area": "idor",
+        "outcome": "needs_follow_up"
+       },
+       {
+        "surface": "/b",
+        "risk_area": "x",
+        "outcome": "no_issue_found"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "open frontier wins over follow-ups",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"entries\": [{\"surface\": \"/a\", \"risk_area\": \"idor\", \"outcome\": \"needs_follow_up\"}], \"frontier\": {\"cells\": {\"1\": {\"id\": \"1\", \"surface\": \"/a\", \"risk_area\": \"r\"}, \"2\": {\"id\": \"2\", \"surface\": \"/b\", \"risk_area\": \"r\", \"vector\": \"v\", \"actor\": \"u\", \"state\": \"running\"}, \"3\": {\"state\": \"waived\"}, \"4\": \"text\", \"5\": {\"state\": null}}}}"
+   },
+   "expected": {
+    "output": {
+     "error": "coverage frontier has open cells",
+     "coverage_gaps": [
+      {
+       "surface": "/a",
+       "risk_area": "idor"
+      }
+     ],
+     "open_frontier": [
+      {
+       "id": "1",
+       "surface": "/a",
+       "risk_area": "r",
+       "vector": "",
+       "actor": "",
+       "state": "untested"
+      },
+      {
+       "id": "2",
+       "surface": "/b",
+       "risk_area": "r",
+       "vector": "v",
+       "actor": "u",
+       "state": "running"
+      }
+     ],
+     "hint": "Record evidence for each open cell with record_coverage, or waive it with waive_coverage_cell before finishing."
+    },
+    "files_after": {
+     "coverage.json": {
+      "entries": [
+       {
+        "surface": "/a",
+        "risk_area": "idor",
+        "outcome": "needs_follow_up"
+       }
+      ],
+      "frontier": {
+       "cells": {
+        "1": {
+         "id": "1",
+         "surface": "/a",
+         "risk_area": "r"
+        },
+        "2": {
+         "id": "2",
+         "surface": "/b",
+         "risk_area": "r",
+         "vector": "v",
+         "actor": "u",
+         "state": "running"
+        },
+        "3": {
+         "state": "waived"
+        },
+        "4": "text",
+        "5": {
+         "state": null
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "frontier cells that are a list",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"frontier\": {\"cells\": [1]}}"
+   },
+   "expected": {
+    "output": {
+     "finished": true,
+     "findings": 0,
+     "severity_counts": {},
+     "coverage_gaps_remaining": 0,
+     "open_frontier_remaining": 0,
+     "report_path": "<workspace>/final_report.json"
+    },
+    "files_after": {
+     "coverage.json": {
+      "frontier": {
+       "cells": [
+        1
+       ]
+      }
+     },
+     "final_report.json": {
+      "status": "completed",
+      "completed_at": "<time>",
+      "completed_at_iso": "<time>",
+      "report": {
+       "executive_summary": "Résumé",
+       "methodology": "m",
+       "technical_analysis": "t",
+       "recommendations": "r"
+      },
+      "attack_chaining": {
+       "considered": true,
+       "notes": "none chain"
+      },
+      "findings_summary": {
+       "total": 0,
+       "severity_counts": {}
+      },
+      "coverage_gaps": [],
+      "open_frontier": []
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "null frontier",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"frontier\": null}"
+   },
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {
+     "coverage.json": {
+      "frontier": null
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "follow-up without a surface",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"entries\": [{\"outcome\": \"needs_follow_up\"}]}"
+   },
+   "expected": {
+    "raises": "KeyError",
+    "files_after": {
+     "coverage.json": {
+      "entries": [
+       {
+        "outcome": "needs_follow_up"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "null entries",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "coverage.json": "{\"entries\": null}"
+   },
+   "expected": {
+    "raises": "TypeError",
+    "files_after": {
+     "coverage.json": {
+      "entries": null
+     }
+    }
+   }
+  },
+  {
+   "tool": "finish_engagement",
+   "name": "severity counts skip deleted and unreadable findings",
+   "args": {
+    "executive_summary": "Résumé",
+    "methodology": "m",
+    "technical_analysis": "t",
+    "recommendations": "r",
+    "attack_chaining_considered": true,
+    "attack_chaining_notes": "none chain"
+   },
+   "files": {
+    "findings/vuln-1.json": "{\"severity\": \"high\"}",
+    "findings/vuln-2.json": "{\"severity\": \"high\", \"deleted\": false}",
+    "findings/vuln-3.json": "{\"severity\": \"low\", \"deleted\": 1}",
+    "findings/vuln-4.json": "{",
+    "findings/vuln-5.json": "[]",
+    "findings/vuln-6.json": "{}",
+    "findings/vuln-7.json": "{\"severity\": [\"x\"]}",
+    "findings/vuln-8.json": "{\"severity\": null}",
+    "findings/other.json": "{\"severity\": \"critical\"}"
+   },
+   "expected": {
+    "output": {
+     "finished": true,
+     "findings": 5,
+     "severity_counts": {
+      "high": 2,
+      "unknown": 1,
+      "null": 1
+     },
+     "coverage_gaps_remaining": 0,
+     "open_frontier_remaining": 0,
+     "report_path": "<workspace>/final_report.json"
+    },
+    "files_after": {
+     "final_report.json": {
+      "status": "completed",
+      "completed_at": "<time>",
+      "completed_at_iso": "<time>",
+      "report": {
+       "executive_summary": "Résumé",
+       "methodology": "m",
+       "technical_analysis": "t",
+       "recommendations": "r"
+      },
+      "attack_chaining": {
+       "considered": true,
+       "notes": "none chain"
+      },
+      "findings_summary": {
+       "total": 5,
+       "severity_counts": {
+        "high": 2,
+        "unknown": 1,
+        "null": 1
+       }
+      },
+      "coverage_gaps": [],
+      "open_frontier": []
+     },
+     "findings/other.json": {
+      "severity": "critical"
+     },
+     "findings/vuln-1.json": {
+      "severity": "high"
+     },
+     "findings/vuln-2.json": {
+      "severity": "high",
+      "deleted": false
+     },
+     "findings/vuln-3.json": {
+      "severity": "low",
+      "deleted": 1
+     },
+     "findings/vuln-4.json": "{",
+     "findings/vuln-5.json": [],
+     "findings/vuln-6.json": {},
+     "findings/vuln-7.json": {
+      "severity": [
+       "x"
+      ]
+     },
+     "findings/vuln-8.json": {
+      "severity": null
+     }
+    }
+   }
+  },
+  {
+   "tool": "send_operator_guidance",
+   "name": "defaults",
+   "args": {
+    "text": "focus é  here"
+   },
+   "files": {},
+   "expected": {
+    "output": "Guidance queued (id=<id>, kind=guidance, priority=normal).",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      {
+       "id": "<id>",
+       "kind": "guidance",
+       "text": "focus é  here",
+       "priority": "normal",
+       "timestamp": "<time>"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "tool": "send_operator_guidance",
+   "name": "appends",
+   "args": {
+    "text": "stop",
+    "kind": "abort_objective",
+    "priority": "critical"
+   },
+   "files": {
+    "guidance/inbox.jsonl": "{\"id\": \"g-1\", \"kind\": \"hint\", \"priority\": \"high\", \"text\": \"try /admin\"}\n\nnot json\n  {\"text\": 5}  \n"
+   },
+   "expected": {
+    "output": "Guidance queued (id=<id>, kind=abort_objective, priority=critical).",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      {
+       "id": "g-1",
+       "kind": "hint",
+       "priority": "high",
+       "text": "try /admin"
+      },
+      "",
+      "not json",
+      {
+       "text": 5
+      },
+      {
+       "id": "<id>",
+       "kind": "abort_objective",
+       "text": "stop",
+       "priority": "critical",
+       "timestamp": "<time>"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "tool": "send_operator_guidance",
+   "name": "invalid kind",
+   "args": {
+    "text": "t",
+    "kind": "it's"
+   },
+   "files": {},
+   "expected": {
+    "output": "ERROR: invalid kind \"it's\" — must be one of ['abort_objective', 'credential', 'exclude', 'guidance', 'hint', 'reprioritize']",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "send_operator_guidance",
+   "name": "invalid priority",
+   "args": {
+    "text": "t",
+    "priority": "urgent"
+   },
+   "files": {},
+   "expected": {
+    "output": "ERROR: invalid priority 'urgent' — must be one of ['critical', 'high', 'low', 'normal']",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "list_operator_guidance",
+   "name": "no inbox",
+   "args": {},
+   "files": {},
+   "expected": {
+    "output": "No pending guidance messages.",
+    "files_after": {}
+   }
+  },
+  {
+   "tool": "list_operator_guidance",
+   "name": "blank inbox",
+   "args": {},
+   "files": {
+    "guidance/inbox.jsonl": " \n"
+   },
+   "expected": {
+    "output": "No pending guidance messages.",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      " "
+     ]
+    }
+   }
+  },
+  {
+   "tool": "list_operator_guidance",
+   "name": "only invalid lines",
+   "args": {},
+   "files": {
+    "guidance/inbox.jsonl": "nope\n"
+   },
+   "expected": {
+    "output": "No pending guidance messages.",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      "nope"
+     ]
+    }
+   }
+  },
+  {
+   "tool": "list_operator_guidance",
+   "name": "lists valid messages",
+   "args": {},
+   "files": {
+    "guidance/inbox.jsonl": "{\"id\": \"g-1\", \"kind\": \"hint\", \"priority\": \"high\", \"text\": \"try /admin\"}\n\nnot json\n  {\"text\": 5}  \n"
+   },
+   "expected": {
+    "output": "2 pending guidance message(s):\n\n  [g-1] (hint/high) try /admin\n  [?] (guidance/normal) 5",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      {
+       "id": "g-1",
+       "kind": "hint",
+       "priority": "high",
+       "text": "try /admin"
+      },
+      "",
+      "not json",
+      {
+       "text": 5
+      }
+     ]
+    }
+   }
+  },
+  {
+   "tool": "list_operator_guidance",
+   "name": "message that is not an object",
+   "args": {},
+   "files": {
+    "guidance/inbox.jsonl": "3\n"
+   },
+   "expected": {
+    "raises": "AttributeError",
+    "files_after": {
+     "guidance/inbox.jsonl": [
+      3
+     ]
+    }
+   }
+  },
+  {
+   "tool": "acknowledge_guidance",
+   "name": "without an action",
+   "args": {
+    "message_id": "g-1"
+   },
+   "files": {},
+   "expected": {
+    "output": "Acknowledged guidance g-1.",
+    "files_after": {
+     "guidance/archive.jsonl": [
+      {
+       "type": "acknowledgment",
+       "message_id": "g-1",
+       "action_taken": "",
+       "acknowledged_at": "<time>"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "tool": "acknowledge_guidance",
+   "name": "with an action",
+   "args": {
+    "message_id": "g-1",
+    "action_taken": "done"
+   },
+   "files": {
+    "guidance/archive.jsonl": "{\"id\": \"old\"}\n"
+   },
+   "expected": {
+    "output": "Acknowledged guidance g-1.",
+    "files_after": {
+     "guidance/archive.jsonl": [
+      {
+       "id": "old"
+      },
+      {
+       "type": "acknowledgment",
+       "message_id": "g-1",
+       "action_taken": "done",
+       "acknowledged_at": "<time>"
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,1149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Moltskin Rebase Bot <rebase-bot@moltskin.local>
+Date: Fri, 4 Dec 2026 13:06:00 +0800
+Subject: [PATCH] Navigator, UA-CH, screen metrics, hardware reporting & mobile emulation
+
+Rebased to Chromium 159.0.8154.59 (feb46ee808abee961e9321277b70b55697d3f8ad).
+---
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 833293873f..bb704bcc51 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -29,6 +29,8 @@
+ #include "components/version_info/version_info.h"
+ #include "net/http/http_util.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_brand.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -446,7 +448,13 @@ std::string BuildUserAgentFromProduct(const std::string& product) {
+ // depending on the Reduce User-Agent reduction phase features.
+ std::string GetUserAgentInternal() {
+   std::string product = GetProductAndVersion();
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless)) {
++  if (const std::optional<blink::MoltskinBrand> brand =
++          blink::GetMoltskinBrand()) {
++    product = "Chrome/" + brand->version;
++  }
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless) &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          blink::switches::kMoltskinHideWebdriver)) {
+     product.insert(0, "Headless");
+   }
+ 
+@@ -456,6 +464,42 @@ std::string GetUserAgentInternal() {
+   }
+ #endif
+ 
++  if (const std::optional<blink::MoltskinPlatform> platform =
++          blink::GetMoltskinPlatform()) {
++    std::string os_info;
++    std::string effective_product = product;
++    if (platform->platform == "windows") {
++      // Chrome freezes desktop Windows UA to Windows NT 10.0; Win64; x64 across
++      // Windows 10/11 and x64/arm64 (GetUnifiedPlatform); OS generation & arch
++      // are reported strictly via Sec-CH-UA-Platform-Version / Sec-CH-UA-Arch.
++      os_info = "Windows NT 10.0; Win64; x64";
++    } else if (platform->platform == "macos") {
++      os_info = "Macintosh; Intel Mac OS X 10_15_7";
++    } else if (platform->platform == "android") {
++      os_info = "Linux; Android 10; K";
++      if (effective_product.find(" Mobile") == std::string::npos) {
++        effective_product += " Mobile";
++      }
++    } else if (platform->platform == "ios") {
++      std::string ios_ver = platform->platform_version.empty()
++                                ? "18_2"
++                                : platform->platform_version;
++      for (char& ch : ios_ver) {
++        if (ch == '.') {
++          ch = '_';
++        }
++      }
++      os_info = "iPhone; CPU iPhone OS " + ios_ver + " like Mac OS X";
++      if (effective_product.find(" Mobile") == std::string::npos) {
++        effective_product += " Mobile";
++      }
++    } else {
++      // Real Linux Chrome freezes UA OS token to X11; Linux x86_64 even on arm64.
++      os_info = "X11; Linux x86_64";
++    }
++    return BuildUserAgentFromOSAndProduct(os_info, effective_product);
++  }
++
+   return ShouldSendUserAgentUnifiedPlatform()
+              ? BuildUnifiedPlatformUserAgentFromProduct(product)
+              : BuildUserAgentFromProduct(product);
+@@ -632,14 +676,45 @@ std::string GetPlatformForUAMetadata() {
+ #endif
+ }
+ 
++void ApplyMoltskinBrand(blink::UserAgentBrandList& list,
++                        const std::string& version,
++                        blink::UserAgentBrandVersionType version_type,
++                        int seed) {
++  if (!blink::GetMoltskinBrand()) {
++    return;
++  }
++  list = GenerateBrandVersionList(seed, std::string("Google Chrome"), version,
++                                  version_type, std::nullopt);
++}
++
+ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   blink::UserAgentMetadata metadata;
+ 
++  // Moltskin profiles may present a different host platform to the web.
++  const std::optional<blink::MoltskinPlatform> platform_override =
++      blink::GetMoltskinPlatform();
++
+   // Low entropy client hints.
+   metadata.brand_version_list =
+       GetUserAgentBrandMajorVersionListInternal(std::nullopt);
+-  metadata.mobile = GetMobileBitForUAMetadata();
+-  metadata.platform = GetPlatformForUAMetadata();
++  const std::optional<blink::MoltskinBrand> moltskin_brand =
++      blink::GetMoltskinBrand();
++  int moltskin_major_number = 0;
++  if (moltskin_brand) {
++    const std::string major_version =
++        moltskin_brand->version.substr(0, moltskin_brand->version.find('.'));
++    if (!base::StringToInt(major_version, &moltskin_major_number)) {
++      moltskin_major_number = 0;
++    }
++    ApplyMoltskinBrand(metadata.brand_version_list, major_version,
++                       blink::UserAgentBrandVersionType::kMajorVersion,
++                       moltskin_major_number);
++  }
++  metadata.mobile =
++      platform_override ? platform_override->is_mobile() : GetMobileBitForUAMetadata();
++  metadata.platform = platform_override
++                          ? blink::MoltskinUaPlatform(*platform_override)
++                          : GetPlatformForUAMetadata();
+ 
+   // For users providing a valid user-agent override via the command line:
+   // If kUACHOverrideBlank is enabled, set user-agent metadata with the
+@@ -648,7 +723,7 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   // Notes: Sending low entropy hints with empty values may cause requests being
+   // blocked by web application firewall software, etc.
+   std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
+-  if (custom_ua.has_value()) {
++  if (custom_ua.has_value() && !platform_override && !moltskin_brand) {
+     return base::FeatureList::IsEnabled(blink::features::kUACHOverrideBlank)
+                ? blink::UserAgentMetadata()
+                : metadata;
+@@ -662,12 +737,33 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   metadata.brand_full_version_list =
+       GetUserAgentBrandFullVersionListInternal(std::nullopt);
+   metadata.full_version = std::string(version_info::GetVersionNumber());
++  if (moltskin_brand) {
++    metadata.full_version = moltskin_brand->full_version;
++    ApplyMoltskinBrand(metadata.brand_full_version_list,
++                       moltskin_brand->full_version,
++                       blink::UserAgentBrandVersionType::kFullVersion,
++                       moltskin_major_number);
++  }
+   metadata.architecture = GetCpuArchitecture();
+   metadata.model = BuildModelInfo();
+   metadata.form_factors = GetFormFactorsClientHint(metadata, metadata.mobile);
+   metadata.bitness = GetCpuBitness();
+   metadata.wow64 = IsWoW64();
+   metadata.platform_version = GetPlatformVersion();
++  if (platform_override) {
++    // Real Linux Chrome always reports empty Sec-CH-UA-Platform-Version ("").
++    metadata.platform_version = platform_override->platform == "linux"
++                                    ? ""
++                                    : platform_override->platform_version;
++    metadata.architecture = platform_override->is_mobile()
++                                ? ""
++                                : (platform_override->architecture == "arm64"
++                                       ? "arm"
++                                       : "x86");
++    metadata.bitness = platform_override->is_mobile() ? "" : "64";
++    metadata.model = platform_override->model;
++    metadata.wow64 = false;
++  }
+   return metadata;
+ }
+ 
+diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
+index 7fd53ebba0..9a97ffe122 100644
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -4,11 +4,16 @@
+ 
+ #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ 
++#include <algorithm>
++
+ #include "base/byte_size.h"
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/system/sys_info.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ 
+ namespace blink {
+ 
+@@ -27,6 +32,15 @@ void ApproximatedDeviceMemory::Initialize() {
+ 
+ // static
+ float ApproximatedDeviceMemory::GetApproximatedDeviceMemory() {
++  // Both navigator.deviceMemory and Device-Memory client hints use this value.
++  if (const std::optional<float> override_memory =
++          GetMoltskinDeviceMemoryOverride()) {
++    return *override_memory;
++  }
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinLimitHardwareReporting)) {
++    return std::min(approximated_device_memory_gb_, 4.0f);
++  }
+   return approximated_device_memory_gb_;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/css/media_values.cc b/third_party/blink/renderer/core/css/media_values.cc
+index 8d4c98859d..33d7d8c2f2 100644
+--- a/third_party/blink/renderer/core/css/media_values.cc
++++ b/third_party/blink/renderer/core/css/media_values.cc
+@@ -18,6 +18,7 @@
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/local_frame_view.h"
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/layout/adjust_for_absolute_zoom.h"
+ #include "third_party/blink/renderer/core/layout/layout_view.h"
+@@ -164,6 +165,15 @@ double MediaValues::CalculateDynamicViewportHeight(LocalFrame* frame) {
+ 
+ int MediaValues::CalculateDeviceWidth(LocalFrame* frame) {
+   DCHECK(frame && frame->View() && frame->GetSettings() && frame->GetPage());
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    int device_width = metrics->width;
++    if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
++      device_width = static_cast<int>(
++          lroundf(device_width * metrics->device_scale_factor));
++    }
++    return device_width;
++  }
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_width = screen_info.rect.width();
+@@ -176,6 +186,15 @@ int MediaValues::CalculateDeviceWidth(LocalFrame* frame) {
+ 
+ int MediaValues::CalculateDeviceHeight(LocalFrame* frame) {
+   DCHECK(frame && frame->View() && frame->GetSettings() && frame->GetPage());
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    int device_height = metrics->height;
++    if (frame->GetSettings()->GetReportScreenSizeInPhysicalPixelsQuirk()) {
++      device_height = static_cast<int>(
++          lroundf(device_height * metrics->device_scale_factor));
++    }
++    return device_height;
++  }
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   int device_height = screen_info.rect.height();
+@@ -199,6 +218,9 @@ float MediaValues::CalculateDevicePixelRatio(LocalFrame* frame) {
+ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  if (GetMoltskinScreenMetrics()) {
++    return false;
++  }
+   return frame->GetPage()
+       ->GetChromeClient()
+       .GetScreenInfo(*frame)
+@@ -208,6 +230,10 @@ bool MediaValues::CalculateDeviceSupportsHDR(LocalFrame* frame) {
+ int MediaValues::CalculateColorBitsPerComponent(LocalFrame* frame) {
+   DCHECK(frame);
+   DCHECK(frame->GetPage());
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    return metrics->depth / 3;
++  }
+   const display::ScreenInfo& screen_info =
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
+   if (screen_info.is_monochrome) {
+@@ -389,6 +415,12 @@ ColorSpaceGamut MediaValues::CalculateColorGamut(LocalFrame* frame) {
+       frame->GetPage()->GetMediaFeatureOverrides();
+   std::optional<ColorSpaceGamut> override_value =
+       overrides ? overrides->GetColorGamut() : std::nullopt;
++  if (!override_value && GetMoltskinScreenMetrics()) {
++    display::ScreenInfo screen_info =
++        frame->GetPage()->GetChromeClient().GetScreenInfo(*frame);
++    ApplyMoltskinScreenMetrics(&screen_info);
++    return color_space_utilities::GetColorSpaceGamut(screen_info);
++  }
+   return override_value.value_or(color_space_utilities::GetColorSpaceGamut(
+       frame->GetPage()->GetChromeClient().GetScreenInfo(*frame)));
+ }
+diff --git a/third_party/blink/renderer/core/events/navigator_events.cc b/third_party/blink/renderer/core/events/navigator_events.cc
+index a57561775c..7bd9169a63 100644
+--- a/third_party/blink/renderer/core/events/navigator_events.cc
++++ b/third_party/blink/renderer/core/events/navigator_events.cc
+@@ -30,6 +30,7 @@
+ 
+ #include "third_party/blink/renderer/core/events/navigator_events.h"
+ 
++#include "third_party/blink/public/common/moltskin_platform.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
+ #include "third_party/blink/renderer/core/frame/navigator.h"
+@@ -38,6 +39,15 @@
+ namespace blink {
+ 
+ int32_t NavigatorEvents::maxTouchPoints(Navigator& navigator) {
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform()) {
++    if (platform->is_mobile()) {
++      return 5;
++    }
++    // Simulated desktop profiles (Windows/macOS/Linux) must report 0 even when
++    // running on a touch-screen host laptop (Issue #106). Native personal
++    // sessions omit --moltskin-platform and preserve the host touch count.
++    return 0;
++  }
+   LocalDOMWindow* window = navigator.DomWindow();
+   return window ? window->GetFrame()->GetSettings()->GetMaxTouchPoints() : 0;
+ }
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c5ec..8217ef188f 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -4,9 +4,15 @@
+ 
+ #include "third_party/blink/renderer/core/execution_context/navigator_base.h"
+ 
++#include <algorithm>
++
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/moltskin_hardware.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+@@ -67,6 +73,9 @@ String NavigatorBase::userAgent() const {
+ }
+ 
+ String NavigatorBase::platform() const {
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform()) {
++    return String::FromUtf8(MoltskinNavigatorPlatform(*platform));
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // We need to check the ReduceUserAgentMinorVersion feature flag for
+   // Android WebView, which does not currently ship a reduced User-Agent.
+@@ -90,6 +99,14 @@ unsigned int NavigatorBase::hardwareConcurrency() const {
+ 
+   probe::ApplyHardwareConcurrencyOverride(
+       probe::ToCoreProbeSink(GetExecutionContext()), hardware_concurrency);
++  if (const std::optional<unsigned int> override_concurrency =
++          GetMoltskinHardwareConcurrencyOverride()) {
++    return *override_concurrency;
++  }
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinLimitHardwareReporting)) {
++    return std::min(hardware_concurrency, 4u);
++  }
+   return hardware_concurrency;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
+index 89ce52fd86..45e0d95544 100644
+--- a/third_party/blink/renderer/core/frame/local_dom_window.cc
++++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
+@@ -26,6 +26,11 @@
+ 
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ 
++#include <algorithm>
++
++#include "third_party/blink/public/common/moltskin_platform.h"
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
++
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -1710,6 +1715,13 @@ int LocalDOMWindow::outerHeight() const {
+     height = static_cast<int>(lroundf(
+         height * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++      platform && platform->is_mobile()) {
++    if (const std::optional<MoltskinScreenMetrics> metrics =
++            GetMoltskinScreenMetrics()) {
++      return metrics->height;
++    }
++  }
+   return height;
+ }
+ 
+@@ -1726,6 +1738,14 @@ int LocalDOMWindow::outerWidth() const {
+     return innerWidth();
+   }
+ 
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++      platform && platform->is_mobile()) {
++    if (const std::optional<MoltskinScreenMetrics> metrics =
++            GetMoltskinScreenMetrics()) {
++      return metrics->width;
++    }
++  }
++
+   Page* page = frame->GetPage();
+   if (!page) {
+     return 0;
+@@ -1783,8 +1803,16 @@ int LocalDOMWindow::innerHeight() const {
+     return 0;
+   }
+ 
+-  return AdjustForAbsoluteZoom::AdjustInt(GetViewportSize().height(),
+-                                          GetFrame()->LayoutZoomFactor());
++  int height = AdjustForAbsoluteZoom::AdjustInt(
++      GetViewportSize().height(), GetFrame()->LayoutZoomFactor());
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++      platform && platform->is_mobile()) {
++    if (const std::optional<MoltskinScreenMetrics> metrics =
++            GetMoltskinScreenMetrics()) {
++      height = std::min(height, metrics->height);
++    }
++  }
++  return height;
+ }
+ 
+ int LocalDOMWindow::innerWidth() const {
+@@ -1792,8 +1820,16 @@ int LocalDOMWindow::innerWidth() const {
+     return 0;
+   }
+ 
+-  return AdjustForAbsoluteZoom::AdjustInt(GetViewportSize().width(),
+-                                          GetFrame()->LayoutZoomFactor());
++  int width = AdjustForAbsoluteZoom::AdjustInt(
++      GetViewportSize().width(), GetFrame()->LayoutZoomFactor());
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++      platform && platform->is_mobile()) {
++    if (const std::optional<MoltskinScreenMetrics> metrics =
++            GetMoltskinScreenMetrics()) {
++      width = std::min(width, metrics->width);
++    }
++  }
++  return width;
+ }
+ 
+ int LocalDOMWindow::screenX() const {
+@@ -1818,6 +1854,20 @@ int LocalDOMWindow::screenX() const {
+     screenX = static_cast<int>(lroundf(
+         screenX * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++        platform && platform->is_mobile()) {
++      return 0;
++    }
++    const int avail_w =
++        metrics->avail_width ? metrics->avail_width : metrics->width;
++    const int root_w = chrome_client.RootWindowRect(*frame).width();
++    const int max_x = std::max(0, avail_w - std::min(avail_w, root_w));
++    if (screenX < 0 || screenX > max_x) {
++      screenX = std::clamp(screenX, 0, max_x);
++    }
++  }
+   return screenX;
+ }
+ 
+@@ -1843,6 +1893,24 @@ int LocalDOMWindow::screenY() const {
+     screenY = static_cast<int>(lroundf(
+         screenY * chrome_client.GetScreenInfo(*frame).text_scale_multiplier));
+   }
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++        platform && platform->is_mobile()) {
++      return 0;
++    }
++    display::ScreenInfo spoofed = chrome_client.GetScreenInfo(*frame);
++    ApplyMoltskinScreenMetrics(&spoofed);
++    const int min_y = spoofed.available_rect.y();
++    const int avail_bottom = spoofed.available_rect.bottom();
++    const int root_h = chrome_client.RootWindowRect(*frame).height();
++    const int max_y =
++        std::max(min_y, avail_bottom - std::min(spoofed.available_rect.height(),
++                                                root_h));
++    if (screenY < min_y || screenY > max_y) {
++      screenY = std::clamp(screenY, min_y, max_y);
++    }
++  }
+   return screenY;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index 9804aa2011..b48c700779 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -37,6 +37,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
++
+ #include "base/check_deref.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+@@ -1933,6 +1935,17 @@ double LocalFrame::DevicePixelRatio() const {
+     return 0;
+   }
+ 
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    const float host_dsf =
++        page_->GetChromeClient().WindowToViewportScalar(&LocalFrameRoot(),
++                                                        1.0f);
++    const double page_zoom =
++        host_dsf > 0.0f ? static_cast<double>(LayoutZoomFactor()) / host_dsf
++                        : static_cast<double>(LayoutZoomFactor());
++    return metrics->device_scale_factor * page_zoom;
++  }
++
+   double ratio = page_->InspectorDeviceScaleFactorOverride();
+   ratio *= LayoutZoomFactor();
+   return ratio;
+diff --git a/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h b/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h
+new file mode 100644
+index 0000000000..9927c942e2
+--- /dev/null
++++ b/third_party/blink/renderer/core/frame/moltskin_screen_metrics.h
+@@ -0,0 +1,161 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_MOLTSKIN_SCREEN_METRICS_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_MOLTSKIN_SCREEN_METRICS_H_
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "build/build_config.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
++#include "ui/display/screen_info.h"
++#include "ui/display/screen_infos.h"
++#include "ui/gfx/color_space.h"
++#include "ui/gfx/display_color_spaces.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace blink {
++
++struct MoltskinScreenMetrics {
++  int width = 0;
++  int height = 0;
++  int depth = 24;
++  double device_scale_factor = 1.0;
++  int avail_width = 0;
++  int avail_height = 0;
++};
++
++inline std::optional<MoltskinScreenMetrics> GetMoltskinScreenMetrics() {
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (!command_line->HasSwitch(switches::kMoltskinScreenMetrics)) {
++    return std::nullopt;
++  }
++  const std::string value =
++      command_line->GetSwitchValueASCII(switches::kMoltskinScreenMetrics);
++  const size_t at = value.find('@');
++  if (at == std::string::npos) {
++    return std::nullopt;
++  }
++  const std::vector<std::string> parts = base::SplitString(
++      value.substr(0, at), "x", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (parts.size() != 3) {
++    return std::nullopt;
++  }
++  const size_t pipe = value.find('|', at + 1);
++  const std::string scale_text =
++      value.substr(at + 1, pipe == std::string::npos ? std::string::npos
++                                                     : pipe - at - 1);
++  MoltskinScreenMetrics metrics;
++  if (!base::StringToInt(parts[0], &metrics.width) ||
++      !base::StringToInt(parts[1], &metrics.height) ||
++      !base::StringToInt(parts[2], &metrics.depth) ||
++      !base::StringToDouble(scale_text, &metrics.device_scale_factor)) {
++    return std::nullopt;
++  }
++  if (pipe != std::string::npos) {
++    const std::vector<std::string> avail_parts = base::SplitString(
++        value.substr(pipe + 1), "x", base::TRIM_WHITESPACE,
++        base::SPLIT_WANT_ALL);
++    if (avail_parts.size() != 2 ||
++        !base::StringToInt(avail_parts[0], &metrics.avail_width) ||
++        !base::StringToInt(avail_parts[1], &metrics.avail_height) ||
++        metrics.avail_width < 320 ||
++        metrics.avail_width > metrics.width || metrics.avail_height < 240 ||
++        metrics.avail_height > metrics.height) {
++      return std::nullopt;
++    }
++  }
++  if (metrics.width < 320 || metrics.width > 10000 || metrics.height < 240 ||
++      metrics.height > 10000 || metrics.depth < 16 || metrics.depth > 32 ||
++      metrics.device_scale_factor < 0.5 ||
++      metrics.device_scale_factor > 4.0) {
++    return std::nullopt;
++  }
++  return metrics;
++}
++
++inline void ApplyMoltskinScreenMetrics(display::ScreenInfo* screen_info) {
++  const std::optional<MoltskinScreenMetrics> metrics =
++      GetMoltskinScreenMetrics();
++  if (!metrics) {
++    return;
++  }
++  const int avail_w =
++      metrics->avail_width ? metrics->avail_width : metrics->width;
++  const int avail_h =
++      metrics->avail_height ? metrics->avail_height : metrics->height;
++  bool is_macos_profile = false;
++  bool is_ios_profile = false;
++  bool is_mobile_profile = false;
++  if (const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess()) {
++    const std::string platform =
++        base::ToLowerASCII(cmd->GetSwitchValueASCII(switches::kMoltskinPlatform));
++    if (!platform.empty()) {
++      is_macos_profile = platform.rfind("macos", 0) == 0;
++      is_ios_profile = platform.rfind("ios", 0) == 0;
++      is_mobile_profile =
++          is_ios_profile || platform.rfind("android", 0) == 0;
++    } else {
++#if BUILDFLAG(IS_MAC)
++      is_macos_profile = true;
++#elif BUILDFLAG(IS_ANDROID)
++      is_mobile_profile = true;
++#endif
++    }
++  }
++  int avail_top = 0;
++  if (avail_h < metrics->height && is_macos_profile) {
++    const bool is_notched_macbook =
++        (metrics->width == 1512 && metrics->height == 982) ||
++        (metrics->width == 1728 && metrics->height == 1117) ||
++        (metrics->width == 1800 && metrics->height == 1169);
++    const int menu_bar_height = is_notched_macbook ? 37 : 25;
++    avail_top = std::min(menu_bar_height, metrics->height - avail_h);
++  }
++  screen_info->rect = gfx::Rect(0, 0, metrics->width, metrics->height);
++  screen_info->available_rect = gfx::Rect(0, avail_top, avail_w, avail_h);
++  screen_info->depth = metrics->depth;
++  screen_info->depth_per_component = 8;
++  screen_info->is_monochrome = false;
++  screen_info->device_scale_factor = metrics->device_scale_factor;
++  // Normalize multi-monitor & panel hardware metadata so window.screen.isExtended
++  // and window.getScreenDetails() (ScreenDetailed) never expose host monitors,
++  // monitor model labels, or host HDR/XDR color primaries (Issue #122).
++  screen_info->is_primary = true;
++  screen_info->is_extended = false;
++  screen_info->is_internal = is_macos_profile || is_mobile_profile;
++  screen_info->label.clear();
++  screen_info->display_color_spaces = gfx::DisplayColorSpaces(
++      (is_macos_profile || is_ios_profile)
++          ? gfx::ColorSpace::CreateDisplayP3D65()
++          : gfx::ColorSpace::CreateSRGB());
++  screen_info->orientation_type =
++      metrics->height > metrics->width
++          ? display::mojom::ScreenOrientation::kPortraitPrimary
++          : display::mojom::ScreenOrientation::kLandscapePrimary;
++  screen_info->orientation_angle = 0;
++}
++
++inline display::ScreenInfos ApplyMoltskinScreenInfos(
++    const display::ScreenInfos& raw_infos) {
++  if (!GetMoltskinScreenMetrics() || raw_infos.screen_infos.empty()) {
++    return raw_infos;
++  }
++  display::ScreenInfo primary = raw_infos.current();
++  ApplyMoltskinScreenMetrics(&primary);
++  display::ScreenInfos single(primary);
++  single.system_cursor_size = raw_infos.system_cursor_size;
++  return single;
++}
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_FRAME_MOLTSKIN_SCREEN_METRICS_H_
+diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
+index 72964f48db..f692922822 100644
+--- a/third_party/blink/renderer/core/frame/navigator.cc
++++ b/third_party/blink/renderer/core/frame/navigator.cc
+@@ -23,6 +23,8 @@
+ 
+ #include "third_party/blink/renderer/core/frame/navigator.h"
+ 
++#include "base/command_line.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_controller.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/execution_context/navigator_base.h"
+@@ -79,6 +81,13 @@ bool Navigator::cookieEnabled() const {
+ }
+ 
+ bool Navigator::webdriver() const {
++  // Moltskin profiles must not expose the automation-controlled flag even
++  // when a client launched the browser with CDP/Playwright enabled.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kMoltskinHideWebdriver)) {
++    return false;
++  }
++
+   if (RuntimeEnabledFeatures::AutomationControlledEnabled())
+     return true;
+ 
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+index ed5028943e..be7fc3f68d 100644
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -34,6 +34,7 @@
+ #include "third_party/blink/renderer/core/event_target_names.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "ui/display/screen_info.h"
+@@ -188,12 +189,23 @@ const display::ScreenInfo& Screen::GetScreenInfo() const {
+   LocalFrame* frame = DomWindow()->GetFrame();
+ 
+   const auto& screen_infos = frame->GetChromeClient().GetScreenInfos(*frame);
++  const display::ScreenInfo* selected = nullptr;
+   for (const auto& screen : screen_infos.screen_infos) {
+-    if (screen.display_id == display_id_)
+-      return screen;
++    if (screen.display_id == display_id_) {
++      selected = &screen;
++      break;
++    }
+   }
+-  DEFINE_STATIC_LOCAL(display::ScreenInfo, kEmptyScreenInfo, ());
+-  return kEmptyScreenInfo;
++  if (selected == nullptr) {
++    DEFINE_STATIC_LOCAL(display::ScreenInfo, kEmptyScreenInfo, ());
++    return kEmptyScreenInfo;
++  }
++  if (!GetMoltskinScreenMetrics()) {
++    return *selected;
++  }
++  moltskin_screen_info_ = *selected;
++  ApplyMoltskinScreenMetrics(&moltskin_screen_info_);
++  return moltskin_screen_info_;
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/frame/screen.h b/third_party/blink/renderer/core/frame/screen.h
+index 787aa750ae..ceec4d9f44 100644
+--- a/third_party/blink/renderer/core/frame/screen.h
++++ b/third_party/blink/renderer/core/frame/screen.h
+@@ -35,12 +35,9 @@
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/supplementable.h"
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
++#include "ui/display/screen_info.h"
+ #include "ui/gfx/geometry/rect.h"
+ 
+-namespace display {
+-struct ScreenInfo;
+-}
+-
+ namespace blink {
+ 
+ class LocalDOMWindow;
+@@ -91,6 +88,7 @@ class CORE_EXPORT Screen : public EventTarget,
+ 
+   // The internal id of the underlying display, to support multi-screen devices.
+   int64_t display_id_;
++  mutable display::ScreenInfo moltskin_screen_info_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/layout/layout_theme.cc b/third_party/blink/renderer/core/layout/layout_theme.cc
+index eba830ed03..ad43b10945 100644
+--- a/third_party/blink/renderer/core/layout/layout_theme.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme.cc
+@@ -23,6 +23,7 @@
+ 
+ #include "base/no_destructor.h"
+ #include "build/build_config.h"
++#include "third_party/blink/public/common/moltskin_platform.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+ #include "third_party/blink/public/resources/grit/blink_resources.h"
+ #include "third_party/blink/public/strings/grit/blink_strings.h"
+@@ -83,6 +84,145 @@ using mojom::blink::FormControlType;
+ 
+ namespace {
+ 
++enum class MoltskinColorOs { kNone, kWindows, kMacos, kLinux };
++
++MoltskinColorOs GetMoltskinColorOs() {
++  static const MoltskinColorOs os = []() {
++    std::optional<MoltskinPlatform> platform = GetMoltskinPlatform();
++    if (!platform.has_value()) {
++      return MoltskinColorOs::kNone;
++    }
++    if (platform->platform == "windows") {
++      return MoltskinColorOs::kWindows;
++    }
++    if (platform->platform == "macos") {
++      return MoltskinColorOs::kMacos;
++    }
++    if (platform->platform == "linux" || platform->platform == "android" ||
++        platform->platform == "ios") {
++      return MoltskinColorOs::kLinux;
++    }
++    return MoltskinColorOs::kNone;
++  }();
++  return os;
++}
++
++std::optional<Color> MoltskinSystemColorOverride(
++    CSSValueID css_value_id,
++    mojom::blink::ColorScheme color_scheme) {
++  const MoltskinColorOs os = GetMoltskinColorOs();
++  if (os == MoltskinColorOs::kNone) {
++    return std::nullopt;
++  }
++  const bool is_dark = color_scheme == mojom::blink::ColorScheme::kDark;
++  if (os == MoltskinColorOs::kWindows) {
++    // Match Chrome on Windows 10/11 default CSS system colors
++    // (ui/color/win/css_system_color_mixer_win.cc): in light mode
++    // ActiveText/LinkText/VisitedText map to COLOR_HOTLIGHT (#0066CC) instead
++    // of Blink's default pure red (#FF0000) used on Linux/macOS.
++    if (!is_dark) {
++      switch (css_value_id) {
++        case CSSValueID::kActivetext:
++        case CSSValueID::kLinktext:
++        case CSSValueID::kVisitedtext:
++          return Color::FromRGBA32(0xFF0066CC);
++        case CSSValueID::kHighlight:
++        case CSSValueID::kSelecteditem:
++          return Color::FromRGBA32(0xFF0078D7);
++        case CSSValueID::kHighlighttext:
++        case CSSValueID::kSelecteditemtext:
++          return Color::FromRGBA32(0xFFFFFFFF);
++        case CSSValueID::kButtonface:
++        case CSSValueID::kButtonhighlight:
++        case CSSValueID::kButtonshadow:
++        case CSSValueID::kThreedface:
++          return Color::FromRGBA32(0xFFF0F0F0);
++        case CSSValueID::kGraytext:
++          return Color::FromRGBA32(0xFF6D6D6D);
++        default:
++          break;
++      }
++    } else {
++      switch (css_value_id) {
++        case CSSValueID::kHighlight:
++        case CSSValueID::kSelecteditem:
++          return Color::FromRGBA32(0xFF1967D2);
++        case CSSValueID::kHighlighttext:
++        case CSSValueID::kSelecteditemtext:
++          return Color::FromRGBA32(0xFFFFFFFF);
++        default:
++          break;
++      }
++    }
++    return std::nullopt;
++  }
++  if (os == MoltskinColorOs::kMacos) {
++    // Match Chrome on macOS (ui/color/mac/css_system_color_mixer_mac.mm +
++    // CompleteDefaultCssSystemColorDefinition).
++    if (css_value_id == CSSValueID::kHighlight ||
++        css_value_id == CSSValueID::kSelecteditem) {
++      return is_dark ? Color(0xB3, 0xD7, 0xFF, 204)
++                     : Color::FromRGBA32(0xFFB3D7FF);
++    }
++    if (css_value_id == CSSValueID::kHighlighttext ||
++        css_value_id == CSSValueID::kSelecteditemtext) {
++      return Color::FromRGBA32(0xFF000000);
++    }
++    if (!is_dark) {
++      switch (css_value_id) {
++        case CSSValueID::kActivetext:
++          return Color::FromRGBA32(0xFFFF0000);
++        case CSSValueID::kLinktext:
++          return Color::FromRGBA32(0xFF0000EE);
++        case CSSValueID::kVisitedtext:
++          return Color::FromRGBA32(0xFF551A8B);
++        case CSSValueID::kButtonface:
++        case CSSValueID::kButtonhighlight:
++        case CSSValueID::kButtonshadow:
++        case CSSValueID::kThreedface:
++          return Color::FromRGBA32(0xFFEFEFEF);
++        case CSSValueID::kGraytext:
++          return Color::FromRGBA32(0xFF808080);
++        default:
++          break;
++      }
++    }
++    return std::nullopt;
++  }
++  if (os == MoltskinColorOs::kLinux) {
++    // Match Chrome on Linux default CSS system color palette.
++    if (css_value_id == CSSValueID::kHighlight ||
++        css_value_id == CSSValueID::kSelecteditem) {
++      return Color::FromRGBA32(0xFF1967D2);
++    }
++    if (css_value_id == CSSValueID::kHighlighttext ||
++        css_value_id == CSSValueID::kSelecteditemtext) {
++      return Color::FromRGBA32(0xFFFFFFFF);
++    }
++    if (!is_dark) {
++      switch (css_value_id) {
++        case CSSValueID::kActivetext:
++          return Color::FromRGBA32(0xFFFF0000);
++        case CSSValueID::kLinktext:
++          return Color::FromRGBA32(0xFF0000EE);
++        case CSSValueID::kVisitedtext:
++          return Color::FromRGBA32(0xFF551A8B);
++        case CSSValueID::kButtonface:
++        case CSSValueID::kButtonhighlight:
++        case CSSValueID::kButtonshadow:
++        case CSSValueID::kThreedface:
++          return Color::FromRGBA32(0xFFEFEFEF);
++        case CSSValueID::kGraytext:
++          return Color::FromRGBA32(0xFF808080);
++        default:
++          break;
++      }
++    }
++    return std::nullopt;
++  }
++  return std::nullopt;
++}
++
+ // This function should match to the user-agent stylesheet.
+ AppearanceValue AutoAppearanceFor(const Element& element) {
+   if (IsA<HTMLButtonElement>(element)) {
+@@ -633,6 +773,12 @@ base::TimeDelta LayoutTheme::CaretBlinkInterval() const {
+ 
+ Color LayoutTheme::SystemColor(CSSValueID css_value_id,
+                                const ColorThemeInfo& theme_info) const {
++  if (!WebTestSupport::IsRunningWebTest()) {
++    if (auto override_color =
++            MoltskinSystemColorOverride(css_value_id, theme_info.color_scheme)) {
++      return *override_color;
++    }
++  }
+   if (theme_info.color_provider && !WebTestSupport::IsRunningWebTest()) {
+     return SystemColorFromColorProvider(css_value_id, theme_info);
+   }
+diff --git a/third_party/blink/renderer/core/loader/base_fetch_context.cc b/third_party/blink/renderer/core/loader/base_fetch_context.cc
+index d76d4831dd..6457198534 100644
+--- a/third_party/blink/renderer/core/loader/base_fetch_context.cc
++++ b/third_party/blink/renderer/core/loader/base_fetch_context.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/core/loader/base_fetch_context.h"
+ 
++#include "third_party/blink/public/common/moltskin_port_scan.h"
++
+ #include "base/command_line.h"
+ #include "services/network/public/cpp/connection_allowlist.h"
+ #include "services/network/public/cpp/features.h"
+@@ -234,6 +236,18 @@ BaseFetchContext::CanRequestInternal(
+   // the request's origin may be nullptr.
+   // TODO(yhirano): Figure out if it's actually fine.
+   CHECK(request_mode == network::mojom::RequestMode::kNavigate || origin);
++  if (request_mode != network::mojom::RequestMode::kNavigate &&
++      (url.ProtocolIs("http") || url.ProtocolIs("https"))) {
++    const std::string initiator_host =
++        origin ? origin->Host().Utf8() : std::string();
++    const std::string target_host = url.Host().Utf8();
++    const int target_port =
++        url.HasPort() ? static_cast<int>(url.Port())
++                      : (url.ProtocolIs("https") ? 443 : 80);
++    if (ShouldBlockMoltskinPortScan(initiator_host, target_host, target_port)) {
++      return ResourceRequestBlockedReason::kOther;
++    }
++  }
+   if (request_mode != network::mojom::RequestMode::kNavigate &&
+       !resource_request.CanDisplay(url)) {
+     if (reporting_disposition == ReportingDisposition::kReport) {
+diff --git a/third_party/blink/renderer/modules/battery/battery_manager.cc b/third_party/blink/renderer/modules/battery/battery_manager.cc
+index 51cdc75cee..f99b34f3bb 100644
+--- a/third_party/blink/renderer/modules/battery/battery_manager.cc
++++ b/third_party/blink/renderer/modules/battery/battery_manager.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "third_party/blink/renderer/modules/battery/battery_manager.h"
+ 
++#include <limits>
++
++#include "third_party/blink/public/common/moltskin_hardware.h"
++
+ #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+@@ -80,18 +84,30 @@ ScriptPromise<BatteryManager> BatteryManager::StartRequest(
+ }
+ 
+ bool BatteryManager::charging() {
++  if (ShouldStabilizeMoltskinBattery()) {
++    return true;
++  }
+   return battery_status_.Charging();
+ }
+ 
+ double BatteryManager::chargingTime() {
++  if (ShouldStabilizeMoltskinBattery()) {
++    return 0.0;
++  }
+   return battery_status_.charging_time().InSecondsF();
+ }
+ 
+ double BatteryManager::dischargingTime() {
++  if (ShouldStabilizeMoltskinBattery()) {
++    return std::numeric_limits<double>::infinity();
++  }
+   return battery_status_.discharging_time().InSecondsF();
+ }
+ 
+ double BatteryManager::level() {
++  if (ShouldStabilizeMoltskinBattery()) {
++    return 1.0;
++  }
+   return battery_status_.Level();
+ }
+ 
+@@ -99,7 +115,9 @@ void BatteryManager::DidUpdateData() {
+   DCHECK(battery_property_);
+ 
+   BatteryStatus old_status = battery_status_;
+-  battery_status_ = *battery_dispatcher_->LatestData();
++  battery_status_ = ShouldStabilizeMoltskinBattery()
++                        ? BatteryStatus()
++                        : *battery_dispatcher_->LatestData();
+ 
+   if (battery_property_->GetState() == BatteryProperty::kPending) {
+     battery_property_->Resolve(this);
+diff --git a/third_party/blink/renderer/modules/plugins/dom_plugin_array.cc b/third_party/blink/renderer/modules/plugins/dom_plugin_array.cc
+index 3608837758..128e71e005 100644
+--- a/third_party/blink/renderer/modules/plugins/dom_plugin_array.cc
++++ b/third_party/blink/renderer/modules/plugins/dom_plugin_array.cc
+@@ -20,6 +20,8 @@
+ 
+ #include "third_party/blink/renderer/modules/plugins/dom_plugin_array.h"
+ 
++#include "third_party/blink/public/common/moltskin_platform.h"
++
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+@@ -136,6 +138,11 @@ HeapVector<Member<DOMMimeType>> DOMPluginArray::GetFixedMimeTypeArray() {
+ }
+ 
+ bool DOMPluginArray::IsPdfViewerAvailable() {
++  if (const std::optional<MoltskinPlatform> platform = GetMoltskinPlatform()) {
++    if (platform->is_mobile()) {
++      return false;
++    }
++  }
+ #if BUILDFLAG(IS_ANDROID)
+   // TODO(crbug.com/556858610, crbug.com/556857897): Other desktop platforms
+   // dynamically check whether PDF viewing is handled by an extension or
+diff --git a/third_party/blink/renderer/modules/quota/storage_manager.cc b/third_party/blink/renderer/modules/quota/storage_manager.cc
+index ef1c723ac2..95169a50fe 100644
+--- a/third_party/blink/renderer/modules/quota/storage_manager.cc
++++ b/third_party/blink/renderer/modules/quota/storage_manager.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/quota/storage_manager.h"
+ 
++#include "third_party/blink/public/common/moltskin_hardware.h"
++
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "third_party/blink/public/mojom/permissions/permission_status.mojom-blink.h"
+ #include "third_party/blink/public/mojom/quota/quota_types.mojom-blink.h"
+@@ -68,6 +70,10 @@ void QueryStorageUsageAndQuotaCallback(
+     return;
+   }
+ 
++  if (const std::optional<int64_t> virtual_quota =
++          GetMoltskinVirtualStorageQuota(usage_in_bytes)) {
++    quota_in_bytes = *virtual_quota;
++  }
+   StorageEstimate* estimate = StorageEstimate::Create();
+   estimate->setUsage(usage_in_bytes);
+   estimate->setQuota(quota_in_bytes);
+diff --git a/third_party/blink/renderer/modules/screen_details/screen_details.cc b/third_party/blink/renderer/modules/screen_details/screen_details.cc
+index cce3fa3395..d7cc01aac2 100644
+--- a/third_party/blink/renderer/modules/screen_details/screen_details.cc
++++ b/third_party/blink/renderer/modules/screen_details/screen_details.cc
+@@ -9,6 +9,7 @@
+ #include "third_party/blink/renderer/core/dom/events/event.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/modules/event_target_modules.h"
+ #include "third_party/blink/renderer/modules/screen_details/screen_detailed.h"
+@@ -65,8 +66,15 @@ void ScreenDetails::UpdateScreenInfos(LocalDOMWindow* window,
+ }
+ 
+ void ScreenDetails::UpdateScreenInfosImpl(LocalDOMWindow* window,
+-                                          const display::ScreenInfos& new_infos,
++                                          const display::ScreenInfos& raw_infos,
+                                           bool dispatch_events) {
++  // Collapse multi-monitor host setups to the single spoofed virtual screen
++  // whenever --moltskin-screen-metrics is active so window.getScreenDetails()
++  // stays 100% consistent with window.screen (Issue #122).
++  const display::ScreenInfos effective_infos =
++      GetMoltskinScreenMetrics() ? ApplyMoltskinScreenInfos(raw_infos)
++                                 : raw_infos;
++  const display::ScreenInfos& new_infos = effective_infos;
+   // Expect that all updates contain a non-zero set of screens.
+   DCHECK(!new_infos.screen_infos.empty());
+ 
+diff --git a/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc b/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
+index fce1a975e3..20aaa16f1a 100644
+--- a/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
++++ b/third_party/blink/renderer/modules/screen_orientation/screen_orientation.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/modules/screen_orientation/screen_orientation.h"
+ 
++#include "third_party/blink/renderer/core/frame/moltskin_screen_metrics.h"
++
+ #include <memory>
+ 
+ #include "base/memory/raw_ptr_exclusion.h"
+@@ -88,10 +90,20 @@ ExecutionContext* ScreenOrientation::GetExecutionContext() const {
+ }
+ 
+ V8OrientationType ScreenOrientation::type() const {
++  if (const std::optional<MoltskinScreenMetrics> metrics =
++          GetMoltskinScreenMetrics()) {
++    return V8OrientationType(
++        metrics->height > metrics->width
++            ? V8OrientationType::Enum::kPortraitPrimary
++            : V8OrientationType::Enum::kLandscapePrimary);
++  }
+   return V8OrientationType(OrientationTypeToV8Enum(type_));
+ }
+ 
+ uint16_t ScreenOrientation::angle() const {
++  if (GetMoltskinScreenMetrics()) {
++    return 0;
++  }
+   return angle_;
+ }
+ 

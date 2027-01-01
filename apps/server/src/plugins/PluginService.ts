@@ -3,7 +3,9 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { ensureBuiltInColabCliInstalled } from "./BuiltInColabCli.ts";
+import { ensureBuiltInDecepticonInstalled } from "./BuiltInDecepticon.ts";
 import { ensureBuiltInGoogleFlowInstalled } from "./BuiltInGoogleFlow.ts";
+import { ensureBuiltInMoltskinBrowserInstalled } from "./BuiltInMoltskinBrowser.ts";
 import {
   getAppMcpServersPath,
   loadAppMcpStore,
@@ -1048,6 +1050,8 @@ async function scanAllPluginEntries(baseDir: string): Promise<InternalPluginEntr
   if (!process.env.VITEST) {
     await ensureBuiltInColabCliInstalled(baseDir).catch(() => {});
     await ensureBuiltInGoogleFlowInstalled(baseDir).catch(() => {});
+    await ensureBuiltInMoltskinBrowserInstalled(baseDir).catch(() => {});
+    await ensureBuiltInDecepticonInstalled(baseDir).catch(() => {});
   }
   const state = await loadState(baseDir);
   const byId = new Map<string, InternalPluginEntry>();
@@ -2226,6 +2230,8 @@ export async function listAllGlobalMcps(baseDir: string): Promise<T3GlobalMcpsRe
   if (!process.env.VITEST) {
     await ensureBuiltInColabCliInstalled(baseDir).catch(() => {});
     await ensureBuiltInGoogleFlowInstalled(baseDir).catch(() => {});
+    await ensureBuiltInMoltskinBrowserInstalled(baseDir).catch(() => {});
+    await ensureBuiltInDecepticonInstalled(baseDir).catch(() => {});
   }
   const state = await loadState(baseDir);
   const home = getRealHomeDir();

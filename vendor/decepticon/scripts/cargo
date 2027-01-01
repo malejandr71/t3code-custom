@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source_root=${DECEPTICON_RUST_SOURCE_ROOT:?Run through scripts/dev-rust.sh}
+for root in "$source_root" ${DECEPTICON_RUST_EXTRA_SOURCE_ROOT:+"$DECEPTICON_RUST_EXTRA_SOURCE_ROOT"}; do
+    for source_dir in src tests examples benches; do
+        if [[ -d $root/$source_dir ]]; then
+            find "$root/$source_dir" -type f -name '*.rs' -exec touch {} +
+        fi
+    done
+    if [[ -f $root/build.rs ]]; then
+        touch "$root/build.rs"
+    fi
+done
+exec cargo "$@"

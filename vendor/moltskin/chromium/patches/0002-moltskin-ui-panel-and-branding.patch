@@ -1,0 +1,1156 @@
+diff --git a/chrome/browser/app_controller_mac.mm b/chrome/browser/app_controller_mac.mm
+index 0513dec6f9..bc87e60f17 100644
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -78,6 +78,7 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "chrome/browser/ui/browser_mac.h"
++#include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -678,6 +679,46 @@ static bool ObserveRegularProfiles() {
+   AppController* const app_controller_;  // Weak; owns us.
+ };
+ 
++namespace {
++
++bool ShouldMoltskinQuitOnLastWindowClose() {
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  return cmd && cmd->HasSwitch("moltskin-quit-on-last-window-close");
++}
++
++// Mirrors Windows/Linux lifetime on macOS when requested via
++// --moltskin-quit-on-last-window-close: keeps the startup ScopedKeepAlive
++// intact while launching and while any browser window exists (including
++// minimized/hidden windows), and releases it the instant the last Browser
++// closes so Chromium terminates cleanly instead of idling in the Dock.
++class MoltskinQuitOnLastWindowObserver : public BrowserCollectionObserver {
++ public:
++  MoltskinQuitOnLastWindowObserver() {
++    if (auto* collection = GlobalBrowserCollection::GetInstance()) {
++      observation_.Observe(collection);
++    }
++  }
++  ~MoltskinQuitOnLastWindowObserver() override = default;
++
++  void OnBrowserClosed(BrowserWindowInterface* browser) override {
++    if (!ShouldMoltskinQuitOnLastWindowClose()) {
++      return;
++    }
++    auto* collection = GlobalBrowserCollection::GetInstance();
++    if (!collection || !collection->IsEmpty()) {
++      return;
++    }
++    app_controller_mac::AllowApplicationToTerminate();
++    browser_shutdown::SetTryingToQuit(true);
++  }
++
++ private:
++  base::ScopedObservation<GlobalBrowserCollection, BrowserCollectionObserver>
++      observation_{this};
++};
++
++}  // namespace
++
+ @implementation AppController {
+   // Manages the state of the command menu items.
+   std::unique_ptr<CommandUpdater> _menuState;
+@@ -735,6 +776,9 @@ @implementation AppController {
+   // Observes changes to the active web contents.
+   std::unique_ptr<HandoffObserver> _handoffObserver;
+ 
++  // Releases macOS Dock keep-alive when the last Browser window closes.
++  std::unique_ptr<MoltskinQuitOnLastWindowObserver> _moltskinQuitObserver;
++
+   // This will be true after receiving a NSWorkspaceWillPowerOffNotification.
+   BOOL _isPoweringOff;
+ 
+@@ -1082,6 +1126,7 @@ - (void)applicationWillTerminate:(NSNotification*)aNotification {
+   [self setLastProfile:nullptr];
+ 
+   _profileAttributesStorageObserver.reset();
++  _moltskinQuitObserver.reset();
+   [self unregisterEventHandlers];
+   _profileBookmarkMenuBridgeMap.clear();
+ }
+@@ -1359,6 +1404,10 @@ - (void)applicationDidFinishLaunching:(NSNotification*)notify {
+   }
+ 
+   _handoffObserver = std::make_unique<HandoffObserver>(self);
++  if (ShouldMoltskinQuitOnLastWindowClose()) {
++    _moltskinQuitObserver =
++        std::make_unique<MoltskinQuitOnLastWindowObserver>();
++  }
+ 
+   ASWebAuthenticationSessionWebBrowserSessionManager.sharedManager
+       .sessionHandler = self;
+@@ -1383,8 +1432,10 @@ - (void)observeValueForKeyPath:(NSString*)keyPath
+                              forKeyPath:@"activationPolicy"
+                                 context:nullptr];
+     _runningApplication = nil;
+-    _keepAlive = std::make_unique<ScopedKeepAlive>(
+-        KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
++    if (!ShouldMoltskinQuitOnLastWindowClose()) {
++      _keepAlive = std::make_unique<ScopedKeepAlive>(
++          KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
++    }
+   }
+ }
+ 
+diff --git a/chrome/browser/taskbar/taskbar_decorator_win.cc b/chrome/browser/taskbar/taskbar_decorator_win.cc
+index 75904415b2..4b4e9b51f3 100644
+--- a/chrome/browser/taskbar/taskbar_decorator_win.cc
++++ b/chrome/browser/taskbar/taskbar_decorator_win.cc
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -194,6 +195,77 @@ void DrawTaskbarDecoration(gfx::NativeWindow window, const gfx::Image* image) {
+ }
+ 
+ void UpdateTaskbarDecoration(Profile* profile, gfx::NativeWindow window) {
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("moltskin-dock-badge")) {
++    std::string badge_utf8 =
++        base::WideToUTF8(cmd->GetSwitchValueNative("moltskin-dock-badge"));
++    if (!badge_utf8.empty()) {
++      HWND hwnd = views::HWNDForNativeWindow(window);
++      std::string c_raw = cmd->GetSwitchValueASCII("moltskin-badge-color");
++      if (!c_raw.empty() && c_raw.front() == '#') {
++        c_raw.erase(0, 1);
++      }
++      SkColor bg = SkColorSetRGB(0x1E, 0x6F, 0x63);
++      if (c_raw == "plain" || c_raw == "text") {
++        bg = SkColorSetRGB(0x26, 0x30, 0x42);
++      } else if (c_raw.size() == 6) {
++        auto nib = [](char ch) -> int {
++          if (ch >= '0' && ch <= '9') return ch - '0';
++          if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
++          if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
++          return -1;
++        };
++        int r1 = nib(c_raw[0]), r2 = nib(c_raw[1]);
++        int g1 = nib(c_raw[2]), g2 = nib(c_raw[3]);
++        int b1 = nib(c_raw[4]), b2 = nib(c_raw[5]);
++        if (r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0) {
++          bg = SkColorSetRGB((r1 << 4) | r2, (g1 << 4) | g2, (b1 << 4) | b2);
++        }
++      }
++      auto badge = std::make_unique<SkBitmap>();
++      badge->allocN32Pixels(kOverlayIconSize, kOverlayIconSize);
++      SkCanvas canvas(*badge.get(),
++                      skia::LegacyDisplayGlobals::GetSkSurfaceProps());
++      canvas.clear(SK_ColorTRANSPARENT);
++      SkPaint paint;
++      paint.setAntiAlias(true);
++      paint.setColor(bg);
++      canvas.drawRRect(
++          SkRRect::MakeRectXY(SkRect::MakeXYWH(0, 2, kOverlayIconSize, 12), 6,
++                              6),
++          paint);
++      paint.reset();
++      paint.setAntiAlias(true);
++      paint.setColor(SK_ColorWHITE);
++      SkFont font = skia::DefaultFont();
++      // Truncate by UTF-16 code units (preserving surrogate pairs) rather than
++      // raw UTF-8 bytes so CJK badges (e.g. "主号") never split mid-character.
++      std::u16string short_u16 = base::UTF8ToUTF16(badge_utf8);
++      if (short_u16.size() > 4) {
++        size_t cut = 4;
++        if (cut > 0 && short_u16[cut - 1] >= 0xD800 &&
++            short_u16[cut - 1] <= 0xDBFF) {
++          --cut;
++        }
++        short_u16.resize(cut);
++      }
++      std::string short_txt = base::UTF16ToUTF8(short_u16);
++      SkRect bounds;
++      int text_size = 11;
++      do {
++        font.setSize(text_size--);
++        font.measureText(short_txt.c_str(), short_txt.size(),
++                         SkTextEncoding::kUTF8, &bounds);
++      } while (text_size >= 6 &&
++               (bounds.width() > kOverlayIconSize - 2 || bounds.height() > 10));
++      canvas.drawSimpleText(
++          short_txt.c_str(), short_txt.size(), SkTextEncoding::kUTF8,
++          (kOverlayIconSize - bounds.width()) * 0.5f - bounds.x(),
++          8.0f - bounds.height() * 0.5f - bounds.y(), font, paint);
++      PostSetOverlayIcon(hwnd, std::move(badge), badge_utf8);
++      return;
++    }
++  }
+   if (profile->IsGuestSession() ||
+       // Browser process and profile manager may be null in tests.
+       (g_browser_process && g_browser_process->profile_manager() &&
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+index f36f7bd328..2cc23eb966 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -1012,6 +1012,9 @@ void BrowserWebContentsDelegate::DraggableRegionsChanged(
+     content::WebContents* contents) {
+   if (app_browser_controller_) {
+     app_browser_controller_->DraggableRegionsChanged(regions, contents);
++  } else if (auto* browser_view =
++                 BrowserView::GetBrowserViewForBrowser(&*browser_)) {
++    browser_view->UpdateMoltskinDraggableRegions(regions, contents);
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/cocoa/main_menu_builder.mm b/chrome/browser/ui/cocoa/main_menu_builder.mm
+index 5e507eb268..42cd611732 100644
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -6,9 +6,11 @@
+ 
+ #include <AvailabilityVersions.h>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/i18n/rtl.h"
+ #include "base/mac/mac_util.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/browser_features.h"
+@@ -616,6 +618,123 @@
+                       const std::u16string& product_name,
+                       bool is_pwa,
+                       bool is_rtl) {
++  std::u16string effective_product_name = product_name;
++  if (!is_pwa && !product_name.empty()) {
++    NSBundle* bundle = NSBundle.mainBundle;
++    NSString* bundle_name =
++        [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
++    if (![bundle_name isKindOfClass:[NSString class]] ||
++        bundle_name.length == 0) {
++      bundle_name = [bundle objectForInfoDictionaryKey:@"CFBundleName"];
++    }
++    if ([bundle_name isKindOfClass:[NSString class]] &&
++        bundle_name.length > 0 &&
++        ![bundle_name isEqualToString:@"Chromium"]) {
++      effective_product_name = base::SysNSStringToUTF16(bundle_name);
++    }
++  }
++  if (nsapp) {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (cmd->HasSwitch("moltskin-dock-badge")) {
++      std::string badge = cmd->GetSwitchValueNative("moltskin-dock-badge");
++      if (!badge.empty() && badge.size() <= 32) {
++        NSString* badge_ns = base::SysUTF8ToNSString(badge);
++        NSImage* base_icon = [nsapp applicationIconImage];
++        std::string color_raw = cmd->GetSwitchValueASCII("moltskin-badge-color");
++        if (!color_raw.empty() && color_raw.front() == '#') {
++          color_raw.erase(0, 1);
++        }
++        CGFloat r_c = 0x1E / 255.0, g_c = 0x6F / 255.0, b_c = 0x63 / 255.0;
++        if (color_raw == "plain" || color_raw == "text") {
++          r_c = 0x24 / 255.0;
++          g_c = 0x30 / 255.0;
++          b_c = 0x42 / 255.0;
++        } else if (color_raw.size() == 6) {
++          auto hex_nib = [](char c) -> int {
++            if (c >= '0' && c <= '9') return c - '0';
++            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
++            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
++            return -1;
++          };
++          int r1 = hex_nib(color_raw[0]), r2 = hex_nib(color_raw[1]);
++          int g1 = hex_nib(color_raw[2]), g2 = hex_nib(color_raw[3]);
++          int b1 = hex_nib(color_raw[4]), b2 = hex_nib(color_raw[5]);
++          if (r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0) {
++            r_c = ((r1 << 4) | r2) / 255.0;
++            g_c = ((g1 << 4) | g2) / 255.0;
++            b_c = ((b1 << 4) | b2) / 255.0;
++          }
++        }
++        if (badge_ns.length > 0 && base_icon) {
++          NSColor* pill_fill = [NSColor colorWithSRGBRed:r_c
++                                                   green:g_c
++                                                    blue:b_c
++                                                   alpha:0.97];
++          NSImage* badged_icon = [NSImage
++              imageWithSize:NSMakeSize(512, 512)
++                    flipped:NO
++             drawingHandler:^BOOL(NSRect dst_rect) {
++               [base_icon drawInRect:dst_rect
++                            fromRect:NSZeroRect
++                           operation:NSCompositingOperationSourceOver
++                            fraction:1.0];
++               NSRect pill_rect = NSMakeRect(10, 18, 492, 196);
++               NSBezierPath* pill_path =
++                   [NSBezierPath bezierPathWithRoundedRect:pill_rect
++                                                   xRadius:98
++                                                   yRadius:98];
++               [NSGraphicsContext saveGraphicsState];
++               NSShadow* shadow = [[NSShadow alloc] init];
++               shadow.shadowOffset = NSMakeSize(0, -6);
++               shadow.shadowBlurRadius = 14;
++               shadow.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.48];
++               [shadow set];
++               [pill_fill setFill];
++               [pill_path fill];
++               [NSGraphicsContext restoreGraphicsState];
++
++               [[NSColor colorWithWhite:1.0 alpha:0.28] setStroke];
++               pill_path.lineWidth = 4.0;
++               [pill_path stroke];
++
++               NSShadow* txt_shadow = [[NSShadow alloc] init];
++               txt_shadow.shadowOffset = NSMakeSize(0, -2);
++               txt_shadow.shadowBlurRadius = 4;
++               txt_shadow.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.45];
++
++               CGFloat font_pt = 128.0;
++               NSDictionary* attrs = nil;
++               NSSize txt_sz = NSZeroSize;
++               while (font_pt >= 54.0) {
++                 NSFont* font = [NSFont systemFontOfSize:font_pt
++                                                  weight:NSFontWeightHeavy];
++                 attrs = @{
++                   NSFontAttributeName : font,
++                   NSForegroundColorAttributeName : NSColor.whiteColor,
++                   NSShadowAttributeName : txt_shadow,
++                 };
++                 txt_sz = [badge_ns sizeWithAttributes:attrs];
++                 if (txt_sz.width <= 454.0 && txt_sz.height <= 168.0) {
++                   break;
++                 }
++                 font_pt -= 6.0;
++               }
++               NSPoint pt = NSMakePoint(
++                   NSMidX(pill_rect) - txt_sz.width * 0.5,
++                   NSMidY(pill_rect) - txt_sz.height * 0.5);
++               [badge_ns drawAtPoint:pt withAttributes:attrs];
++               return YES;
++             }];
++          [nsapp setApplicationIconImage:badged_icon];
++          nsapp.dockTile.badgeLabel = nil;
++          [nsapp.dockTile display];
++        } else if (badge_ns.length > 0) {
++          nsapp.dockTile.badgeLabel = badge_ns;
++          [nsapp.dockTile display];
++        }
++      }
++    }
++  }
+   AcceleratorsCocoa::CreateForPWA(is_pwa);
+ 
+   NSMenu* main_menu = [[NSMenu alloc] initWithTitle:@""];
+@@ -631,7 +750,8 @@
+            &BuildWindowMenu,
+            &BuildHelpMenu,
+        }) {
+-    auto item = builder(nsapp, app_delegate, product_name, is_pwa, is_rtl);
++    auto item =
++        builder(nsapp, app_delegate, effective_product_name, is_pwa, is_rtl);
+     if (item) {
+       [main_menu addItem:item];
+     }
+diff --git a/chrome/browser/ui/navigator/BUILD.gn b/chrome/browser/ui/navigator/BUILD.gn
+index 29e1385322..7192183ee8 100644
+--- a/chrome/browser/ui/navigator/BUILD.gn
++++ b/chrome/browser/ui/navigator/BUILD.gn
+@@ -96,6 +96,7 @@ source_set("impl") {
+       "//chrome/browser/ui/browser_ui_controller",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/location_bar",
++      "//chrome/browser/ui/startup",
+       "//chrome/browser/ui/tabs:features",
+       "//chrome/browser/ui/tabs:tab_strip",
+       "//chrome/browser/ui/waap:window_creation",
+diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+index 3dd21b8a25..5e1090a172 100644
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -41,6 +41,7 @@
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params_utils.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
++#include "chrome/browser/ui/startup/url_util.h"
+ #include "chrome/browser/ui/status_bubble.h"
+ #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+@@ -677,6 +678,13 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+   TRACE_EVENT1("navigation", "chrome::Navigate", "disposition",
+                params->disposition);
+   CHECK(params);
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++  // Resolve before target selection so the tab displays the HTTP origin and
++  // the panel is loaded as an ordinary web document.
++  if (!params->is_renderer_initiated && !params->initiator_origin) {
++    startup::ResolveMoltskinPanelURL(&params->url);
++  }
++#endif
+   BrowserWindowInterface* source_browser = params->browser;
+   if (source_browser) {
+     params->initiating_profile = source_browser->GetProfile();
+diff --git a/chrome/browser/ui/startup/infobar_utils.cc b/chrome/browser/ui/startup/infobar_utils.cc
+index 94d977bdfc..ac733fbeb9 100644
+--- a/chrome/browser/ui/startup/infobar_utils.cc
++++ b/chrome/browser/ui/startup/infobar_utils.cc
+@@ -70,6 +70,7 @@
+ #include "chrome/browser/startup/startup_launch_manager.h"  // nogncheck
+ #include "chrome/browser/ui/startup/startup_launch_infobar_manager_impl.h"  // nogncheck
+ #endif
++#include "third_party/blink/public/common/moltskin_switches.h"
+ 
+ namespace {
+ bool ShouldShowBadFlagsSecurityWarnings() {
+@@ -94,8 +95,11 @@ bool ShouldShowBadFlagsSecurityWarnings() {
+ // This is a separate function to avoid accidentally reading the switch from
+ // `startup_command_line`.
+ bool IsAutomationEnabled() {
+-  return base::CommandLine::ForCurrentProcess()->HasSwitch(
+-      switches::kEnableAutomation);
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd->HasSwitch(blink::switches::kMoltskinHideWebdriver)) {
++    return false;
++  }
++  return cmd->HasSwitch(switches::kEnableAutomation);
+ }
+ 
+ // This is a separate function to avoid accidentally reading the switch from
+diff --git a/chrome/browser/ui/startup/url_util.cc b/chrome/browser/ui/startup/url_util.cc
+index 1ea5da44b9..91de3ab8d0 100644
+--- a/chrome/browser/ui/startup/url_util.cc
++++ b/chrome/browser/ui/startup/url_util.cc
+@@ -4,7 +4,10 @@
+ 
+ #include "chrome/browser/ui/startup/url_util.h"
+ 
++#include "base/command_line.h"
+ #include "base/logging.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "build/build_config.h"
+ #include "chrome/common/url_constants.h"
+ #include "chrome/common/webui_url_constants.h"
+@@ -25,6 +28,8 @@ namespace startup {
+ 
+ namespace {
+ 
++constexpr char kMoltskinPanelURL[] = "chrome://moltskin/";
++
+ // Returns true if `url` is invalid or uses a nested scheme
+ // (filesystem: or blob:) that could be used to launder privileged origins.
+ bool IsNestedOrInvalid(const GURL& url) {
+@@ -33,6 +38,22 @@ bool IsNestedOrInvalid(const GURL& url) {
+ 
+ }  // namespace
+ 
++void ResolveMoltskinPanelURL(GURL* url) {
++  if (!url->is_valid() || url->spec() != kMoltskinPanelURL) {
++    return;
++  }
++  unsigned port = 8765;
++  const auto* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch("moltskin-panel-port")) {
++    const auto value = command_line->GetSwitchValueASCII("moltskin-panel-port");
++    if (!base::ContainsOnlyChars(value, "0123456789") ||
++        !base::StringToUint(value, &port) || port == 0 || port > 65535) {
++      return;
++    }
++  }
++  *url = GURL("http://127.0.0.1:" + base::NumberToString(port) + "/");
++}
++
+ bool ValidateLaunchUrlWebSafe(const GURL& url) {
+   if (IsNestedOrInvalid(url)) {
+     return false;
+@@ -51,6 +72,12 @@ bool ValidateLaunchUrlWebUnsafe(const GURL& url) {
+     return false;
+   }
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++  // Only the exact panel shortcut may be passed by a native launcher.
++  if (url.spec() == kMoltskinPanelURL) {
++    return true;
++  }
++#endif
+   bool url_points_to_an_approved_settings_page = false;
+ #if BUILDFLAG(IS_CHROMEOS)
+   // In ChromeOS, allow any settings page to be specified on the command line.
+diff --git a/chrome/browser/ui/startup/url_util.h b/chrome/browser/ui/startup/url_util.h
+index c6e0c8202e..7fbdf4221b 100644
+--- a/chrome/browser/ui/startup/url_util.h
++++ b/chrome/browser/ui/startup/url_util.h
+@@ -9,6 +9,9 @@ class GURL;
+ 
+ namespace startup {
+ 
++// Resolve the desktop panel shortcut before a browser-initiated navigation.
++void ResolveMoltskinPanelURL(GURL* url);
++
+ // Validates a URL passed during startup or external system events
+ // (Command-Line, macOS Intents, Android JNI Intents).
+ //
+diff --git a/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc b/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc
+index 63687a8691..b2a089069e 100644
+--- a/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc
++++ b/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc
+@@ -142,7 +142,9 @@ void BrowserCaptionButtonContainer::OnWindowControlsOverlayEnabledChanged() {
+ 
+     // BrowserView paints to a layer, so this view must do the same to ensure
+     // that it paints on top of the BrowserView.
+-    SetPaintToLayer();
++    if (!layer()) {
++      SetPaintToLayer();
++    }
+   } else {
+     SetBackground(nullptr);
+     DestroyLayer();
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_win.cc b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+index 8bcc77c6b9..2526919cfb 100644
+--- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+@@ -216,7 +216,13 @@ gfx::Size BrowserFrameViewWin::GetMinimumSize() const {
+ }
+ 
+ void BrowserFrameViewWin::WindowControlsOverlayEnabledChanged() {
++  if (GetBrowserView()->IsWindowControlsOverlayEnabled()) {
++    SafeInvoke(window_icon_.get()).Then(&views::View::SetVisible, false);
++    SafeInvoke(window_title_.get()).Then(&views::View::SetVisible, false);
++  }
+   caption_button_container_->OnWindowControlsOverlayEnabledChanged();
++  caption_button_container_->SchedulePaint();
++  SchedulePaint();
+ }
+ 
+ void BrowserFrameViewWin::LayoutWebAppWindowTitle(
+@@ -607,6 +613,14 @@ bool BrowserFrameViewWin::ShouldShowWindowTitle(TitlebarType type) const {
+ }
+ 
+ SkColor BrowserFrameViewWin::GetTitlebarColor() const {
++  if (GetBrowserView()->IsMoltskinPanelWco()) {
++    if (content::WebContents* contents =
++            GetBrowserView()->GetActiveWebContents()) {
++      if (std::optional<SkColor> theme_color = contents->GetThemeColor()) {
++        return SkColorSetA(*theme_color, SK_AlphaOPAQUE);
++      }
++    }
++  }
+   return GetFrameColor(BrowserFrameActiveState::kUseCurrent);
+ }
+ 
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+index bac0151e61..d9da443785 100644
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -314,6 +314,7 @@
+ #include "media/capture/capture_switches.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+ #include "ui/accessibility/ax_enums.mojom-shared.h"
+ #include "ui/accessibility/ax_node_data.h"
+ #include "ui/accessibility/platform/assistive_tech.h"
+@@ -344,6 +345,7 @@
+ #include "ui/gfx/animation/animation_runner.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
++#include "ui/gfx/draggable_region.h"
+ #include "ui/gfx/geometry/outsets.h"
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -2038,6 +2040,12 @@ void BrowserView::OnActiveTabChanged(content::WebContents* old_contents,
+ 
+   WebContentsObserver::Observe(new_contents);
+ 
++  if (IsMoltskinPanelWco()) {
++    moltskin_draggable_region_ = std::nullopt;
++    new_contents->SetSupportsDraggableRegions(true);
++    InvalidateLayout();
++  }
++
+   // If |contents_web_view| already has the correct WebContents, we can save
+   // some work.  This also prevents extra events from being reported by the
+   // Visibility API under Windows, as ChangeWebContents will briefly hide
+@@ -2182,6 +2190,9 @@ void BrowserView::OnTabDetached(content::WebContents* contents,
+ 
+   // This is to unsubscribe the Window Management permission subscriber.
+   window_management_subscription_.reset();
++  if (IsMoltskinPanelWco()) {
++    moltskin_draggable_region_ = std::nullopt;
++  }
+ 
+   // We need to reset the current tab contents to null before it gets
+   // freed. This is because the focus manager performs some operations
+@@ -2625,7 +2636,33 @@ void BrowserView::LinkOpeningFromGesture(
+   link_opened_from_gesture_callbacks_.Notify(disposition);
+ }
+ 
++bool BrowserView::IsMoltskinPanelWco() const {
++#if BUILDFLAG(IS_WIN)
++  if (!browser_ ||
++      browser_->GetType() != BrowserWindowInterface::Type::TYPE_APP) {
++    return false;
++  }
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  return cmd && cmd->HasSwitch("moltskin-panel-port") &&
++         cmd->HasSwitch("moltskin-panel-wco");
++#else
++  return false;
++#endif
++}
++
++void BrowserView::UpdateMoltskinDraggableRegions(
++    const std::vector<blink::mojom::DraggableRegionPtr>& regions,
++    content::WebContents* contents) {
++  if (!IsMoltskinPanelWco() || contents != GetActiveWebContents()) {
++    return;
++  }
++  moltskin_draggable_region_ = gfx::DraggableRegionsToSkRegion(regions);
++}
++
+ bool BrowserView::AppUsesWindowControlsOverlay() const {
++  if (IsMoltskinPanelWco()) {
++    return true;
++  }
+   auto* const app_controller = web_app::AppBrowserController::From(browser());
+   return app_controller && app_controller->AppUsesWindowControlsOverlay();
+ }
+@@ -2649,8 +2686,10 @@ void BrowserView::UpdateWindowControlsOverlayEnabled() {
+   // action is required. See `UpdateWindowControlsOverlayAvailable()` for the
+   // conditions under which WCO is available.
+   auto* const app_controller = web_app::AppBrowserController::From(browser());
+-  bool enabled = is_window_controls_overlay_available_ && app_controller &&
+-                 app_controller->IsWindowControlsOverlayEnabled();
++  bool enabled = is_window_controls_overlay_available_ &&
++                 (IsMoltskinPanelWco() ||
++                  (app_controller &&
++                   app_controller->IsWindowControlsOverlayEnabled()));
+ 
+   if (enabled == window_controls_overlay_enabled_) {
+     return;
+@@ -2658,6 +2697,12 @@ void BrowserView::UpdateWindowControlsOverlayEnabled() {
+ 
+   window_controls_overlay_enabled_ = enabled;
+ 
++  if (window_controls_overlay_enabled_ && IsMoltskinPanelWco()) {
++    if (auto* contents = GetActiveWebContents()) {
++      contents->SetSupportsDraggableRegions(true);
++    }
++  }
++
+   // Clear the title-bar-area rect when window controls overlay is disabled.
+   if (!window_controls_overlay_enabled_) {
+     // The web contents can be null while the window is closing, but possibly
+@@ -3077,6 +3122,20 @@ void BrowserView::DidFinishNavigation(
+   }
+ }
+ 
++void BrowserView::PrimaryPageChanged(content::Page&) {
++  if (IsMoltskinPanelWco()) {
++    moltskin_draggable_region_ = std::nullopt;
++  }
++}
++
++void BrowserView::DidChangeThemeColor() {
++  if (IsMoltskinPanelWco() && browser_widget_) {
++    SafeInvoke(browser_widget_.get())
++        .Then(&BrowserWidget::GetFrameView)
++        .Then(&BrowserFrameView::WindowControlsOverlayEnabledChanged);
++  }
++}
++
+ void BrowserView::TouchModeChanged() {
+ #if BUILDFLAG(IS_CHROMEOS)
+   if (ui::TouchUiController::Get()->touch_ui()) {
+@@ -4021,11 +4080,17 @@ views::View* BrowserView::GetInitiallyFocusedView() {
+ }
+ 
+ bool BrowserView::ShouldShowWindowTitle() const {
++  if (IsMoltskinPanelWco()) {
++    return false;
++  }
+   return WindowFeatureController::From(browser_)->SupportsWindowFeature(
+       WindowFeatureController::WindowFeature::kFeatureTitleBar);
+ }
+ 
+ bool BrowserView::ShouldShowWindowIcon() const {
++  if (IsMoltskinPanelWco()) {
++    return false;
++  }
+ #if !BUILDFLAG(IS_CHROMEOS)
+   if (GetIsWebAppType() && !GetSupportsTabStrip()) {
+     return true;
+@@ -4608,8 +4673,11 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+   // mouse events that fall within the draggable region.
+   web_app::AppBrowserController* controller =
+       web_app::AppBrowserController::From(browser());
+-  if (AreDraggableRegionsEnabled() && controller &&
+-      controller->draggable_region().has_value()) {
++  const std::optional<SkRegion>& draggable_region =
++      (controller && controller->draggable_region().has_value())
++          ? controller->draggable_region()
++          : moltskin_draggable_region_;
++  if (AreDraggableRegionsEnabled() && draggable_region.has_value()) {
+     gfx::Point point_in_browser_view_coords(location);
+     views::View::ConvertPointToTarget(GetWidget()->GetRootView(), this,
+                                       &point_in_browser_view_coords);
+@@ -4622,7 +4690,7 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+ 
+     // Draggable regions should be ignored for clicks into any browser view's
+     // owned widgets, for example alerts, permission prompts or find bar.
+-    return !controller->draggable_region()->contains(
++    return !draggable_region->contains(
+                point_in_contents_web_view_coords.x(),
+                point_in_contents_web_view_coords.y()) ||
+            WidgetOwnedByAnchorContainsPoint(point_in_browser_view_coords);
+@@ -4866,15 +4934,18 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+   // we're in an app defined draggable region so we can return `HTCAPTION`.
+   web_app::AppBrowserController* controller =
+       web_app::AppBrowserController::From(browser());
++  const std::optional<SkRegion>& draggable_region =
++      (controller && controller->draggable_region().has_value())
++          ? controller->draggable_region()
++          : moltskin_draggable_region_;
+ 
+-  if (AreDraggableRegionsEnabled() && controller &&
+-      controller->draggable_region().has_value()) {
++  if (AreDraggableRegionsEnabled() && draggable_region.has_value()) {
+     // Draggable regions are defined relative to the web contents.
+     gfx::Point point_in_contents_web_view_coords(point_in_browser_view_coords);
+     views::View::ConvertPointToTarget(this, GetContentsView(),
+                                       &point_in_contents_web_view_coords);
+ 
+-    if (controller->draggable_region()->contains(
++    if (draggable_region->contains(
+             point_in_contents_web_view_coords.x(),
+             point_in_contents_web_view_coords.y())) {
+       // Draggable regions should be ignored for clicks into any browser view's
+diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
+index 39f1b1c431..b49ad024b5 100644
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -53,6 +53,8 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "third_party/blink/public/common/permissions/permission_utils.h"
++#include "third_party/blink/public/mojom/page/draggable_region.mojom-forward.h"
++#include "third_party/skia/include/core/SkRegion.h"
+ #include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/identifier/typed_identifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -475,6 +477,16 @@ class BrowserView : public BrowserWindow,
+   // of a full titlebar. This is only supported for desktop web apps.
+   bool IsWindowControlsOverlayEnabled() const;
+ 
++  // Returns true when this TYPE_APP window is the Moltskin desktop panel
++  // running in frameless Windows Window Controls Overlay mode.
++  bool IsMoltskinPanelWco() const;
++
++  // Updates CSS -webkit-app-region draggable regions for the Moltskin panel
++  // WCO window (which runs via --app without an AppBrowserController).
++  void UpdateMoltskinDraggableRegions(
++      const std::vector<blink::mojom::DraggableRegionPtr>& regions,
++      content::WebContents* contents);
++
+   // Enable or disable the window controls overlay and notify the browser frame
+   // view of the update.
+   void ToggleWindowControlsOverlayEnabled(base::OnceClosure done);
+@@ -721,6 +733,8 @@ class BrowserView : public BrowserWindow,
+   void TitleWasSet(content::NavigationEntry* entry) override;
+   void DidFinishNavigation(
+       content::NavigationHandle* navigation_handle) override;
++  void PrimaryPageChanged(content::Page& page) override;
++  void DidChangeThemeColor() override;
+ 
+   // views::ClientView:
+   views::CloseRequestResult OnWindowCloseRequested() override;
+@@ -1385,6 +1399,7 @@ class BrowserView : public BrowserWindow,
+   bool is_window_controls_overlay_available_ = false;
+   bool unframed_mode_enabled_ = false;
+   bool window_management_permission_granted_ = false;
++  std::optional<SkRegion> moltskin_draggable_region_;
+ 
+   // True if the browser window has been shown at least once.
+   bool window_has_shown_ = false;
+diff --git a/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc
+index a6efac48fe..0a933f789e 100644
+--- a/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc
+@@ -215,10 +215,17 @@ gfx::Rect BrowserViewAppLayoutImpl::CalculateTopContainerLayout(
+     CalculateTitlebarLayout(layout, params);
+   } else if (!views().web_app_frame_toolbar) {
+ #if !BUILDFLAG(IS_MAC)
+-    // If there's no toolbar at all, still have to make room for the titlebar.
+-    // Note that on Mac, the titlebar area is native, so it is not counted in
+-    // the client area and no adjustment is necessary.
+-    params.SetTop(GetBoundsBetweenExclusionZones(params).bottom());
++    if (delegate().IsWindowControlsOverlayEnabled()) {
++      // Keep WebContents extending all the way to the top edge under WCO and
++      // publish the unobscured titlebar strip to WebContents.
++      overlay_rect_ = GetBoundsBetweenExclusionZones(params);
++    } else {
++      // If there's no toolbar at all, still have to make room for the titlebar.
++      // Note that on Mac, the titlebar area is native, so it is not counted in
++      // the client area and no adjustment is necessary.
++      params.SetTop(GetBoundsBetweenExclusionZones(params).bottom());
++      overlay_rect_ = std::nullopt;
++    }
+ #endif
+   }
+ 
+diff --git a/chrome/browser/ui/views/frame/windows_caption_button.cc b/chrome/browser/ui/views/frame/windows_caption_button.cc
+index a24088e544..49e4837273 100644
+--- a/chrome/browser/ui/views/frame/windows_caption_button.cc
++++ b/chrome/browser/ui/views/frame/windows_caption_button.cc
+@@ -73,6 +73,11 @@ gfx::Size WindowsCaptionButton::CalculatePreferredSize(
+ }
+ 
+ SkColor WindowsCaptionButton::GetBaseForegroundColor() const {
++  if (frame_view_->GetBrowserView()->IsMoltskinPanelWco()) {
++    const SkColor bg = frame_view_->GetTitlebarColor();
++    return color_utils::IsDark(bg) ? SkColorSetRGB(0xF1, 0xF5, 0xF9)
++                                   : SkColorSetRGB(0x1E, 0x29, 0x3B);
++  }
+   // On Windows, the caption buttons are always on the right. If the horizontal
+   // tab strip isn't rendered, then the caption buttons will always be on the
+   // toolbar.
+diff --git a/chrome/browser/ui/views/toolbar/BUILD.gn b/chrome/browser/ui/views/toolbar/BUILD.gn
+index 211453abc0..defd94d25a 100644
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -291,12 +291,14 @@ source_set("impl") {
+     "//chrome/browser/ui/customize_chrome",
+     "//chrome/browser/ui/extensions",
+     "//chrome/browser/ui/hats",
++    "//chrome/browser/ui/navigator",
+     "//chrome/browser/ui/omnibox",
+     "//chrome/browser/ui/profiles",
+     "//chrome/browser/ui/safety_hub",
+     "//chrome/browser/ui/side_panel",
+     "//chrome/browser/ui/side_panel:side_panel_views_dependent",
+     "//chrome/browser/ui/signin",
++    "//chrome/browser/ui/startup",
+     "//chrome/browser/ui/tabs:tab_enums",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/tabs:tab_strip_model_observer",
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index 92f0a46aa4..3a2cb4483c 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -20,6 +20,7 @@
+ #include "base/notimplemented.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
++#include "third_party/blink/public/common/moltskin_switches.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/actor/ui/actor_ui_metrics.h"
+@@ -58,9 +59,12 @@
+ #include "chrome/browser/ui/global_error/global_error_service_factory.h"
+ #include "chrome/browser/ui/intent_picker_tab_helper.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/omnibox/omnibox_view.h"
+ #include "chrome/browser/ui/page_action/page_action_properties_provider.h"
+ #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
++#include "chrome/browser/ui/startup/url_util.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_prefs.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -150,13 +154,16 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/canvas_image_source.h"
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/vector_icon_types.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/actions/action_view_controller.h"
+ #include "ui/views/background.h"
++#include "ui/views/border.h"
+ #include "ui/views/cascading_property.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/separator.h"
+@@ -189,6 +196,230 @@ DEFINE_UI_CLASS_PROPERTY_KEY(ActionItemEngagedIndicatorStyle,
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++const gfx::VectorIcon& MoltskinToolbarIcon() {
++  // Moltskin chameleon brand silhouette (derived from web/logo.svg).
++  using enum gfx::CommandType;
++  static constexpr gfx::PathElement kPath[] = {
++      CANVAS_DIMENSIONS, 192,
++      // Moltskin chameleon tail
++      MOVE_TO, 24, 113,
++      CUBIC_TO, 12, 115, 7, 128, 12, 139,
++      CUBIC_TO, 18, 154, 36, 160, 52, 153,
++      CUBIC_TO, 69, 146, 77, 133, 81, 111,
++      LINE_TO, 85, 97,
++      LINE_TO, 69, 88,
++      LINE_TO, 63, 116,
++      CUBIC_TO, 60, 135, 49, 145, 38, 145,
++      CUBIC_TO, 27, 145, 19, 138, 20, 129,
++      CUBIC_TO, 20, 123, 24, 119, 29, 119,
++      CUBIC_TO, 34, 119, 36, 123, 35, 126,
++      CUBIC_TO, 34.4f, 128, 33, 129, 31, 130,
++      CUBIC_TO, 38, 132, 44, 128, 44, 121,
++      CUBIC_TO, 44, 112, 35, 109, 24, 113,
++      CLOSE,
++      // Moltskin chameleon body & eye
++      MOVE_TO, 61, 124,
++      CUBIC_TO, 65, 110, 60, 92, 71, 76,
++      CUBIC_TO, 83, 58, 104, 49, 125, 51,
++      LINE_TO, 135, 52,
++      LINE_TO, 148, 39,
++      CUBIC_TO, 150, 37, 152, 37, 154, 39,
++      LINE_TO, 182, 69,
++      CUBIC_TO, 184.7f, 71.7f, 184.7f, 74.3f, 182, 77,
++      LINE_TO, 180, 79,
++      CUBIC_TO, 175.3f, 81.5f, 169.7f, 82.9f, 163, 83.2f,
++      CUBIC_TO, 167, 85.1f, 171, 85.8f, 175, 85.3f,
++      CUBIC_TO, 166, 97, 153.1f, 102, 135, 103,
++      CUBIC_TO, 124, 113, 111, 119, 97, 120,
++      CUBIC_TO, 82, 121, 75, 117, 70, 114,
++      CLOSE,
++      NEW_PATH,
++      PATH_MODE_CLEAR,
++      MOVE_TO, 154, 59.5f,
++      CUBIC_TO, 150.4f, 59.5f, 147.5f, 62.4f, 147.5f, 66,
++      CUBIC_TO, 147.5f, 69.6f, 150.4f, 72.5f, 154, 72.5f,
++      CUBIC_TO, 157.6f, 72.5f, 160.5f, 69.6f, 160.5f, 66,
++      CUBIC_TO, 160.5f, 62.4f, 157.6f, 59.5f, 154, 59.5f, CLOSE,
++      // Moltskin chameleon legs
++      NEW_PATH,
++      MOVE_TO, 130, 99,
++      LINE_TO, 135, 117,
++      LINE_TO, 148, 116,
++      LINE_TO, 144, 122,
++      LINE_TO, 129, 124,
++      CUBIC_TO, 126.3f, 124, 124.3f, 122.7f, 123, 120,
++      LINE_TO, 116, 108,
++      CLOSE,
++      MOVE_TO, 92, 110,
++      LINE_TO, 104, 115,
++      LINE_TO, 92, 128,
++      LINE_TO, 104, 127,
++      LINE_TO, 99, 134,
++      LINE_TO, 83, 135,
++      CUBIC_TO, 79.7f, 135, 78.7f, 133.3f, 80, 130,
++      CLOSE,
++  };
++  static constexpr gfx::VectorIconRep kRep[] = {{kPath}};
++  static constexpr gfx::VectorIcon kIcon(kRep, 1, "moltskin_toolbar");
++  return kIcon;
++}
++
++void OpenMoltskinWorkbench(BrowserWindowInterface* browser) {
++  const base::CommandLine* command_line =
++      base::CommandLine::ForCurrentProcess();
++  GURL target(command_line->GetSwitchValueASCII(
++      blink::switches::kMoltskinWorkbenchURL));
++  if (!target.is_valid() || !target.SchemeIs("http")) {
++    return;
++  }
++  // Always open a fresh foreground workbench start-page tab on click so users
++  // get immediate feedback and never accidentally jump to the manager panel.
++  NavigateParams params(browser, target, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  params.user_gesture = true;
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&params);
++}
++
++std::string GetMoltskinSwitchUTF8(const base::CommandLine* cmd,
++                                  const char* name) {
++  if (!cmd || !cmd->HasSwitch(name)) {
++    return std::string();
++  }
++#if BUILDFLAG(IS_WIN)
++  return base::WideToUTF8(cmd->GetSwitchValueNative(name));
++#else
++  return cmd->GetSwitchValueNative(name);
++#endif
++}
++
++int HexNibbleValue(char c) {
++  if (c >= '0' && c <= '9') {
++    return c - '0';
++  }
++  if (c >= 'a' && c <= 'f') {
++    return 10 + (c - 'a');
++  }
++  if (c >= 'A' && c <= 'F') {
++    return 10 + (c - 'A');
++  }
++  return -1;
++}
++
++std::optional<SkColor> ParseMoltskinBadgeColor(const std::string& raw,
++                                               bool* out_plain) {
++  *out_plain = false;
++  std::string s = raw;
++  if (!s.empty() && s.front() == '#') {
++    s.erase(0, 1);
++  }
++  if (s == "plain" || s == "text") {
++    *out_plain = true;
++    return std::nullopt;
++  }
++  if (s.size() == 6) {
++    int r1 = HexNibbleValue(s[0]), r2 = HexNibbleValue(s[1]);
++    int g1 = HexNibbleValue(s[2]), g2 = HexNibbleValue(s[3]);
++    int b1 = HexNibbleValue(s[4]), b2 = HexNibbleValue(s[5]);
++    if (r1 >= 0 && r2 >= 0 && g1 >= 0 && g2 >= 0 && b1 >= 0 && b2 >= 0) {
++      return SkColorSetRGB((r1 << 4) | r2, (g1 << 4) | g2, (b1 << 4) | b2);
++    }
++  }
++  return SkColorSetRGB(0x1E, 0x6F, 0x63);
++}
++
++class MoltskinProfileChipButton : public ToolbarButton {
++  METADATA_HEADER(MoltskinProfileChipButton, ToolbarButton)
++
++ public:
++  MoltskinProfileChipButton(PressedCallback callback,
++                            const std::u16string& text,
++                            std::optional<SkColor> pill_color,
++                            bool plain_text_only)
++      : ToolbarButton(std::move(callback)),
++        pill_color_(pill_color),
++        plain_text_only_(plain_text_only) {
++    SetImageLabelSpacing(0);
++    SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    SetElideBehavior(gfx::ELIDE_TAIL);
++    SetMaxSize(gfx::Size(196, 0));
++    if (plain_text_only_) {
++      SetInternalPadding(gfx::Insets::VH(2, 2));
++      SetLayoutInsets(gfx::Insets::TLBR(4, 8, 5, 8));
++    } else {
++      SetInternalPadding(gfx::Insets::VH(2, 2));
++      SetLayoutInsets(gfx::Insets::TLBR(4, 12, 5, 12));
++    }
++    label()->SetAutoColorReadabilityEnabled(false);
++    label()->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    label()->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
++    label()->SetFontList(label()->font_list().DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    SetHighlight(text, pill_color_);
++  }
++
++ protected:
++  bool ShouldPaintBorder() const override { return !plain_text_only_; }
++
++  std::optional<SkColor> GetHighlightTextColor() const override {
++    if (!plain_text_only_ && pill_color_.has_value()) {
++      return SK_ColorWHITE;
++    }
++    if (const auto* cp = GetColorProvider()) {
++      return cp->GetColor(kColorToolbarButtonIcon);
++    }
++    return SK_ColorWHITE;
++  }
++
++  std::optional<SkColor> GetHighlightBorderColor() const override {
++    if (!plain_text_only_ && pill_color_.has_value()) {
++      return SkColorSetARGB(0x38, 0xFF, 0xFF, 0xFF);
++    }
++    return std::nullopt;
++  }
++
++  void OnThemeChanged() override {
++    ToolbarButton::OnThemeChanged();
++    ApplyMoltskinChipColors();
++  }
++
++  void UpdateColorsAndInsets() override {
++    ToolbarButton::UpdateColorsAndInsets();
++    // ToolbarButton::UpdateColorsAndInsets() calls SetLabelSideSpacing(), which
++    // adds padding to only ONE side of the label assuming a toolbar icon sits on
++    // the other side. Clear it so this text-only pill stays strictly centered.
++    if (label()->GetBorder()) {
++      label()->SetBorder(nullptr);
++      PreferredSizeChanged();
++    }
++    ApplyMoltskinChipColors();
++  }
++
++ private:
++  void ApplyMoltskinChipColors() {
++    if (plain_text_only_) {
++      SetBackground(nullptr);
++      if (const auto* cp = GetColorProvider()) {
++        label()->SetBackgroundColor(cp->GetColor(kColorToolbar));
++        const SkColor fg = cp->GetColor(kColorToolbarButtonIcon);
++        SetEnabledTextColors(fg);
++        label()->SetEnabledColor(fg);
++      }
++    } else if (pill_color_.has_value()) {
++      label()->SetAutoColorReadabilityEnabled(false);
++      label()->SetBackgroundColor(*pill_color_);
++      SetEnabledTextColors(SK_ColorWHITE);
++      label()->SetEnabledColor(SK_ColorWHITE);
++    }
++  }
++  std::optional<SkColor> pill_color_;
++  bool plain_text_only_ = false;
++};
++
++BEGIN_METADATA(MoltskinProfileChipButton)
++END_METADATA
++#endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++
+ // Gets the display mode for a given browser.
+ ToolbarView::DisplayMode GetDisplayMode(BrowserWindowInterface* browser) {
+   // Checked in this order because even tabbed PWAs use the CUSTOM_TAB
+@@ -470,6 +701,31 @@ void ToolbarView::Init() {
+         AddChildView(std::make_unique<SplitTabsToolbarButton>(browser_));
+   }
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++  {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    std::string label_utf8 =
++        GetMoltskinSwitchUTF8(cmd, "moltskin-profile-label");
++    if (!label_utf8.empty()) {
++      if (label_utf8.size() > 64) {
++        base::TruncateUTF8ToByteSize(label_utf8, 64, &label_utf8);
++      }
++      std::u16string label16 = base::UTF8ToUTF16(label_utf8);
++      if (!label16.empty()) {
++        bool plain_chip = false;
++        std::optional<SkColor> chip_color = ParseMoltskinBadgeColor(
++            GetMoltskinSwitchUTF8(cmd, "moltskin-badge-color"), &plain_chip);
++        auto* profile_chip = AddChildView(
++            std::make_unique<MoltskinProfileChipButton>(
++                base::BindRepeating(&OpenMoltskinWorkbench, browser_),
++                label16, chip_color, plain_chip));
++        profile_chip->SetTooltipText(label16);
++        profile_chip->GetViewAccessibility().SetName(label16);
++      }
++    }
++  }
++#endif
++
+   if (location_bar_view) {
+     location_bar_view_ = AddChildView(std::move(location_bar_view));
+     location_bar_ = location_bar_view_;
+@@ -597,6 +853,14 @@ void ToolbarView::Init() {
+     UpdateGlicButtonVisibility();
+   }
+ 
++#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++  auto* moltskin_button = AddChildView(std::make_unique<ToolbarButton>(
++      base::BindRepeating(&OpenMoltskinWorkbench, browser_)));
++  moltskin_button->SetVectorIcon(MoltskinToolbarIcon());
++  moltskin_button->SetTooltipText(u"Moltskin");
++  moltskin_button->GetViewAccessibility().SetName(u"Moltskin");
++#endif
++
+   if (!features::IsWebUIAvatarButtonEnabled()) {
+     avatar_ = AddChildView(std::make_unique<AvatarToolbarButton>(browser_));
+     bool show_avatar_toolbar_button =
